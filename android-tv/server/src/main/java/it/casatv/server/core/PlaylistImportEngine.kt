@@ -138,10 +138,6 @@ class PlaylistImportEngine private constructor(context: Context) {
                     .onFailure { Log.w("CasaImport", "warmCatalogStats failed: ${it.message}") }
             }
             workerScope.launch {
-                runCatching { recheckWarnPlaylists() }
-                    .onFailure { Log.w("CasaImport", "recheckWarnPlaylists failed: ${it.message}") }
-            }
-            workerScope.launch {
                 runCatching { db.buildSearchIndexIncrementally() }
                     .onFailure { Log.w("CasaImport", "buildSearchIndexIncrementally failed: ${it.message}") }
                 runCatching { db.classifyContentTypesIncrementally() }
@@ -721,16 +717,6 @@ class PlaylistImportEngine private constructor(context: Context) {
             pos += (read - overlap).coerceAtLeast(1)
         }
         return -1L
-    }
-
-    private suspend fun recheckWarnPlaylists() {
-        val warnRows = db.listPlaylists().filter { it.status == "warn" && it.channelCount > 0 }
-        for (row in warnRows) {
-            val updated = playlistManager.checkPlaylist(row.id)
-            val newStatus = updated?.status ?: "unknown"
-            val detail = updated?.lastError?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
-            Log.i("CasaImport", "Rivalutata playlist '${row.name}' (${row.channelCount} canali): warn -> $newStatus$detail")
-        }
     }
 
     private fun formatMb(bytes: Long): String {

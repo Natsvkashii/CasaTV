@@ -130,6 +130,9 @@ class ServerDatabase private constructor(context: Context) :
     private val recentDiagKeys = object : LinkedHashMap<String, Long>(2048, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean = size > 2048
     }
+    private val recentSegSlowByDevCh = object : LinkedHashMap<String, Long>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean = size > 256
+    }
     @Volatile
     private var sourceMetaLoaded = false
     private val sourceMetaLoadLock = Any()
@@ -331,7 +334,7 @@ class ServerDatabase private constructor(context: Context) :
 
         var cursor = lastRowId
         var totalIndexed = 0L
-        val chunkSize = 50_000L
+        val chunkSize = 5_000L
         while (cursor < maxRowId) {
             val end = (cursor + chunkSize).coerceAtMost(maxRowId)
             val inserted = synchronized(writeLock) {
@@ -365,7 +368,7 @@ class ServerDatabase private constructor(context: Context) :
             cursor = end
             if (cursor < maxRowId && inserted > 0L) {
                 try {
-                    Thread.sleep(10L)
+                    Thread.sleep(25L)
                 } catch (_: InterruptedException) {
                     Thread.currentThread().interrupt()
                     break
@@ -5169,7 +5172,19 @@ class ServerDatabase private constructor(context: Context) :
                             val chClean = ev.channelId.trim().take(96)
                             val dedupKey = "${ev.tsMs}|$devClean|$codeClean|$chClean"
                             val seenInMem = synchronized(recentDiagKeysLock) {
-                                if (recentDiagKeys.containsKey(dedupKey)) {
+                                val isSlowDup = if (codeClean == "TV_SEG_SLOW") {
+                                    val slowKey = "$devClean|$chClean"
+                                    val prevTs = recentSegSlowByDevCh[slowKey]
+                                    if (prevTs != null && (ev.tsMs - prevTs) in 0L..89_999L) {
+                                        true
+                                    } else {
+                                        recentSegSlowByDevCh[slowKey] = ev.tsMs
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                                if (isSlowDup || recentDiagKeys.containsKey(dedupKey)) {
                                     true
                                 } else {
                                     recentDiagKeys[dedupKey] = ev.tsMs

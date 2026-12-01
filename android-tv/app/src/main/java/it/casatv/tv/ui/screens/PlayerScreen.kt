@@ -1163,19 +1163,33 @@ fun PlayerScreen(vm: MainViewModel) {
                 val uriStr = loadEventInfo.uri.toString()
                 val isProgressiveVod = latestChannel.isVodContent && !uriStr.contains(".m3u8", ignoreCase = true) && !uriStr.endsWith(".ts", ignoreCase = true)
                 if (!isProgressiveVod && loadEventInfo.loadDurationMs >= 4_000L && loadEventInfo.bytesLoaded > 0L) {
+                    val segDurationMs = if (
+                        mediaLoadData.mediaStartTimeMs != C.TIME_UNSET &&
+                        mediaLoadData.mediaEndTimeMs != C.TIME_UNSET &&
+                        mediaLoadData.mediaEndTimeMs > mediaLoadData.mediaStartTimeMs
+                    ) (mediaLoadData.mediaEndTimeMs - mediaLoadData.mediaStartTimeMs) else 0L
+                    val bufferAheadMs = runCatching {
+                        (player.bufferedPosition - player.currentPosition).coerceAtLeast(0L)
+                    }.getOrElse { 0L }
+                    val isGenSlow = loadEventInfo.loadDurationMs >= 12_000L ||
+                        bufferAheadMs < 6_000L ||
+                        (segDurationMs > 0L && loadEventInfo.loadDurationMs >= (segDurationMs * 9L) / 10L)
+                    if (!isGenSlow) return
                     val loadKbps = ((loadEventInfo.bytesLoaded * 8L) / loadEventInfo.loadDurationMs.coerceAtLeast(1L)).toInt()
+                    val extra = LinkedHashMap<String, Any?>().apply {
+                        put("loadDurationMs", loadEventInfo.loadDurationMs)
+                        put("bytesLoaded", loadEventInfo.bytesLoaded)
+                        put("loadKbps", loadKbps)
+                        put("dataType", mediaLoadData.dataType)
+                        if (segDurationMs > 0L) put("segDurationMs", segDurationMs)
+                        put("uri", uriStr.take(240))
+                    }
                     reportChannelDiag(
                         code = TvDiagnosticCodes.TV_SEG_SLOW,
                         severity = "warn",
                         message = "Download segmento lento (${loadEventInfo.loadDurationMs}ms)",
-                        extraDetails = mapOf(
-                            "loadDurationMs" to loadEventInfo.loadDurationMs,
-                            "bytesLoaded" to loadEventInfo.bytesLoaded,
-                            "loadKbps" to loadKbps,
-                            "dataType" to mediaLoadData.dataType,
-                            "uri" to uriStr.take(240),
-                        ),
-                        throttleMs = 15_000L,
+                        extraDetails = extra,
+                        throttleMs = 90_000L,
                     )
                 }
             }
