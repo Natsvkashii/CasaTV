@@ -3,7 +3,7 @@
 import { WORLD_MAP_GRATICULE, WORLD_MAP_REGIONS } from './world-map-data.js?v=26.11.025';
 
 const GITHUB_REPO = 'Natsvkashii/CasaTV';
-const WEB_APP_VERSION = '26.11.061';
+const WEB_APP_VERSION = '26.11.062';
 const LOW_RAM_WEB =
   typeof navigator !== 'undefined' &&
   Number(navigator.deviceMemory || 0) > 0 &&
@@ -1708,12 +1708,13 @@ async function loadVodCatalog({ reset = true } = {}) {
     if (reset) {
       state.vodItems = items;
       addedItems = items;
+      state.vodTotal = Number(data.total ?? state.vodItems.length);
     } else {
       const seen = new Set(state.vodItems.map((x) => x.id));
       addedItems = items.filter((x) => !seen.has(x.id));
       state.vodItems = state.vodItems.concat(addedItems);
+      state.vodTotal = addedItems.length === 0 ? state.vodItems.length : Number(data.total ?? state.vodItems.length);
     }
-    state.vodTotal = Number(data.total ?? state.vodItems.length);
   } catch (err) {
     if (seq === state.vodRequestSeq) {
       loadFailed = true;
@@ -2488,18 +2489,61 @@ function renderCurrentScreen() {
       $('#btn-fav-browse')?.addEventListener('click', () => navigate('channels'));
       return;
     }
+    const liveFavs = state.favorites.filter(
+      (ch) => !ch.isVod && ch.contentType !== 'movie' && ch.contentType !== 'series',
+    );
+    const movieFavs = state.favorites.filter(
+      (ch) => ch.contentType === 'movie' || (ch.isVod && ch.contentType !== 'series'),
+    );
+    const seriesFavs = state.favorites.filter((ch) => ch.contentType === 'series');
+    const sections = [];
+    if (liveFavs.length) {
+      sections.push({
+        id: 'fav-sec-live',
+        title: `${t('Canali TV', 'TV Channels', 'Canales TV')} (${fmtNum(liveFavs.length)})`,
+        items: liveFavs,
+        groupSeriesTitle: false,
+      });
+    }
+    if (movieFavs.length) {
+      sections.push({
+        id: 'fav-sec-movies',
+        title: `${t('Film', 'Movies', 'Películas')} (${fmtNum(movieFavs.length)})`,
+        items: movieFavs,
+        groupSeriesTitle: false,
+      });
+    }
+    if (seriesFavs.length) {
+      sections.push({
+        id: 'fav-sec-series',
+        title: `${t('Serie TV', 'TV Series', 'Series TV')} (${fmtNum(seriesFavs.length)})`,
+        items: seriesFavs,
+        groupSeriesTitle: true,
+      });
+    }
     root.innerHTML = `
       <div class="favorites-head">
         <div>
           <h2 style="display:inline">${t('Preferiti', 'Favorites', 'Favoritos')}</h2>
-          <span>· ${state.favorites.length} ${state.favorites.length === 1 ? t('canale', 'channel', 'canal') : t('canali', 'channels', 'canales')}</span>
+          <span>· ${state.favorites.length} ${state.favorites.length === 1 ? t('preferito', 'favorite', 'favorito') : t('preferiti', 'favorites', 'favoritos')}</span>
         </div>
         <button type="button" class="casa-btn ghost sm" id="btn-fav-to-channels">${t('Sfoglia i canali', 'Browse channels', 'Explorar canales')}</button>
       </div>
-      ${renderChannelGridCards(state.favorites, { showFlag: true })}
+      ${sections
+        .map(
+          (sec) => `
+        <section class="search-section" id="${sec.id}">
+          <h3 class="search-section-title">${esc(sec.title)}</h3>
+          ${renderChannelGridCards(sec.items, { showFlag: true, groupSeriesTitle: sec.groupSeriesTitle })}
+        </section>`,
+        )
+        .join('')}
     `;
     $('#btn-fav-to-channels')?.addEventListener('click', () => navigate('channels'));
-    bindChannelListEvents(root, state.favorites);
+    for (const sec of sections) {
+      const secEl = $(`#${sec.id}`, root);
+      if (secEl) bindChannelListEvents(secEl, sec.items);
+    }
     return;
   }
 

@@ -11,6 +11,7 @@ import org.json.JSONObject
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -59,6 +60,7 @@ class ServerDatabase private constructor(context: Context) :
     private val vodCountryCountCache = ConcurrentHashMap<String, Pair<Long, Map<String, Int>>>()
     private val vodCategoryComputeLock = Any()
     private val statsComputeLock = Any()
+    private val bgAnalyticsLock = Any()
     private val statsRefreshing = AtomicBoolean(false)
     private val vodCatRefreshing = AtomicBoolean(false)
     private val vodCountryRefreshing = AtomicBoolean(false)
@@ -66,7 +68,19 @@ class ServerDatabase private constructor(context: Context) :
     private val statsGeneration = AtomicLong(0L)
     @Volatile
     private var lastClientPruneAt: Long = 0L
+    @Volatile
+    private var lastStatsRefreshCompletedAtMs: Long = 0L
     private val lastClientTouch = ConcurrentHashMap<String, Pair<Long, String>>()
+    private val memClients = ConcurrentHashMap<String, ClientRow>()
+    private val pendingClientWrites = ConcurrentHashMap<String, ClientRow>()
+    private val clientFlushScheduled = AtomicBoolean(false)
+    private val clientTouchExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "casa-client-touch").apply { isDaemon = true }
+    }
+    private val vodPageSessionsLock = Any()
+    private val vodPageSessions = object : LinkedHashMap<String, VodPageSession>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, VodPageSession>?): Boolean = size > 12
+    }
 
     data class PersistedSourceHealth(
         val stallCount: Int,
@@ -87,6 +101,9 @@ class ServerDatabase private constructor(context: Context) :
         statsGeneration.incrementAndGet()
         statsCache = null
         disabledPlaylistsCache = null
+        synchronized(vodPageSessionsLock) {
+            vodPageSessions.clear()
+        }
         // Mark VOD caches stale instead of wiping them so UI requests always receive instant data
         vodCategoryCache.keys.toList().forEach { k ->
             vodCategoryCache[k]?.let { (_, list) -> vodCategoryCache[k] = 0L to list }
@@ -927,10 +944,10 @@ class ServerDatabase private constructor(context: Context) :
             ver == LIVE_CANON_VERSION && db.rawQuery("SELECT 1 FROM live_canonical_map LIMIT 1", null).use { it.moveToFirst() }
         }.getOrDefault(false)
         runCatching {
-            val linkCount = db.rawQuery("SELECT COUNT(*) FROM playlist_channels", null).use {
-                if (it.moveToFirst()) it.getInt(0) else 0
+            val hasLinks = db.rawQuery("SELECT 1 FROM playlist_channels LIMIT 1", null).use {
+                it.moveToFirst()
             }
-            if (linkCount == 0) {
+            if (!hasLinks) {
                 db.execSQL(
                     """
                     INSERT OR IGNORE INTO playlist_channels(playlist_id, channel_id, position)
@@ -1595,11 +1612,14 @@ class ServerDatabase private constructor(context: Context) :
     /* ------------------------------------------------------------------ */
 
     fun warmCatalogStats() {
-        runCatching { refreshCatalogStatsSync() }
+        runCatching { computeCatalogStats() }
             .onFailure { Log.w("CasaDB", "warmCatalogStats failed: ${it.message}") }
     }
 
     private fun triggerBackgroundStatsRefresh() {
+        if (staleStatsCache != null && System.currentTimeMillis() - lastStatsRefreshCompletedAtMs < 180_000L) {
+            return
+        }
         if (!statsRefreshing.compareAndSet(false, true)) return
         Thread(
             {
@@ -1628,14 +1648,15 @@ class ServerDatabase private constructor(context: Context) :
             statsCache = persisted
             staleStatsCache = persisted
             lastKnownChannelCount = persisted.channelCount
-            triggerBackgroundStatsRefresh()
+            lastStatsRefreshCompletedAtMs = System.currentTimeMillis()
             return persisted
         }
         return refreshCatalogStatsSync()
     }
 
     private fun refreshCatalogStatsSync(): CatalogStatsCache {
-        synchronized(statsComputeLock) {
+        return synchronized(bgAnalyticsLock) {
+            synchronized(statsComputeLock) {
             statsCache?.let { return it }
             val startedMs = System.currentTimeMillis()
             val db = readableDatabase
@@ -1739,6 +1760,7 @@ class ServerDatabase private constructor(context: Context) :
                         statsCache = candidate
                     }
                     staleStatsCache = candidate
+                    lastStatsRefreshCompletedAtMs = System.currentTimeMillis()
                     if (totalStreams > 0 && useCanon && statsGeneration.get() == genBefore) {
                         savePersistedCatalogStats(candidate)
                     }
@@ -1750,7 +1772,8 @@ class ServerDatabase private constructor(context: Context) :
                     break
                 }
             }
-            return freshStats!!
+            freshStats!!
+            }
         }
     }
 
@@ -2107,6 +2130,32 @@ class ServerDatabase private constructor(context: Context) :
                     limit = limit,
                     offset = offset,
                 )
+            }
+            if (favoriteOnlyProfileId.isNullOrBlank()) {
+                val sessionKey = buildString {
+                    append("single|ct=").append(contentType.orEmpty())
+                    append("|c=").append(country.orEmpty())
+                    append("|cat=").append(category.orEmpty())
+                    append("|cats=").append(categories.sorted().joinToString(","))
+                    append("|lc=").append(cleanLangCountries.joinToString(","))
+                    append("|lg=").append(cleanLangCats.joinToString(","))
+                    append("|s=").append(if (sortByName && canStreamOrderFromIndex) "name" else "num")
+                }
+                val session = getOrCreateVodPageSession(sessionKey) {
+                    VodPageSession(
+                        generation = statsGeneration.get(),
+                        sortByName = sortByName,
+                        canStreamOrderFromIndex = canStreamOrderFromIndex,
+                        singleCur = VodKeysetCursor(
+                            db = db,
+                            selectPrefix = "SELECT $selectCols FROM channels c $joinSql",
+                            whereSql = whereSql,
+                            baseArgs = allArgs,
+                            sortByName = sortByName && canStreamOrderFromIndex,
+                        ),
+                    )
+                }
+                return session.fetchPage(offset = offset, limit = limit)
             }
             val rawTotal = if (skipFullCount) {
                 0
@@ -2706,47 +2755,127 @@ class ServerDatabase private constructor(context: Context) :
         ip: String,
     ) {
         val now = System.currentTimeMillis() / 1000
+        val prevMem = memClients[id]
+        val row = ClientRow(
+            id = id,
+            name = name,
+            platform = platform,
+            appVersion = appVersion,
+            profileId = profileId,
+            state = state,
+            channel = channel,
+            ip = ip,
+            firstSeen = prevMem?.firstSeen ?: now,
+            lastSeen = now,
+        )
+        memClients[id] = row
         val sig = "$state|$channel|$profileId|$ip"
         val prev = lastClientTouch[id]
         if (prev != null && now - prev.first < 30L && prev.second == sig) {
             return
         }
         lastClientTouch[id] = now to sig
-        synchronized(writeLock) {
-            val db = writableDatabase
-            db.execSQL(
-                """
-                INSERT INTO clients(id, name, platform, app_version, profile_id, state, channel, ip, first_seen, last_seen)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    name = excluded.name,
-                    platform = excluded.platform,
-                    app_version = excluded.app_version,
-                    profile_id = excluded.profile_id,
-                    state = excluded.state,
-                    channel = excluded.channel,
-                    ip = excluded.ip,
-                    last_seen = excluded.last_seen
-                """.trimIndent(),
-                arrayOf(id, name, platform, appVersion, profileId, state, channel, ip, now, now),
-            )
-            // Entries older than the TTL are not "connected" any more.
-            if (now - lastClientPruneAt >= 60L) {
-                lastClientPruneAt = now
-                db.delete("clients", "last_seen < ?", arrayOf((now - CLIENT_TTL_SECONDS).toString()))
+        pendingClientWrites[id] = row
+        if (clientFlushScheduled.compareAndSet(false, true)) {
+            runCatching { clientTouchExecutor.execute { flushPendingClients() } }
+                .onFailure { clientFlushScheduled.set(false) }
+        }
+    }
+
+    private fun flushPendingClients() {
+        try {
+            val batch = ArrayList<ClientRow>()
+            val it = pendingClientWrites.entries.iterator()
+            while (it.hasNext()) {
+                val entry = it.next()
+                batch += entry.value
+                pendingClientWrites.remove(entry.key, entry.value)
+            }
+            if (batch.isEmpty()) return
+            val now = System.currentTimeMillis() / 1000
+            synchronized(writeLock) {
+                val db = writableDatabase
+                db.beginTransaction()
+                try {
+                    db.compileStatement(
+                        """
+                        INSERT INTO clients(id, name, platform, app_version, profile_id, state, channel, ip, first_seen, last_seen)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET
+                            name = excluded.name,
+                            platform = excluded.platform,
+                            app_version = excluded.app_version,
+                            profile_id = excluded.profile_id,
+                            state = excluded.state,
+                            channel = excluded.channel,
+                            ip = excluded.ip,
+                            last_seen = excluded.last_seen
+                        """.trimIndent(),
+                    ).use { stmt ->
+                        for (c in batch) {
+                            stmt.clearBindings()
+                            stmt.bindString(1, c.id)
+                            stmt.bindString(2, c.name)
+                            stmt.bindString(3, c.platform)
+                            stmt.bindString(4, c.appVersion)
+                            stmt.bindString(5, c.profileId)
+                            stmt.bindString(6, c.state)
+                            stmt.bindString(7, c.channel)
+                            stmt.bindString(8, c.ip)
+                            stmt.bindLong(9, c.firstSeen)
+                            stmt.bindLong(10, c.lastSeen)
+                            stmt.execute()
+                        }
+                    }
+                    // Entries older than the TTL are not "connected" any more.
+                    if (now - lastClientPruneAt >= 60L) {
+                        lastClientPruneAt = now
+                        db.delete("clients", "last_seen < ?", arrayOf((now - CLIENT_TTL_SECONDS).toString()))
+                    }
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
+                }
+            }
+        } catch (err: Throwable) {
+            Log.w("CasaDB", "flushPendingClients failed: ${err.message}")
+        } finally {
+            clientFlushScheduled.set(false)
+            if (pendingClientWrites.isNotEmpty() && clientFlushScheduled.compareAndSet(false, true)) {
+                runCatching { clientTouchExecutor.execute { flushPendingClients() } }
+                    .onFailure { clientFlushScheduled.set(false) }
             }
         }
     }
 
     fun listClients(): List<ClientRow> {
         val now = System.currentTimeMillis() / 1000
-        return readableDatabase.rawQuery(
+        val cutoff = now - CLIENT_TTL_SECONDS
+        val dbRows = readableDatabase.rawQuery(
             "SELECT * FROM clients WHERE last_seen >= ? ORDER BY last_seen DESC",
-            arrayOf((now - CLIENT_TTL_SECONDS).toString()),
+            arrayOf(cutoff.toString()),
         ).use { cursor -> cursor.mapAll(::readClient) }
+        val merged = LinkedHashMap<String, ClientRow>(dbRows.size + memClients.size)
+        for (r in dbRows) merged[r.id] = r
+        val expiredMemIds = ArrayList<String>()
+        for ((id, m) in memClients) {
+            if (m.lastSeen < cutoff) {
+                expiredMemIds += id
+            } else {
+                val cur = merged[id]
+                if (cur == null || m.lastSeen >= cur.lastSeen) {
+                    merged[id] = m.copy(firstSeen = minOf(m.firstSeen, cur?.firstSeen ?: m.firstSeen))
+                }
+            }
+        }
+        expiredMemIds.forEach { memClients.remove(it) }
+        return merged.values.sortedByDescending { it.lastSeen }
     }
 
     fun removeClient(id: String) {
+        memClients.remove(id)
+        pendingClientWrites.remove(id)
+        lastClientTouch.remove(id)
         synchronized(writeLock) {
             writableDatabase.delete("clients", "id = ?", arrayOf(id))
         }
@@ -2959,6 +3088,267 @@ class ServerDatabase private constructor(context: Context) :
         }
     }
 
+    private fun compareSqlNoCase(a: String, b: String): Int {
+        val len = minOf(a.length, b.length)
+        for (i in 0 until len) {
+            var ca = a[i]
+            var cb = b[i]
+            if (ca in 'A'..'Z') ca = (ca.code + 32).toChar()
+            if (cb in 'A'..'Z') cb = (cb.code + 32).toChar()
+            if (ca != cb) return ca.code - cb.code
+        }
+        return a.length - b.length
+    }
+
+    private fun computeSafePrefixSkipBound(recentNames: List<String>): String? {
+        if (recentNames.size < 6) return null
+        val first = recentNames.first()
+        val last = recentNames.last()
+        if (compareSqlNoCase(first, last) == 0) {
+            return last
+        }
+        var lcpLen = minOf(first.length, last.length)
+        for (name in recentNames) {
+            val maxLen = minOf(lcpLen, name.length)
+            var i = 0
+            while (i < maxLen) {
+                var ca = first[i]
+                var cb = name[i]
+                if (ca in 'A'..'Z') ca = (ca.code + 32).toChar()
+                if (cb in 'A'..'Z') cb = (cb.code + 32).toChar()
+                if (ca != cb) break
+                i++
+            }
+            lcpLen = i
+            if (lcpLen == 0) break
+        }
+        if (lcpLen > 0) {
+            val lcp = last.substring(0, lcpLen)
+            val stripped = lcp.replace(Regex("""^\s*(?:[A-Za-z]{2,3}\s*[\|\-:]\s*)+"""), "").trim()
+            val alnumCount = stripped.count { it.isLetterOrDigit() }
+            val lastChar = lcp.last()
+            val hasEpisodeMarker = Regex("""(?:\bs\d|\bseason\b|\bep\.?\b|\[|-\s*$)""", RegexOption.IGNORE_CASE).containsMatchIn(stripped)
+            if (alnumCount >= 3 && (lastChar.isWhitespace() || lastChar == '[' || lastChar == '(' || lastChar == '-' || lastChar == '_' || lastChar == ':' || hasEpisodeMarker || alnumCount >= 8)) {
+                val bound = lcp + "\uFFFF"
+                if (compareSqlNoCase(bound, last) > 0) {
+                    return bound
+                }
+            }
+        }
+        return if (compareSqlNoCase(last, first) > 0) last else null
+    }
+
+    private inner class VodKeysetCursor(
+        private val db: SQLiteDatabase,
+        private val selectPrefix: String,
+        private val whereSql: String,
+        private val baseArgs: List<String>,
+        private val sortByName: Boolean,
+        private val batchSize: Int = 250,
+    ) {
+        private var buf: List<IptvChannel> = emptyList()
+        private var idx: Int = 0
+        var exhausted: Boolean = false
+            private set
+        private var hasPos: Boolean = false
+        private var lastName: String = ""
+        private var lastNumber: Int = 0
+        private var skipAfterName: String? = null
+        var streakKey: String = ""
+        val streakNames = ArrayList<String>(8)
+
+        fun peek(): IptvChannel? {
+            if (idx >= buf.size && !exhausted) {
+                val args = ArrayList<String>(baseArgs.size + 4)
+                args.addAll(baseArgs)
+                val sql = if (sortByName) {
+                    val skip = skipAfterName
+                    if (skip != null) {
+                        skipAfterName = null
+                        args += skip
+                        args += batchSize.toString()
+                        "$selectPrefix WHERE ($whereSql) AND c.name > ? COLLATE NOCASE ORDER BY c.name COLLATE NOCASE ASC, c.number ASC LIMIT ?"
+                    } else if (hasPos) {
+                        args += lastName
+                        args += lastName
+                        args += lastNumber.toString()
+                        args += batchSize.toString()
+                        "$selectPrefix WHERE ($whereSql) AND c.name >= ? COLLATE NOCASE AND (c.name > ? COLLATE NOCASE OR c.number > ?) ORDER BY c.name COLLATE NOCASE ASC, c.number ASC LIMIT ?"
+                    } else {
+                        args += batchSize.toString()
+                        "$selectPrefix WHERE $whereSql ORDER BY c.name COLLATE NOCASE ASC, c.number ASC LIMIT ?"
+                    }
+                } else {
+                    if (hasPos) {
+                        args += lastNumber.toString()
+                        args += batchSize.toString()
+                        "$selectPrefix WHERE ($whereSql) AND c.number > ? ORDER BY c.number ASC LIMIT ?"
+                    } else {
+                        args += batchSize.toString()
+                        "$selectPrefix WHERE $whereSql ORDER BY c.number ASC LIMIT ?"
+                    }
+                }
+                val rows = db.rawQuery(sql, args.toTypedArray()).use { c -> c.mapAll(::readChannel) }
+                buf = rows
+                idx = 0
+                if (rows.size < batchSize) exhausted = true
+            }
+            return if (idx < buf.size) buf[idx] else null
+        }
+
+        fun pop(): IptvChannel? {
+            val v = peek() ?: return null
+            idx++
+            hasPos = true
+            lastName = v.name
+            lastNumber = v.number
+            return v
+        }
+
+        fun skipPastName(bound: String) {
+            if (!sortByName) return
+            if (hasPos && compareSqlNoCase(bound, lastName) < 0) return
+            skipAfterName = bound
+            buf = emptyList()
+            idx = 0
+            hasPos = true
+            lastName = bound
+            lastNumber = Int.MAX_VALUE
+        }
+    }
+
+    private inner class VodPageSession(
+        val createdAtMs: Long = System.currentTimeMillis(),
+        val generation: Long,
+        private val sortByName: Boolean,
+        private val canStreamOrderFromIndex: Boolean,
+        private val movieCur: VodKeysetCursor? = null,
+        private val seriesCur: VodKeysetCursor? = null,
+        private val singleCur: VodKeysetCursor? = null,
+    ) {
+        val items = ArrayList<IptvChannel>(256)
+        private val keyToIndex = HashMap<String, Int>(256)
+        private val langsByKey = HashMap<String, LinkedHashSet<String>>(256)
+        @Volatile
+        var exhausted: Boolean = false
+            private set
+
+        @Synchronized
+        fun fetchPage(offset: Int, limit: Int): Pair<List<IptvChannel>, Int> {
+            val safeOffset = offset.coerceAtLeast(0)
+            val safeLimit = limit.coerceAtLeast(1)
+            val targetCount = safeOffset + safeLimit + 1
+            if (items.size < targetCount && !exhausted) {
+                val maxRowsThisCall = 24_000
+                val timeBudgetMs = 4_000L
+                val startedMs = System.currentTimeMillis()
+                var scannedThisCall = 0
+                val useNameOrder = sortByName && canStreamOrderFromIndex
+                while (items.size < targetCount && !exhausted && scannedThisCall < maxRowsThisCall) {
+                    if (scannedThisCall >= 1_000 && System.currentTimeMillis() - startedMs >= timeBudgetMs) {
+                        break
+                    }
+                    val chosenCur: VodKeysetCursor?
+                    val next: IptvChannel?
+                    if (singleCur != null) {
+                        chosenCur = singleCur
+                        next = singleCur.pop()
+                    } else if (movieCur != null && seriesCur != null) {
+                        val m = movieCur.peek()
+                        val s = seriesCur.peek()
+                        if (m == null && s == null) {
+                            chosenCur = null
+                            next = null
+                        } else {
+                            val takeMovie = when {
+                                m == null -> false
+                                s == null -> true
+                                useNameOrder -> {
+                                    val cmp = compareSqlNoCase(m.name, s.name)
+                                    if (cmp != 0) cmp <= 0 else m.number <= s.number
+                                }
+                                else -> m.number <= s.number
+                            }
+                            chosenCur = if (takeMovie) movieCur else seriesCur
+                            next = chosenCur.pop()
+                        }
+                    } else {
+                        chosenCur = null
+                        next = null
+                    }
+                    if (next == null || chosenCur == null) {
+                        exhausted = true
+                        break
+                    }
+                    scannedThisCall++
+                    val key = VodTaxonomy.normalizeVodDedupKey(next)
+                    val flagSet = langsByKey.getOrPut(key) { LinkedHashSet(3) }
+                    val prevFlagCount = flagSet.size
+                    if (flagSet.size < 5) {
+                        flagSet.addAll(VodTaxonomy.detectVodFlagCodes(next))
+                    }
+                    val flagsChanged = flagSet.size != prevFlagCount
+                    val existingIdx = keyToIndex[key]
+                    if (existingIdx == null) {
+                        val finalCh = if (flagSet.isNotEmpty()) next.copy(availableLanguageFlags = flagSet.take(5)) else next
+                        keyToIndex[key] = items.size
+                        items.add(finalCh)
+                    } else {
+                        val prevCh = items[existingIdx]
+                        val winner = if (VodTaxonomy.vodCandidateScore(next) > VodTaxonomy.vodCandidateScore(prevCh)) next else prevCh
+                        if (winner !== prevCh || flagsChanged) {
+                            items[existingIdx] = if (flagSet.isNotEmpty()) winner.copy(availableLanguageFlags = flagSet.take(5)) else winner
+                        }
+                    }
+                    if (useNameOrder) {
+                        if (chosenCur.streakKey == key) {
+                            chosenCur.streakNames.add(next.name)
+                            if (chosenCur.streakNames.size >= 6) {
+                                val bound = computeSafePrefixSkipBound(chosenCur.streakNames)
+                                if (bound != null) {
+                                    chosenCur.skipPastName(bound)
+                                }
+                                chosenCur.streakNames.clear()
+                            }
+                        } else {
+                            chosenCur.streakKey = key
+                            chosenCur.streakNames.clear()
+                            chosenCur.streakNames.add(next.name)
+                        }
+                    }
+                }
+            }
+            val pageItems = if (safeOffset < items.size) {
+                items.subList(safeOffset, minOf(safeOffset + safeLimit, items.size)).toList()
+            } else {
+                emptyList()
+            }
+            val totalHint = if (exhausted) {
+                items.size
+            } else {
+                maxOf(items.size, safeOffset + pageItems.size + 1)
+            }
+            return pageItems to totalHint
+        }
+    }
+
+    private fun getOrCreateVodPageSession(
+        key: String,
+        factory: () -> VodPageSession,
+    ): VodPageSession {
+        val now = System.currentTimeMillis()
+        val gen = statsGeneration.get()
+        synchronized(vodPageSessionsLock) {
+            val existing = vodPageSessions[key]
+            if (existing != null && existing.generation == gen && (now - existing.createdAtMs) < 900_000L) {
+                return existing
+            }
+            val created = factory()
+            vodPageSessions[key] = created
+            return created
+        }
+    }
+
     private fun queryVodMergedTwoCursors(
         country: String? = null,
         category: String? = null,
@@ -2975,23 +3365,21 @@ class ServerDatabase private constructor(context: Context) :
         val baseClauses = ArrayList<String>(6)
         val baseArgs = ArrayList<String>(24)
         baseClauses += enabledChannelWhere()
+        val sortedCats = categories.map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted().take(60)
         if (!category.isNullOrBlank()) {
             baseClauses += "c.category = ?"
             baseArgs += category
-        } else if (categories.isNotEmpty()) {
-            val cleanCats = categories.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(60)
-            if (cleanCats.isNotEmpty()) {
-                val ph = cleanCats.joinToString(",") { "?" }
-                baseClauses += "c.category IN ($ph)"
-                baseArgs.addAll(cleanCats)
-            }
+        } else if (sortedCats.isNotEmpty()) {
+            val ph = sortedCats.joinToString(",") { "?" }
+            baseClauses += "c.category IN ($ph)"
+            baseArgs.addAll(sortedCats)
         }
         if (!country.isNullOrBlank()) {
             baseClauses += "c.country = ?"
             baseArgs += country.trim().uppercase(java.util.Locale.ROOT)
         }
-        val cleanLangCountries = vodLangCountries.map { it.trim().uppercase(java.util.Locale.ROOT) }.filter { it.isNotEmpty() }.distinct().take(40)
-        val cleanLangCats = vodLangCategories.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(80)
+        val cleanLangCountries = vodLangCountries.map { it.trim().uppercase(java.util.Locale.ROOT) }.filter { it.isNotEmpty() }.distinct().sorted().take(40)
+        val cleanLangCats = vodLangCategories.map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted().take(80)
         if (cleanLangCountries.isNotEmpty() || cleanLangCats.isNotEmpty()) {
             val parts = ArrayList<String>(2)
             if (cleanLangCountries.isNotEmpty()) {
@@ -3006,81 +3394,27 @@ class ServerDatabase private constructor(context: Context) :
             }
             baseClauses += "(${parts.joinToString(" OR ")})"
         }
-        val effectiveOrder = if (canStreamOrderFromIndex && orderSql.isNotBlank()) orderSql else "ORDER BY c.number ASC"
+        val useNameOrder = sortByName && canStreamOrderFromIndex && orderSql.isNotBlank()
         val movieWhere = (listOfNotNull(contentTypeClause("movie")) + baseClauses).joinToString(" AND ")
         val seriesWhere = (listOfNotNull(contentTypeClause("series")) + baseClauses).joinToString(" AND ")
-        val neededUnique = offset + limit + 1
-        val scanCap = maxOf((offset + limit) * 14, 4800).coerceAtMost(12_000)
-        val batchSize = 400
-
-        class StreamCursor(val whereSql: String) {
-            var buf: List<IptvChannel> = emptyList()
-            var idx: Int = 0
-            var dbOffset: Int = 0
-            var exhausted: Boolean = false
-
-            fun peek(): IptvChannel? {
-                if (idx >= buf.size && !exhausted) {
-                    val pagedArgs = (baseArgs + batchSize.toString() + dbOffset.toString()).toTypedArray()
-                    val rows = db.rawQuery(
-                        "SELECT c.* FROM channels c WHERE $whereSql $effectiveOrder LIMIT ? OFFSET ?",
-                        pagedArgs,
-                    ).use { c -> c.mapAll(::readChannel) }
-                    dbOffset += rows.size
-                    buf = rows
-                    idx = 0
-                    if (rows.size < batchSize) exhausted = true
-                }
-                return if (idx < buf.size) buf[idx] else null
-            }
-
-            fun pop(): IptvChannel? {
-                val v = peek() ?: return null
-                idx++
-                return v
-            }
+        val sessionKey = buildString {
+            append("merged|c=").append(country.orEmpty())
+            append("|cat=").append(category.orEmpty())
+            append("|cats=").append(sortedCats.joinToString(","))
+            append("|lc=").append(cleanLangCountries.joinToString(","))
+            append("|lg=").append(cleanLangCats.joinToString(","))
+            append("|s=").append(if (useNameOrder) "name" else "num")
         }
-
-        val movieCur = StreamCursor(movieWhere)
-        val seriesCur = StreamCursor(seriesWhere)
-        val uniqueMap = LinkedHashMap<String, IptvChannel>(neededUnique.coerceAtMost(2000))
-        val langsByKey = HashMap<String, LinkedHashSet<String>>(neededUnique.coerceAtMost(2000))
-        var totalScanned = 0
-        while (uniqueMap.size < neededUnique && totalScanned < scanCap) {
-            val m = movieCur.peek()
-            val s = seriesCur.peek()
-            if (m == null && s == null) break
-            val takeMovie = when {
-                m == null -> false
-                s == null -> true
-                sortByName -> {
-                    val cmp = m.name.lowercase(java.util.Locale.ROOT).compareTo(s.name.lowercase(java.util.Locale.ROOT))
-                    if (cmp != 0) cmp <= 0 else m.number <= s.number
-                }
-                else -> m.number <= s.number
-            }
-            val next = (if (takeMovie) movieCur.pop() else seriesCur.pop()) ?: break
-            totalScanned++
-            val key = VodTaxonomy.normalizeVodDedupKey(next)
-            val flagSet = langsByKey.getOrPut(key) { LinkedHashSet(3) }
-            if (flagSet.size < 5) {
-                flagSet.addAll(VodTaxonomy.detectVodFlagCodes(next))
-            }
-            val prev = uniqueMap[key]
-            if (prev == null || VodTaxonomy.vodCandidateScore(next) > VodTaxonomy.vodCandidateScore(prev)) {
-                uniqueMap[key] = next
-            }
+        val session = getOrCreateVodPageSession(sessionKey) {
+            VodPageSession(
+                generation = statsGeneration.get(),
+                sortByName = useNameOrder,
+                canStreamOrderFromIndex = useNameOrder,
+                movieCur = VodKeysetCursor(db, "SELECT c.* FROM channels c", movieWhere, baseArgs, useNameOrder),
+                seriesCur = VodKeysetCursor(db, "SELECT c.* FROM channels c", seriesWhere, baseArgs, useNameOrder),
+            )
         }
-        val allUnique = uniqueMap.entries.map { (key, ch) ->
-            val flags = langsByKey[key]?.take(5).orEmpty()
-            if (flags.isNotEmpty()) ch.copy(availableLanguageFlags = flags) else ch
-        }
-        val items = allUnique.drop(offset).take(limit)
-        val bothExhausted = movieCur.exhausted && movieCur.idx >= movieCur.buf.size &&
-            seriesCur.exhausted && seriesCur.idx >= seriesCur.buf.size
-        val hasMore = allUnique.size > offset + items.size || !bothExhausted
-        val totalHint = if (bothExhausted) allUnique.size else offset + items.size + if (hasMore) 1 else 0
-        return items to totalHint
+        return session.fetchPage(offset = offset, limit = limit)
     }
 
     private fun saveVodMetaPairs(metaKey: String, pairs: List<Pair<String, Int>>) {
@@ -3142,20 +3476,22 @@ class ServerDatabase private constructor(context: Context) :
         Thread(
             {
                 try {
-                    val targets = if (normType == "vod") listOf("movie", "series") else listOf(normType)
-                    for (t in targets) {
-                        val map = computeVodCountryCountsSql(t)
-                        if (map.isNotEmpty()) {
-                            vodCountryCountCache[t] = System.currentTimeMillis() to map
-                            saveVodMetaPairs("vod_countries_$t", map.entries.map { it.key to it.value })
+                    synchronized(bgAnalyticsLock) {
+                        val targets = if (normType == "vod") listOf("movie", "series") else listOf(normType)
+                        for (t in targets) {
+                            val map = computeVodCountryCountsSql(t)
+                            if (map.isNotEmpty()) {
+                                vodCountryCountCache[t] = System.currentTimeMillis() to map
+                                saveVodMetaPairs("vod_countries_$t", map.entries.map { it.key to it.value })
+                            }
                         }
-                    }
-                    if (normType == "vod" || (vodCountryCountCache["movie"] != null && vodCountryCountCache["series"] != null)) {
-                        val merged = LinkedHashMap<String, Int>()
-                        vodCountryCountCache["movie"]?.second?.forEach { (k, v) -> merged[k] = (merged[k] ?: 0) + v }
-                        vodCountryCountCache["series"]?.second?.forEach { (k, v) -> merged[k] = (merged[k] ?: 0) + v }
-                        if (merged.isNotEmpty()) {
-                            vodCountryCountCache["vod"] = System.currentTimeMillis() to merged
+                        if (normType == "vod" || (vodCountryCountCache["movie"] != null && vodCountryCountCache["series"] != null)) {
+                            val merged = LinkedHashMap<String, Int>()
+                            vodCountryCountCache["movie"]?.second?.forEach { (k, v) -> merged[k] = (merged[k] ?: 0) + v }
+                            vodCountryCountCache["series"]?.second?.forEach { (k, v) -> merged[k] = (merged[k] ?: 0) + v }
+                            if (merged.isNotEmpty()) {
+                                vodCountryCountCache["vod"] = System.currentTimeMillis() to merged
+                            }
                         }
                     }
                 } catch (_: Throwable) {
@@ -3193,8 +3529,7 @@ class ServerDatabase private constructor(context: Context) :
         }
         val persisted = loadVodMetaPairs("vod_countries_$normType").toMap()
         if (persisted.isNotEmpty()) {
-            vodCountryCountCache[normType] = 0L to persisted
-            triggerVodCountryRefreshAsync(normType)
+            vodCountryCountCache[normType] = now to persisted
             return persisted
         }
         val fallbackStats = (statsCache ?: staleStatsCache)?.byCountry?.filter { it.first.isNotBlank() }?.toMap().orEmpty()
@@ -3239,21 +3574,23 @@ class ServerDatabase private constructor(context: Context) :
         Thread(
             {
                 try {
-                    val targets = if (normType == "vod") listOf("movie", "series") else listOf(normType)
-                    for (t in targets) {
-                        val rows = computeVodCategoriesSql(t)
-                        if (rows.isNotEmpty()) {
-                            vodCategoryCache["$t||0|300"] = System.currentTimeMillis() to rows
-                            saveVodMetaPairs("vod_cats_$t", rows)
+                    synchronized(bgAnalyticsLock) {
+                        val targets = if (normType == "vod") listOf("movie", "series") else listOf(normType)
+                        for (t in targets) {
+                            val rows = computeVodCategoriesSql(t)
+                            if (rows.isNotEmpty()) {
+                                vodCategoryCache["$t||0|300"] = System.currentTimeMillis() to rows
+                                saveVodMetaPairs("vod_cats_$t", rows)
+                            }
                         }
-                    }
-                    if (normType == "vod" || (vodCategoryCache["movie||0|300"] != null && vodCategoryCache["series||0|300"] != null)) {
-                        val merged = LinkedHashMap<String, Int>()
-                        vodCategoryCache["movie||0|300"]?.second?.forEach { (cat, cnt) -> merged[cat] = (merged[cat] ?: 0) + cnt }
-                        vodCategoryCache["series||0|300"]?.second?.forEach { (cat, cnt) -> merged[cat] = (merged[cat] ?: 0) + cnt }
-                        if (merged.isNotEmpty()) {
-                            val sorted = merged.entries.sortedByDescending { it.value }.take(300).map { it.key to it.value }
-                            vodCategoryCache["vod||0|300"] = System.currentTimeMillis() to sorted
+                        if (normType == "vod" || (vodCategoryCache["movie||0|300"] != null && vodCategoryCache["series||0|300"] != null)) {
+                            val merged = LinkedHashMap<String, Int>()
+                            vodCategoryCache["movie||0|300"]?.second?.forEach { (cat, cnt) -> merged[cat] = (merged[cat] ?: 0) + cnt }
+                            vodCategoryCache["series||0|300"]?.second?.forEach { (cat, cnt) -> merged[cat] = (merged[cat] ?: 0) + cnt }
+                            if (merged.isNotEmpty()) {
+                                val sorted = merged.entries.sortedByDescending { it.value }.take(300).map { it.key to it.value }
+                                vodCategoryCache["vod||0|300"] = System.currentTimeMillis() to sorted
+                            }
                         }
                     }
                 } catch (_: Throwable) {
@@ -3329,8 +3666,7 @@ class ServerDatabase private constructor(context: Context) :
         if (normCountry.isEmpty()) {
             val persisted = loadVodMetaPairs("vod_cats_$normType")
             if (persisted.isNotEmpty()) {
-                vodCategoryCache[globalKey] = 0L to persisted
-                triggerVodCategoriesRefreshAsync(normType)
+                vodCategoryCache[globalKey] = now to persisted
                 return persisted.take(limit)
             }
             val fallbackStats = (statsCache ?: staleStatsCache)?.byCategory?.filter { it.first.isNotBlank() }.orEmpty()
@@ -4102,99 +4438,114 @@ class ServerDatabase private constructor(context: Context) :
         batch: List<IptvChannel>,
         startPosition: Int,
         startNumber: Int,
-    ): Pair<Int, Int> = synchronized(writeLock) {
-        if (batch.isEmpty()) return@synchronized 0 to startNumber
-        val db = writableDatabase
+    ): Pair<Int, Int> {
+        if (batch.isEmpty()) return 0 to startNumber
         var nextNumber = startNumber.coerceAtLeast(1)
         var linked = 0
-        db.beginTransaction()
-        try {
-            db.compileStatement(
-                """
-                INSERT OR IGNORE INTO channels
-                (id, name, url, logo, category, language, country, tvg_id, quality, number, added_at, playlist_id, content_type)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """.trimIndent(),
-            ).use { insertCh ->
-                db.compileStatement(
-                    """
-                    UPDATE channels SET
-                        logo = CASE WHEN (logo IS NULL OR logo = '') AND ? IS NOT NULL THEN ? ELSE logo END,
-                        category = CASE WHEN (category = '' OR LOWER(category) = 'general') AND ? != '' AND LOWER(?) != 'general' THEN ? ELSE category END,
-                        language = CASE WHEN language = '' AND ? != '' THEN ? ELSE language END,
-                        country = CASE WHEN country = '' AND ? != '' THEN ? ELSE country END,
-                        tvg_id = CASE WHEN tvg_id = '' AND ? != '' THEN ? ELSE tvg_id END,
-                        quality = CASE WHEN quality = '' AND ? != '' THEN ? ELSE quality END
-                    WHERE id = ?
-                      AND ((logo IS NULL OR logo = '') OR country = '' OR tvg_id = '' OR category = '' OR LOWER(category) = 'general' OR language = '' OR quality = '')
-                    """.trimIndent(),
-                ).use { updateExisting ->
+        var chunkStartPos = startPosition
+        val chunks = batch.chunked(1_000)
+        for ((chunkIndex, chunk) in chunks.withIndex()) {
+            synchronized(writeLock) {
+                val db = writableDatabase
+                db.beginTransaction()
+                try {
                     db.compileStatement(
-                        "INSERT OR IGNORE INTO playlist_channels(playlist_id, channel_id, position) VALUES (?, ?, ?)",
-                    ).use { insertLink ->
-                        batch.forEachIndexed { idx, channel ->
-                            val cleanLogo = channel.logo?.takeIf { it.isNotBlank() }
-                            insertCh.clearBindings()
-                            insertCh.bindString(1, channel.id)
-                            insertCh.bindString(2, channel.name)
-                            insertCh.bindString(3, channel.url)
-                            if (cleanLogo != null) insertCh.bindString(4, cleanLogo) else insertCh.bindNull(4)
-                            insertCh.bindString(5, channel.category)
-                            insertCh.bindString(6, channel.language)
-                            insertCh.bindString(7, channel.country)
-                            insertCh.bindString(8, channel.tvgId)
-                            insertCh.bindString(9, channel.quality)
-                            insertCh.bindLong(10, nextNumber.toLong())
-                            insertCh.bindLong(11, channel.addedAt)
-                            insertCh.bindString(12, playlistId)
-                            insertCh.bindString(13, channel.contentType.ifBlank { "live" })
-                            val rowId = insertCh.executeInsert()
-                            if (rowId != -1L) {
-                                nextNumber++
-                            } else if (
-                                cleanLogo != null ||
-                                channel.country.isNotBlank() ||
-                                channel.tvgId.isNotBlank() ||
-                                (channel.category.isNotBlank() && !channel.category.equals(M3uParser.GENERAL_CATEGORY, true))
-                            ) {
-                                updateExisting.clearBindings()
-                                if (cleanLogo != null) {
-                                    updateExisting.bindString(1, cleanLogo)
-                                    updateExisting.bindString(2, cleanLogo)
-                                } else {
-                                    updateExisting.bindNull(1)
-                                    updateExisting.bindNull(2)
-                                }
-                                updateExisting.bindString(3, channel.category)
-                                updateExisting.bindString(4, channel.category)
-                                updateExisting.bindString(5, channel.category)
-                                updateExisting.bindString(6, channel.language)
-                                updateExisting.bindString(7, channel.language)
-                                updateExisting.bindString(8, channel.country)
-                                updateExisting.bindString(9, channel.country)
-                                updateExisting.bindString(10, channel.tvgId)
-                                updateExisting.bindString(11, channel.tvgId)
-                                updateExisting.bindString(12, channel.quality)
-                                updateExisting.bindString(13, channel.quality)
-                                updateExisting.bindString(14, channel.id)
-                                updateExisting.executeUpdateDelete()
-                            }
+                        """
+                        INSERT OR IGNORE INTO channels
+                        (id, name, url, logo, category, language, country, tvg_id, quality, number, added_at, playlist_id, content_type)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """.trimIndent(),
+                    ).use { insertCh ->
+                        db.compileStatement(
+                            """
+                            UPDATE channels SET
+                                logo = CASE WHEN (logo IS NULL OR logo = '') AND ? IS NOT NULL THEN ? ELSE logo END,
+                                category = CASE WHEN (category = '' OR LOWER(category) = 'general') AND ? != '' AND LOWER(?) != 'general' THEN ? ELSE category END,
+                                language = CASE WHEN language = '' AND ? != '' THEN ? ELSE language END,
+                                country = CASE WHEN country = '' AND ? != '' THEN ? ELSE country END,
+                                tvg_id = CASE WHEN tvg_id = '' AND ? != '' THEN ? ELSE tvg_id END,
+                                quality = CASE WHEN quality = '' AND ? != '' THEN ? ELSE quality END
+                            WHERE id = ?
+                              AND ((logo IS NULL OR logo = '') OR country = '' OR tvg_id = '' OR category = '' OR LOWER(category) = 'general' OR language = '' OR quality = '')
+                            """.trimIndent(),
+                        ).use { updateExisting ->
+                            db.compileStatement(
+                                "INSERT OR IGNORE INTO playlist_channels(playlist_id, channel_id, position) VALUES (?, ?, ?)",
+                            ).use { insertLink ->
+                                chunk.forEachIndexed { idx, channel ->
+                                    val cleanLogo = channel.logo?.takeIf { it.isNotBlank() }
+                                    insertCh.clearBindings()
+                                    insertCh.bindString(1, channel.id)
+                                    insertCh.bindString(2, channel.name)
+                                    insertCh.bindString(3, channel.url)
+                                    if (cleanLogo != null) insertCh.bindString(4, cleanLogo) else insertCh.bindNull(4)
+                                    insertCh.bindString(5, channel.category)
+                                    insertCh.bindString(6, channel.language)
+                                    insertCh.bindString(7, channel.country)
+                                    insertCh.bindString(8, channel.tvgId)
+                                    insertCh.bindString(9, channel.quality)
+                                    insertCh.bindLong(10, nextNumber.toLong())
+                                    insertCh.bindLong(11, channel.addedAt)
+                                    insertCh.bindString(12, playlistId)
+                                    insertCh.bindString(13, channel.contentType.ifBlank { "live" })
+                                    val rowId = insertCh.executeInsert()
+                                    if (rowId != -1L) {
+                                        nextNumber++
+                                    } else if (
+                                        cleanLogo != null ||
+                                        channel.country.isNotBlank() ||
+                                        channel.tvgId.isNotBlank() ||
+                                        (channel.category.isNotBlank() && !channel.category.equals(M3uParser.GENERAL_CATEGORY, true))
+                                    ) {
+                                        updateExisting.clearBindings()
+                                        if (cleanLogo != null) {
+                                            updateExisting.bindString(1, cleanLogo)
+                                            updateExisting.bindString(2, cleanLogo)
+                                        } else {
+                                            updateExisting.bindNull(1)
+                                            updateExisting.bindNull(2)
+                                        }
+                                        updateExisting.bindString(3, channel.category)
+                                        updateExisting.bindString(4, channel.category)
+                                        updateExisting.bindString(5, channel.category)
+                                        updateExisting.bindString(6, channel.language)
+                                        updateExisting.bindString(7, channel.language)
+                                        updateExisting.bindString(8, channel.country)
+                                        updateExisting.bindString(9, channel.country)
+                                        updateExisting.bindString(10, channel.tvgId)
+                                        updateExisting.bindString(11, channel.tvgId)
+                                        updateExisting.bindString(12, channel.quality)
+                                        updateExisting.bindString(13, channel.quality)
+                                        updateExisting.bindString(14, channel.id)
+                                        updateExisting.executeUpdateDelete()
+                                    }
 
-                            insertLink.clearBindings()
-                            insertLink.bindString(1, playlistId)
-                            insertLink.bindString(2, channel.id)
-                            insertLink.bindLong(3, (startPosition + idx).toLong())
-                            insertLink.executeInsert()
-                            linked++
+                                    insertLink.clearBindings()
+                                    insertLink.bindString(1, playlistId)
+                                    insertLink.bindString(2, channel.id)
+                                    insertLink.bindLong(3, (chunkStartPos + idx).toLong())
+                                    insertLink.executeInsert()
+                                    linked++
+                                }
+                            }
                         }
                     }
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
                 }
             }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
+            chunkStartPos += chunk.size
+            if (chunkIndex < chunks.lastIndex) {
+                try {
+                    Thread.sleep(15L)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
         }
-        return@synchronized linked to nextNumber
+        return linked to nextNumber
     }
 
     fun updatePlaylistImportProgress(playlistId: String, importedCount: Int, statusMessage: String) = synchronized(writeLock) {

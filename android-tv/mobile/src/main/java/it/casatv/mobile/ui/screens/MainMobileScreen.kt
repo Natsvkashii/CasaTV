@@ -1437,6 +1437,11 @@ private fun FavoritesTab(
             }
         }
     } else {
+        val liveFavs = remember(favorites) { favorites.filter { !it.isVodContent } }
+        val movieFavs = remember(favorites) {
+            favorites.filter { it.contentType == "movie" || (it.isVodContent && it.contentType != "series") }
+        }
+        val seriesFavs = remember(favorites) { favorites.filter { it.contentType == "series" } }
         LazyVerticalGrid(
             columns = GridCells.Adaptive(104.dp),
             contentPadding = PaddingValues(12.dp),
@@ -1444,14 +1449,65 @@ private fun FavoritesTab(
             verticalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
-            gridItems(favorites, key = { it.id }) { channel ->
-                ChannelTileCard(
-                    channel = channel,
-                    isVod = channel.isVodContent,
-                    onClick = { onOpenChannel(channel) },
-                    onLongClick = { onLongPressChannel(channel) },
-                    onToggleFavorite = { onToggleFavorite(channel) },
-                )
+            if (liveFavs.isNotEmpty()) {
+                item(key = "mob_fav_hdr_live", span = { GridItemSpan(maxLineSpan) }) {
+                    Text(
+                        text = (if (strings.lang == "it") "Canali TV" else "TV Channels") + " (${liveFavs.size})",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 4.dp, bottom = 2.dp),
+                    )
+                }
+                gridItems(liveFavs, key = { "mob_fav_live_${it.id}" }) { channel ->
+                    ChannelTileCard(
+                        channel = channel,
+                        isVod = false,
+                        onClick = { onOpenChannel(channel) },
+                        onLongClick = { onLongPressChannel(channel) },
+                        onToggleFavorite = { onToggleFavorite(channel) },
+                    )
+                }
+            }
+            if (movieFavs.isNotEmpty()) {
+                item(key = "mob_fav_hdr_movie", span = { GridItemSpan(maxLineSpan) }) {
+                    Text(
+                        text = (if (strings.lang == "it") "Film" else "Movies") + " (${movieFavs.size})",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = if (liveFavs.isNotEmpty()) 10.dp else 4.dp, bottom = 2.dp),
+                    )
+                }
+                gridItems(movieFavs, key = { "mob_fav_movie_${it.id}" }) { channel ->
+                    ChannelTileCard(
+                        channel = channel,
+                        isVod = true,
+                        onClick = { onOpenChannel(channel) },
+                        onLongClick = { onLongPressChannel(channel) },
+                        onToggleFavorite = { onToggleFavorite(channel) },
+                    )
+                }
+            }
+            if (seriesFavs.isNotEmpty()) {
+                item(key = "mob_fav_hdr_series", span = { GridItemSpan(maxLineSpan) }) {
+                    Text(
+                        text = (if (strings.lang == "it") "Serie TV" else "TV Series") + " (${seriesFavs.size})",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = if (liveFavs.isNotEmpty() || movieFavs.isNotEmpty()) 10.dp else 4.dp, bottom = 2.dp),
+                    )
+                }
+                gridItems(seriesFavs, key = { "mob_fav_series_${it.id}" }) { channel ->
+                    ChannelTileCard(
+                        channel = channel,
+                        isVod = true,
+                        onClick = { onOpenChannel(channel) },
+                        onLongClick = { onLongPressChannel(channel) },
+                        onToggleFavorite = { onToggleFavorite(channel) },
+                    )
+                }
             }
         }
     }
