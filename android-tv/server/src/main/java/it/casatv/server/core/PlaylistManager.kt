@@ -12,7 +12,9 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Semaphore
@@ -20,6 +22,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONObject
 
 enum class PlaylistError { Empty, InvalidUrl, Download }
 
@@ -301,26 +304,57 @@ class PlaylistManager(context: Context) {
     }
 
     suspend fun checkPlaylist(id: String): PlaylistEntry? = withContext(Dispatchers.IO) {
+        val res = deepCheckPlaylist(id) ?: return@withContext null
+        db.getPlaylist(id)
+    }
+
+    suspend fun deepCheckPlaylist(id: String): DeepPlaylistProbeResult? = withContext(Dispatchers.IO) {
         val p = db.getPlaylist(id) ?: return@withContext null
-        val samples = db.sampleChannelsForPlaylist(id, 16)
+        val samples = db.sampleChannelsForPlaylist(id, 20)
         if (samples.isEmpty()) {
             if (p.url.isNotBlank()) {
-                return@withContext refreshPlaylist(id)
+                refreshPlaylist(id)
+                val reloaded = db.getPlaylist(id)
+                return@withContext DeepPlaylistProbeResult(
+                    status = reloaded?.status ?: "error",
+                    lastError = reloaded?.lastError.orEmpty(),
+                    testedCount = 0,
+                    okCount = if (reloaded?.status == "ok") 1 else 0,
+                    hardDeadAccount = false,
+                    xtreamCheck = null,
+                    sampleHost = runCatching { URI(p.url).host.orEmpty() }.getOrDefault(""),
+                    accountKey = "pl:$id",
+                )
             }
             val err = p.lastError.ifBlank { "Nessun canale valido nella playlist" }
             db.updatePlaylistStatus(id, "error", err)
-            return@withContext db.getPlaylist(id)
+            return@withContext DeepPlaylistProbeResult(
+                status = "error",
+                lastError = err,
+                testedCount = 0,
+                okCount = 0,
+                hardDeadAccount = false,
+                xtreamCheck = null,
+                sampleHost = "",
+                accountKey = "pl:$id",
+            )
         }
-        var (status, lastError) = probeSampleStreams(samples, totalChannels = p.channelCount.coerceAtLeast(samples.size))
-        if (status != "ok" && p.url.isNotBlank()) {
+        var res = deepProbeSampleStreams(
+            playlistId = id,
+            channels = samples,
+            totalChannels = p.channelCount.coerceAtLeast(samples.size),
+        )
+        if (res.status != "ok" && p.url.isNotBlank()) {
             val playlistUrlCheck = probeSingleStream(p.url, isPlaylistUrl = true)
             if (playlistUrlCheck != null) {
-                status = "error"
-                lastError = "Link playlist non raggiungibile ($playlistUrlCheck)"
+                res = res.copy(
+                    status = "error",
+                    lastError = "Link playlist non raggiungibile ($playlistUrlCheck)",
+                )
             }
         }
-        db.updatePlaylistStatus(id, status, lastError)
-        db.getPlaylist(id)
+        db.updatePlaylistStatus(id, res.status, res.lastError)
+        res
     }
 
     suspend fun refreshPlaylist(id: String): PlaylistEntry? = withContext(Dispatchers.IO) {
@@ -530,97 +564,275 @@ class PlaylistManager(context: Context) {
         return uri.lastPathSegment?.substringAfterLast('/').orEmpty().ifBlank { "playlist.m3u" }
     }
 
+    data class XtreamCredentials(
+        val baseUrl: String,
+        val host: String,
+        val username: String,
+        val password: String,
+    )
+
+    data class XtreamAccountCheck(
+        val reachable: Boolean,
+        val active: Boolean,
+        val status: String,
+        val expDateSec: Long,
+        val activeCons: Int,
+        val maxCons: Int,
+        val error: String = "",
+    )
+
+    data class DeepPlaylistProbeResult(
+        val status: String,
+        val lastError: String,
+        val testedCount: Int,
+        val okCount: Int,
+        val hardDeadAccount: Boolean,
+        val xtreamCheck: XtreamAccountCheck?,
+        val sampleHost: String,
+        val accountKey: String,
+    )
+
+    fun extractXtreamCredentials(rawUrl: String): XtreamCredentials? = runCatching {
+        val uri = URI(rawUrl.trim())
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return@runCatching null
+        if (scheme != "http" && scheme != "https") return@runCatching null
+        val host = uri.host?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() } ?: return@runCatching null
+        val portPart = if (uri.port > 0) ":${uri.port}" else ""
+        val baseUrl = "$scheme://$host$portPart"
+        val segs = (uri.rawPath ?: "").split('/').filter { it.isNotBlank() }
+        val (user, pass) = when {
+            segs.size >= 4 && segs[0].lowercase(Locale.ROOT) in setOf("live", "movie", "series") ->
+                segs[1] to segs[2]
+            segs.size == 3 && Regex("""^\d+(?:\.(?:ts|m3u8|mp4|mkv|avi))?$""", RegexOption.IGNORE_CASE).matches(segs[2]) ->
+                segs[0] to segs[1]
+            else -> return@runCatching null
+        }
+        if (user.isBlank() || pass.isBlank()) return@runCatching null
+        XtreamCredentials(baseUrl = baseUrl, host = host, username = user, password = pass)
+    }.getOrNull()
+
+    fun checkXtreamAccount(creds: XtreamCredentials): XtreamAccountCheck {
+        val apiUrl = "${creds.baseUrl}/player_api.php?username=${Uri.encode(creds.username)}&password=${Uri.encode(creds.password)}"
+        for (ua in listOf(CHROME_USER_AGENT, VLC_USER_AGENT)) {
+            val req = Request.Builder()
+                .url(apiUrl)
+                .get()
+                .header("User-Agent", ua)
+                .header("Accept", "application/json, */*")
+                .build()
+            val call = probeClient.newCall(req)
+            try {
+                call.execute().use { res ->
+                    val code = res.code
+                    val bodyStr = res.body?.string().orEmpty()
+                    if (code == 401 || code == 403 || code == 458) {
+                        return XtreamAccountCheck(
+                            reachable = true,
+                            active = false,
+                            status = "AuthFailed",
+                            expDateSec = 0L,
+                            activeCons = 0,
+                            maxCons = 0,
+                            error = "HTTP $code",
+                        )
+                    }
+                    if (code !in 200..299 || !bodyStr.trimStart().startsWith("{")) {
+                        return@use
+                    }
+                    val root = JSONObject(bodyStr)
+                    val ui = root.optJSONObject("user_info") ?: return XtreamAccountCheck(
+                        reachable = true,
+                        active = false,
+                        status = "Invalid",
+                        expDateSec = 0L,
+                        activeCons = 0,
+                        maxCons = 0,
+                        error = "No user_info",
+                    )
+                    val authInt = ui.optString("auth", "").toIntOrNull() ?: ui.optInt("auth", 0)
+                    val status = ui.optString("status", "").trim()
+                    val expSec = ui.optString("exp_date", "").toLongOrNull() ?: ui.optLong("exp_date", 0L)
+                    val activeCons = ui.optString("active_cons", "0").toIntOrNull() ?: ui.optInt("active_cons", 0)
+                    val maxCons = ui.optString("max_connections", "0").toIntOrNull() ?: ui.optInt("max_connections", 0)
+                    val nowSec = System.currentTimeMillis() / 1000L
+                    val notExpired = expSec <= 0L || expSec > nowSec
+                    val statusOk = status.isBlank() || status.equals("Active", ignoreCase = true)
+                    val isActive = authInt == 1 && statusOk && notExpired
+                    val resolvedStatus = when {
+                        authInt != 1 -> status.ifBlank { "AuthFailed" }
+                        !notExpired -> "Expired"
+                        else -> status.ifBlank { "Active" }
+                    }
+                    return XtreamAccountCheck(
+                        reachable = true,
+                        active = isActive,
+                        status = resolvedStatus,
+                        expDateSec = expSec,
+                        activeCons = activeCons,
+                        maxCons = maxCons,
+                    )
+                }
+            } catch (_: Exception) {
+                // Retry with alternate User-Agent
+            }
+        }
+        return XtreamAccountCheck(
+            reachable = false,
+            active = false,
+            status = "Unreachable",
+            expDateSec = 0L,
+            activeCons = 0,
+            maxCons = 0,
+            error = "player_api_unreachable",
+        )
+    }
+
     private fun probeSampleStreams(
         channels: List<IptvChannel>,
         totalChannels: Int = channels.size,
     ): Pair<String, String> {
-        if (channels.isEmpty()) return "error" to "Nessun canale nella playlist"
-        val preferred = channels.filter { ch ->
-            val raw = ch.url.lowercase(Locale.ROOT)
-            val path = raw.substringBefore('?')
-            !path.endsWith(".mp4") &&
-                !path.endsWith(".mkv") &&
-                !path.endsWith(".avi") &&
-                !path.endsWith(".mov") &&
-                !path.endsWith(".m4v") &&
-                !path.endsWith(".jpg") &&
-                !path.endsWith(".jpeg") &&
-                !path.endsWith(".png") &&
-                !path.endsWith(".webp") &&
-                !raw.contains("/movie/") &&
-                !raw.contains("/series/")
+        val res = deepProbeSampleStreams("", channels, totalChannels)
+        return res.status to res.lastError
+    }
+
+    private fun deepProbeSampleStreams(
+        playlistId: String,
+        channels: List<IptvChannel>,
+        totalChannels: Int = channels.size,
+    ): DeepPlaylistProbeResult {
+        if (channels.isEmpty()) {
+            return DeepPlaylistProbeResult("error", "Nessun canale nella playlist", 0, 0, false, null, "", "pl:$playlistId")
         }
-        val rawPool = if (preferred.isNotEmpty()) preferred else channels
-        val distinctHostFirst = ArrayList<IptvChannel>(rawPool.size)
-        val remainder = ArrayList<IptvChannel>(rawPool.size)
-        val seenHosts = HashSet<String>()
-        for (ch in rawPool) {
-            val host = runCatching { URI(ch.url.trim()).host?.lowercase(Locale.ROOT) }.getOrNull().orEmpty()
-            if (host.isNotBlank() && seenHosts.add(host)) {
-                distinctHostFirst += ch
-            } else {
-                remainder += ch
-            }
+        val orderedPool = ArrayList<IptvChannel>(channels.size)
+        val nonInterm = channels.filter {
+            !it.name.contains("[Not 24/7]", ignoreCase = true) &&
+                !it.name.contains("[Geo-blocked]", ignoreCase = true)
         }
-        val pool = distinctHostFirst + remainder
-        val targetCount = 16
-        val samples = if (pool.size <= targetCount) {
-            pool
-        } else {
-            val hostCandidates = distinctHostFirst.take(targetCount)
-            if (hostCandidates.size >= targetCount) {
-                hostCandidates
-            } else {
-                val chosen = LinkedHashSet<IptvChannel>(hostCandidates)
-                val remNeeded = targetCount - chosen.size
-                val remList = remainder
-                if (remList.size <= remNeeded) {
-                    chosen.addAll(remList)
-                } else {
-                    val step = (remList.size - 1).coerceAtLeast(1)
-                    for (i in 0 until remNeeded) {
-                        chosen += remList[(i * step) / (remNeeded - 1).coerceAtLeast(1)]
-                    }
+        orderedPool.addAll(nonInterm)
+        for (c in channels) {
+            if (c !in orderedPool) orderedPool += c
+        }
+        val samples = orderedPool.take(20)
+        val firstHost = samples.firstNotNullOfOrNull { ch ->
+            runCatching { URI(ch.url.trim()).host?.lowercase(Locale.ROOT) }.getOrNull()?.takeIf { it.isNotBlank() }
+        }.orEmpty()
+        val creds = samples.firstNotNullOfOrNull { extractXtreamCredentials(it.url) }
+        val accountKey = if (creds != null) "${creds.host}|${creds.username}" else if (firstHost.isNotBlank()) "host:$firstHost|pl:$playlistId" else "pl:$playlistId"
+
+        var xtreamCheck: XtreamAccountCheck? = null
+        if (creds != null) {
+            xtreamCheck = checkXtreamAccount(creds)
+            if (xtreamCheck.reachable && xtreamCheck.active) {
+                if (xtreamCheck.maxCons > 0 && xtreamCheck.activeCons >= xtreamCheck.maxCons) {
+                    return DeepPlaylistProbeResult(
+                        status = "ok",
+                        lastError = "",
+                        testedCount = 1,
+                        okCount = 1,
+                        hardDeadAccount = false,
+                        xtreamCheck = xtreamCheck,
+                        sampleHost = creds.host,
+                        accountKey = accountKey,
+                    )
                 }
-                chosen.toList()
             }
         }
+
+        // Serialized per-host probing: never open 4 parallel streams to a 1-connection IPTV account!
+        val toTest = if (xtreamCheck?.reachable == true && !xtreamCheck.active) {
+            samples.take(4)
+        } else if (xtreamCheck?.active == true) {
+            samples.take(6)
+        } else {
+            samples.take(16)
+        }
+        val byHost = toTest.groupBy { ch ->
+            runCatching { URI(ch.url.trim()).host?.lowercase(Locale.ROOT) }.getOrNull().orEmpty()
+        }
+
         val foundOk = AtomicBoolean(false)
         val lastReason = AtomicReference("")
-        val sem = Semaphore(4)
+        val testedCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val hardFailCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val hostSem = Semaphore(3)
+
         runBlocking(Dispatchers.IO) {
             supervisorScope {
-                val jobs = samples.map { ch ->
+                val hostJobs = byHost.values.map { hostChannels ->
                     async {
-                        if (foundOk.get()) return@async
-                        sem.withPermit {
-                            if (foundOk.get()) return@withPermit
-                            val err = try {
-                                probeSingleStream(ch.url)
-                            } catch (ce: CancellationException) {
-                                throw ce
-                            }
-                            if (err == null) {
-                                if (foundOk.compareAndSet(false, true)) {
-                                    this@supervisorScope.coroutineContext.cancelChildren()
+                        hostSem.withPermit {
+                            for (ch in hostChannels) {
+                                if (foundOk.get()) break
+                                val err = try {
+                                    probeSingleStream(ch.url)
+                                } catch (ce: CancellationException) {
+                                    throw ce
                                 }
-                            } else {
-                                lastReason.compareAndSet("", err)
-                                lastReason.set(err)
+                                testedCount.incrementAndGet()
+                                if (err == null) {
+                                    if (foundOk.compareAndSet(false, true)) {
+                                        this@supervisorScope.coroutineContext.cancelChildren()
+                                    }
+                                    break
+                                } else {
+                                    lastReason.set(err)
+                                    if (err == "HTTP 401" || err == "HTTP 458" || err == "UnknownHostException") {
+                                        hardFailCount.incrementAndGet()
+                                    }
+                                }
+                                delay(250L)
                             }
                         }
                     }
                 }
-                for (job in jobs) {
+                for (job in hostJobs) {
                     runCatching { job.await() }
                 }
             }
         }
+
         if (foundOk.get()) {
-            return "ok" to ""
+            return DeepPlaylistProbeResult(
+                status = "ok",
+                lastError = "",
+                testedCount = testedCount.get().coerceAtLeast(1),
+                okCount = 1,
+                hardDeadAccount = false,
+                xtreamCheck = xtreamCheck,
+                sampleHost = firstHost,
+                accountKey = accountKey,
+            )
         }
-        val reason = lastReason.get().ifBlank { "timeout" }
-        return "warn" to "Playlist valida ($totalChannels canali), ma i flussi di prova non rispondono ($reason)"
+
+        // If Xtream player_api.php explicitly confirmed the subscription is Active, trust it and avoid false dead/warn quarantine
+        if (xtreamCheck?.reachable == true && xtreamCheck.active && hardFailCount.get() < 4) {
+            return DeepPlaylistProbeResult(
+                status = "ok",
+                lastError = "",
+                testedCount = testedCount.get(),
+                okCount = 1,
+                hardDeadAccount = false,
+                xtreamCheck = xtreamCheck,
+                sampleHost = firstHost,
+                accountKey = accountKey,
+            )
+        }
+
+        val tested = testedCount.get()
+        val hardDead = (xtreamCheck?.reachable == true && !xtreamCheck.active && xtreamCheck.status in setOf("Expired", "Banned", "Disabled", "AuthFailed") && tested >= 2) ||
+            (hardFailCount.get() >= 5 && tested >= 5)
+        val reason = xtreamCheck?.takeIf { it.reachable && !it.active }?.let { "Account ${it.status}${if (it.error.isNotBlank()) " (${it.error})" else ""}" }
+            ?: lastReason.get().ifBlank { "timeout" }
+        return DeepPlaylistProbeResult(
+            status = "warn",
+            lastError = "Playlist valida ($totalChannels canali), ma i flussi di prova non rispondono ($reason)",
+            testedCount = tested,
+            okCount = 0,
+            hardDeadAccount = hardDead,
+            xtreamCheck = xtreamCheck,
+            sampleHost = firstHost,
+            accountKey = accountKey,
+        )
     }
 
     fun probeMixCandidates(
@@ -813,6 +1025,19 @@ class PlaylistManager(context: Context) {
         } catch (error: Exception) {
             null to error.javaClass.simpleName
         }
+    }
+
+    fun probeSingleStreamForHealth(rawUrl: String): Pair<Boolean, Int> {
+        val clean = rawUrl.trim()
+        if (!clean.startsWith("http://") && !clean.startsWith("https://")) return false to 0
+        val (code, _) = probeGetCode(clean, CHROME_USER_AGENT)
+        if (code != null && code in 200..399) return true to code
+        if (code == null || code in setOf(400, 401, 403, 405, 406, 416, 451)) {
+            val (vlcCode, _) = probeGetCode(clean, VLC_USER_AGENT)
+            if (vlcCode != null && vlcCode in 200..399) return true to vlcCode
+            return false to (vlcCode ?: code ?: 0)
+        }
+        return false to code
     }
 
     private fun probeSingleStream(rawUrl: String, isPlaylistUrl: Boolean = false): String? {

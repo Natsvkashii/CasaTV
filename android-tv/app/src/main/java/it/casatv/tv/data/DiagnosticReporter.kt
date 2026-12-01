@@ -61,9 +61,14 @@ class DiagnosticReporter(
     private val appContext: Context,
     private val api: CasaApi,
 ) {
+    private data class QueuedEvent(
+        val json: JsonObject,
+        val retries: Int = 0,
+    )
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val queueLock = Any()
-    private val queue = ArrayDeque<JsonObject>()
+    private val queue = ArrayDeque<QueuedEvent>()
     private val throttles = ConcurrentHashMap<String, Long>()
     private val flushMutex = Mutex()
     private var flushJob: Job? = null
@@ -138,7 +143,7 @@ class DiagnosticReporter(
                 while (queue.size >= MAX_QUEUE_SIZE) {
                     queue.removeFirst()
                 }
-                queue.addLast(event)
+                queue.addLast(QueuedEvent(event, retries = 0))
                 queueSize = queue.size
             }
 
@@ -183,12 +188,12 @@ class DiagnosticReporter(
                     }
                 }
                 if (batch.isEmpty()) break
-                val ok = api.sendDiagnosticEvents(JsonArray(batch))
+                val ok = api.sendDiagnosticEvents(JsonArray(batch.map { it.json }))
                 if (!ok) {
                     synchronized(queueLock) {
                         for (item in batch.asReversed()) {
-                            if (queue.size < MAX_QUEUE_SIZE) {
-                                queue.addFirst(item)
+                            if (item.retries < 2 && queue.size < MAX_QUEUE_SIZE) {
+                                queue.addFirst(item.copy(retries = item.retries + 1))
                             }
                         }
                     }

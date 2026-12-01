@@ -1722,7 +1722,7 @@ class LiveRelayManager(context: Context) {
                 }
 
                 // Mid-stream failover to an alternate mirror if primary stalls hard
-                val needFailover = consecutiveFailures >= 4 || consecutiveSlowPollCycles >= 2
+                val needFailover = consecutiveFailures >= 3 || consecutiveSlowPollCycles >= 2
                 if (needFailover) {
                     if (consecutiveSlowPollCycles >= 2) {
                         recordStreamStall(active.candidateUrl, state.canonicalGroupKey)
@@ -2214,6 +2214,13 @@ class LiveRelayManager(context: Context) {
         return "r_$hex"
     }
 
+    fun hasActiveViewers(): Boolean {
+        val now = System.currentTimeMillis()
+        return relays.values.any { state ->
+            state.status == "active" && (now - state.lastAccessAtMs) < 30_000L
+        }
+    }
+
     companion object {
         private const val MAX_ACTIVE_RELAYS = 6
         private const val MAX_HLS_RING_SEGMENTS = 24
@@ -2223,7 +2230,7 @@ class LiveRelayManager(context: Context) {
         private const val PREWARM_IDLE_TIMEOUT_MS = 45_000L
         private const val HARD_IDLE_TIMEOUT_MS = 120_000L
         private const val FILE_DELETE_GRACE_MS = 60_000L
-        private const val STARTUP_AWAIT_MS = 5_500L
+        private const val STARTUP_AWAIT_MS = 7_500L
         private const val INITIAL_MAX_BANDWIDTH_BPS = 7_200_000
         private const val PREFERRED_CACHE_TTL_MS = 30 * 60 * 1000L
         private const val HEALTH_TTL_MS = 30 * 60 * 1000L

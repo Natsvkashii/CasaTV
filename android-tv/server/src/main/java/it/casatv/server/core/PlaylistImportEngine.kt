@@ -65,6 +65,46 @@ class PlaylistImportEngine private constructor(context: Context) {
     private val pendingQueueCount = AtomicInteger(0)
     @Volatile
     private var needsCanonicalRebuild: Boolean = false
+    @Volatile
+    var playbackActiveCheck: (() -> Boolean)? = null
+    @Volatile
+    var pausedForPlayback: Boolean = false
+        private set
+
+    private fun pauseWhilePlaybackActiveBlocking(jobId: String) {
+        if (playbackActiveCheck?.invoke() != true) {
+            pausedForPlayback = false
+            return
+        }
+        pausedForPlayback = true
+        updateJob(jobId) {
+            it.copy(statusMessage = "In pausa automatica (riproduzione in corso)…")
+        }
+        while (playbackActiveCheck?.invoke() == true) {
+            try {
+                Thread.sleep(1_500L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                break
+            }
+        }
+        pausedForPlayback = false
+    }
+
+    private suspend fun pauseWhilePlaybackActive(jobId: String) {
+        if (playbackActiveCheck?.invoke() != true) {
+            pausedForPlayback = false
+            return
+        }
+        pausedForPlayback = true
+        updateJob(jobId) {
+            it.copy(statusMessage = "In pausa automatica (riproduzione in corso)…")
+        }
+        while (playbackActiveCheck?.invoke() == true) {
+            delay(1_500L)
+        }
+        pausedForPlayback = false
+    }
 
     private sealed interface QueuedImport {
         val jobId: String
@@ -446,6 +486,7 @@ class PlaylistImportEngine private constructor(context: Context) {
                 totalChannels = 0
             } else if (M3uParser.isPlsContent(firstSample) && totalBytes <= 16L * 1024L * 1024L) {
                 M3uParser.streamParse(workingFile, playlistId, batchSize = BATCH_SIZE, fastCountryOnly = false) { batch, bytesApprox ->
+                    pauseWhilePlaybackActiveBlocking(jobId)
                     val (linked, nextN) = db.upsertChannelBatch(
                         playlistId = playlistId,
                         batch = batch,
@@ -500,6 +541,7 @@ class PlaylistImportEngine private constructor(context: Context) {
 
                     for ((batch, bytesDelta) in batchChannel) {
                         if (batch.isNotEmpty()) {
+                            pauseWhilePlaybackActive(jobId)
                             val (linked, nextN) = db.upsertChannelBatch(
                                 playlistId = playlistId,
                                 batch = batch,

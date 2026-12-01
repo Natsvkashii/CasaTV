@@ -3,7 +3,7 @@
 import { WORLD_MAP_GRATICULE, WORLD_MAP_REGIONS } from './world-map-data.js?v=26.11.025';
 
 const GITHUB_REPO = 'Natsvkashii/CasaTV';
-const WEB_APP_VERSION = '26.11.062';
+const WEB_APP_VERSION = '26.11.063';
 const LOW_RAM_WEB =
   typeof navigator !== 'undefined' &&
   Number(navigator.deviceMemory || 0) > 0 &&
@@ -7012,6 +7012,21 @@ function renderSettingsServer(detail) {
       <div id="buf-diag-container" style="display:flex;flex-direction:column;gap:6px;max-height:260px;overflow-y:auto">
         <p style="margin:0;color:var(--dim);font-size:12px">${t('Premi "Aggiorna log buffering" per analizzare gli eventi.', 'Press "Refresh buffering logs" to inspect events.')}</p>
       </div>
+    </section>
+
+    <section class="settings-card">
+      <div class="settings-card-head">
+        <h3>${t('Salute Flussi & Pulizia Database', 'Stream Health & Database Maintenance')}</h3>
+        <p>${t('Verifica le playlist in avviso senza rimuovere flussi non-24/7 o saltuari e mantiene il database compatto.', 'Deep-checks warn playlists while protecting intermittent non-24/7 streams, and keeps the database lightweight.')}</p>
+      </div>
+      <div class="btn-row" style="margin-bottom:8px">
+        <button type="button" class="casa-btn ghost sm" id="btn-maint-refresh">${SVG_ICONS.refresh || SVG_ICONS.settings} ${t('Stato manutenzione', 'Refresh status')}</button>
+        <button type="button" class="casa-btn ghost sm" id="btn-maint-verify-warn">${t('Verifica playlist in avviso', 'Verify warn playlists')}</button>
+        <button type="button" class="casa-btn ghost sm" id="btn-maint-cleanup">${t('Esegui pulizia sicura', 'Run safe cleanup')}</button>
+      </div>
+      <div id="maint-status-container" style="display:flex;flex-direction:column;gap:6px">
+        <p style="margin:0;color:var(--dim);font-size:12px">${t('Premi "Stato manutenzione" per caricare i dettagli di quarantena e pulizia.', 'Press "Refresh status" to load quarantine & cleanup stats.')}</p>
+      </div>
     </section>`
     : renderAdminGateCardHtml({
         heading: t('Impostazioni Server & Dispositivi', 'Server Settings & Connected Users'),
@@ -7113,6 +7128,59 @@ function renderSettingsServer(detail) {
     }
   };
   $('#btn-load-buf-diag', detail)?.addEventListener('click', loadBufferingDiagUi);
+  const loadMaintUi = async () => {
+    const box = $('#maint-status-container', detail);
+    if (!box) return;
+    try {
+      const m = await api('/api/maintenance/status');
+      const statusBadge = m.running
+        ? `<span style="color:var(--amber)">${esc(m.phase)} (${m.progressDone}/${m.progressTotal})</span>`
+        : `<span style="color:var(--accent)">${t('Pronto', 'Idle')}</span>`;
+      box.innerHTML = `
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;font-size:12px">
+          <div class="device-row" style="flex-direction:column;align-items:flex-start;gap:2px">
+            <span style="color:var(--dim)">${t('Playlist OK / Avviso / Disab.', 'Playlists OK / Warn / Off')}</span>
+            <strong>${fmtNum(m.playlistsOk)} / ${fmtNum(m.playlistsWarn)} / ${fmtNum(m.playlistsDisabled)}</strong>
+          </div>
+          <div class="device-row" style="flex-direction:column;align-items:flex-start;gap:2px">
+            <span style="color:var(--dim)">${t('Account Osserv. / Quarantena', 'Accounts Suspect / Quar.')}</span>
+            <strong>${fmtNum(m.accountsSuspect)} / ${fmtNum(m.accountsQuarantine)}</strong>
+          </div>
+          <div class="device-row" style="flex-direction:column;align-items:flex-start;gap:2px">
+            <span style="color:var(--dim)">${t('Flussi Cooldown / Quar. / Non-24/7', 'Sources Cooldown / Quar. / Interm.')}</span>
+            <strong>${fmtNum(m.sourcesCooldown)} / ${fmtNum(m.sourcesQuarantine)} / ${fmtNum(m.intermittentCount)}</strong>
+          </div>
+          <div class="device-row" style="flex-direction:column;align-items:flex-start;gap:2px">
+            <span style="color:var(--dim)">${t('Stato', 'Status')}</span>
+            <strong>${statusBadge}</strong>
+          </div>
+        </div>
+        ${m.lastSummary ? `<div style="font-size:12px;color:var(--muted)">${esc(m.lastSummary)}</div>` : ''}
+      `;
+    } catch (err) {
+      box.innerHTML = `<p style="margin:0;color:var(--red);font-size:12px">${esc(err.message)}</p>`;
+    }
+  };
+  $('#btn-maint-refresh', detail)?.addEventListener('click', loadMaintUi);
+  $('#btn-maint-verify-warn', detail)?.addEventListener('click', async () => {
+    try {
+      await api('/api/maintenance/verify-warn', { method: 'POST', body: JSON.stringify({ limit: 100 }) });
+      toast(t('Verifica approfondita delle playlist in avviso avviata', 'Deep warn-playlist verification started'));
+      loadMaintUi();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+  $('#btn-maint-cleanup', detail)?.addEventListener('click', async () => {
+    try {
+      await api('/api/maintenance/run-cleanup', { method: 'POST', body: JSON.stringify({ purgeConfirmedDeadPlaylists: false }) });
+      toast(t('Pulizia sicura del database avviata', 'Safe database cleanup started'));
+      loadMaintUi();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+  loadMaintUi();
   $$('[data-freq]', detail).forEach((b) =>
     b.addEventListener('click', () => {
       state.updateFrequency = b.dataset.freq;

@@ -53,6 +53,8 @@ class ServerDatabase private constructor(context: Context) :
     @Volatile
     private var liveCanonReady: Boolean = false
     @Volatile
+    private var vodCanonReady: Boolean = false
+    @Volatile
     private var vodGlobalIndexesReady: Boolean = false
     private val vodGlobalIndexesLock = Any()
     private val liveCanonLock = Any()
@@ -89,10 +91,45 @@ class ServerDatabase private constructor(context: Context) :
         val avgLatencyMs: Long,
         val lastStallAt: Long,
         val updatedAt: Long,
+        val state: String = "active",
+        val isIntermittent: Boolean = false,
+        val activeHoursMask: Int = 0,
+        val activeDowMask: Int = 0,
+        val lastHttpCode: Int = 0,
+        val failWindows: Int = 0,
+        val lastFailWindowAt: Long = 0L,
+        val firstFailAt: Long = 0L,
+        val lastOkAt: Long = 0L,
+        val quarantinedAt: Long = 0L,
+    )
+
+    data class ProviderAccountRow(
+        val accountKey: String,
+        val playlistId: String,
+        val host: String,
+        val kind: String = "m3u",
+        val state: String = "active", // active | suspect | quarantine | purge_ready
+        val xtreamStatus: String = "",
+        val xtreamExpDate: Long = 0L,
+        val failWindows: Int = 0,
+        val lastFailWindowAt: Long = 0L,
+        val firstFailedAt: Long = 0L,
+        val lastOkAt: Long = 0L,
+        val lastCheckedAt: Long = 0L,
+        val lastError: String = "",
+        val quarantinedAt: Long = 0L,
+        val updatedAt: Long = 0L,
     )
 
     private val sourcePrefsCache = ConcurrentHashMap<String, String>()
     private val sourceHealthCache = ConcurrentHashMap<String, PersistedSourceHealth>()
+    private val pendingHealthWrites = ConcurrentHashMap<String, PersistedSourceHealth>()
+    private val healthFlushScheduled = AtomicBoolean(false)
+    private val providerAccountByPlaylistCache = ConcurrentHashMap<String, ProviderAccountRow>()
+    private val recentDiagKeysLock = Any()
+    private val recentDiagKeys = object : LinkedHashMap<String, Long>(2048, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean = size > 2048
+    }
     @Volatile
     private var sourceMetaLoaded = false
     private val sourceMetaLoadLock = Any()
@@ -943,6 +980,10 @@ class ServerDatabase private constructor(context: Context) :
                 .use { if (it.moveToFirst()) it.getString(0) else "" }
             ver == LIVE_CANON_VERSION && db.rawQuery("SELECT 1 FROM live_canonical_map LIMIT 1", null).use { it.moveToFirst() }
         }.getOrDefault(false)
+        vodCanonReady = runCatching {
+            db.rawQuery("SELECT val FROM search_meta WHERE key = 'vod_canon_ready'", null)
+                .use { if (it.moveToFirst()) it.getString(0) == "1" else false }
+        }.getOrDefault(false)
         runCatching {
             val hasLinks = db.rawQuery("SELECT 1 FROM playlist_channels LIMIT 1", null).use {
                 it.moveToFirst()
@@ -1041,10 +1082,77 @@ class ServerDatabase private constructor(context: Context) :
                 success_count INTEGER NOT NULL DEFAULT 0,
                 avg_latency_ms INTEGER NOT NULL DEFAULT 0,
                 last_stall_at INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                state TEXT NOT NULL DEFAULT 'active',
+                is_intermittent INTEGER NOT NULL DEFAULT 0,
+                active_hours_mask INTEGER NOT NULL DEFAULT 0,
+                active_dow_mask INTEGER NOT NULL DEFAULT 0,
+                last_http_code INTEGER NOT NULL DEFAULT 0,
+                fail_windows INTEGER NOT NULL DEFAULT 0,
+                last_fail_window_at INTEGER NOT NULL DEFAULT 0,
+                first_fail_at INTEGER NOT NULL DEFAULT 0,
+                last_ok_at INTEGER NOT NULL DEFAULT 0,
+                quarantined_at INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent(),
+        )
+        val extraHealthCols = listOf(
+            "state" to "ALTER TABLE source_health ADD COLUMN state TEXT NOT NULL DEFAULT 'active'",
+            "is_intermittent" to "ALTER TABLE source_health ADD COLUMN is_intermittent INTEGER NOT NULL DEFAULT 0",
+            "active_hours_mask" to "ALTER TABLE source_health ADD COLUMN active_hours_mask INTEGER NOT NULL DEFAULT 0",
+            "active_dow_mask" to "ALTER TABLE source_health ADD COLUMN active_dow_mask INTEGER NOT NULL DEFAULT 0",
+            "last_http_code" to "ALTER TABLE source_health ADD COLUMN last_http_code INTEGER NOT NULL DEFAULT 0",
+            "fail_windows" to "ALTER TABLE source_health ADD COLUMN fail_windows INTEGER NOT NULL DEFAULT 0",
+            "last_fail_window_at" to "ALTER TABLE source_health ADD COLUMN last_fail_window_at INTEGER NOT NULL DEFAULT 0",
+            "first_fail_at" to "ALTER TABLE source_health ADD COLUMN first_fail_at INTEGER NOT NULL DEFAULT 0",
+            "last_ok_at" to "ALTER TABLE source_health ADD COLUMN last_ok_at INTEGER NOT NULL DEFAULT 0",
+            "quarantined_at" to "ALTER TABLE source_health ADD COLUMN quarantined_at INTEGER NOT NULL DEFAULT 0",
+        )
+        for ((col, sql) in extraHealthCols) {
+            ensureColumn(db, "source_health", col, sql)
+        }
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS provider_accounts (
+                account_key TEXT PRIMARY KEY,
+                playlist_id TEXT NOT NULL,
+                host TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'm3u',
+                state TEXT NOT NULL DEFAULT 'active',
+                xtream_status TEXT NOT NULL DEFAULT '',
+                xtream_exp_date INTEGER NOT NULL DEFAULT 0,
+                fail_windows INTEGER NOT NULL DEFAULT 0,
+                last_fail_window_at INTEGER NOT NULL DEFAULT 0,
+                first_failed_at INTEGER NOT NULL DEFAULT 0,
+                last_ok_at INTEGER NOT NULL DEFAULT 0,
+                last_checked_at INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT NOT NULL DEFAULT '',
+                quarantined_at INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent(),
         )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_provider_accounts_playlist ON provider_accounts(playlist_id)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_provider_accounts_state ON provider_accounts(state)")
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS vod_canonical_catalog (
+                dedup_key TEXT PRIMARY KEY,
+                channel_id TEXT NOT NULL,
+                content_type TEXT NOT NULL,
+                name_norm TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                country TEXT NOT NULL DEFAULT '',
+                category TEXT NOT NULL DEFAULT '',
+                lang_flags TEXT NOT NULL DEFAULT '',
+                source_count INTEGER NOT NULL DEFAULT 1,
+                number INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_vod_canon_type_name ON vod_canonical_catalog(content_type, name_norm, number)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_vod_canon_name ON vod_canonical_catalog(name_norm, number)")
         db.execSQL(
             """
             CREATE TABLE IF NOT EXISTS vod_posters (
@@ -1070,7 +1178,12 @@ class ServerDatabase private constructor(context: Context) :
                     }
                 }
                 db.rawQuery(
-                    "SELECT url, stall_count, fail_count, success_count, avg_latency_ms, last_stall_at, updated_at FROM source_health",
+                    """
+                    SELECT url, stall_count, fail_count, success_count, avg_latency_ms, last_stall_at, updated_at,
+                           state, is_intermittent, active_hours_mask, active_dow_mask, last_http_code,
+                           fail_windows, last_fail_window_at, first_fail_at, last_ok_at, quarantined_at
+                    FROM source_health
+                    """.trimIndent(),
                     null,
                 ).use { c ->
                     while (c.moveToNext()) {
@@ -1083,7 +1196,35 @@ class ServerDatabase private constructor(context: Context) :
                                 avgLatencyMs = c.getLong(4),
                                 lastStallAt = c.getLong(5),
                                 updatedAt = c.getLong(6),
+                                state = c.getString(7)?.ifBlank { "active" } ?: "active",
+                                isIntermittent = c.getInt(8) != 0,
+                                activeHoursMask = c.getInt(9),
+                                activeDowMask = c.getInt(10),
+                                lastHttpCode = c.getInt(11),
+                                failWindows = c.getInt(12),
+                                lastFailWindowAt = c.getLong(13),
+                                firstFailAt = c.getLong(14),
+                                lastOkAt = c.getLong(15),
+                                quarantinedAt = c.getLong(16),
                             )
+                        }
+                    }
+                }
+                runCatching {
+                    db.rawQuery(
+                        """
+                        SELECT account_key, playlist_id, host, kind, state, xtream_status, xtream_exp_date,
+                               fail_windows, last_fail_window_at, first_failed_at, last_ok_at,
+                               last_checked_at, last_error, quarantined_at, updated_at
+                        FROM provider_accounts
+                        """.trimIndent(),
+                        null,
+                    ).use { c ->
+                        while (c.moveToNext()) {
+                            val row = readProviderAccount(c)
+                            if (row.playlistId.isNotBlank()) {
+                                providerAccountByPlaylistCache[row.playlistId] = row
+                            }
                         }
                     }
                 }
@@ -1091,6 +1232,24 @@ class ServerDatabase private constructor(context: Context) :
             sourceMetaLoaded = true
         }
     }
+
+    private fun readProviderAccount(c: Cursor): ProviderAccountRow = ProviderAccountRow(
+        accountKey = c.getString(0).orEmpty(),
+        playlistId = c.getString(1).orEmpty(),
+        host = c.getString(2).orEmpty(),
+        kind = c.getString(3).orEmpty(),
+        state = c.getString(4).orEmpty().ifBlank { "active" },
+        xtreamStatus = c.getString(5).orEmpty(),
+        xtreamExpDate = c.getLong(6),
+        failWindows = c.getInt(7),
+        lastFailWindowAt = c.getLong(8),
+        firstFailedAt = c.getLong(9),
+        lastOkAt = c.getLong(10),
+        lastCheckedAt = c.getLong(11),
+        lastError = c.getString(12).orEmpty(),
+        quarantinedAt = c.getLong(13),
+        updatedAt = c.getLong(14),
+    )
 
     fun canonicalGroupKeyForChannel(channel: IptvChannel): String {
         if (channel.isVod) return "vod:${channel.id}"
@@ -1161,11 +1320,18 @@ class ServerDatabase private constructor(context: Context) :
         }
     }
 
+    private val INTERMITTENT_NAME_RE = Regex(
+        """\[not\s*24/7\]|\bppv\b|\blive\s*event|\bevent\s*\d|\bmatch\b|\bpart[- ]?time\b|\bweekend\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
     fun recordSourceFeedback(
         groupKey: String?,
         url: String,
         event: String,
         latencyMs: Long = -1L,
+        httpStatus: Int = 0,
+        channelName: String = "",
     ) {
         val cleanUrl = url.trim()
         if (cleanUrl.isBlank()) return
@@ -1173,6 +1339,11 @@ class ServerDatabase private constructor(context: Context) :
         val now = System.currentTimeMillis()
         val cleanEvent = event.trim().lowercase(Locale.ROOT)
         val prev = sourceHealthCache[cleanUrl] ?: PersistedSourceHealth(0, 0, 0, 0L, 0L, 0L)
+        val cal = java.util.Calendar.getInstance()
+        val hourBit = 1 shl cal.get(java.util.Calendar.HOUR_OF_DAY).coerceIn(0, 23)
+        val dowBit = 1 shl ((cal.get(java.util.Calendar.DAY_OF_WEEK) - 1).coerceIn(0, 6))
+        val nameIntermittent = channelName.isNotBlank() && INTERMITTENT_NAME_RE.containsMatchIn(channelName)
+
         val next = when (cleanEvent) {
             "manual_select" -> {
                 if (!groupKey.isNullOrBlank()) setPreferredSource(groupKey, cleanUrl)
@@ -1183,6 +1354,16 @@ class ServerDatabase private constructor(context: Context) :
                     avgLatencyMs = if (latencyMs > 0L) latencyMs else prev.avgLatencyMs,
                     lastStallAt = 0L,
                     updatedAt = now,
+                    state = "active",
+                    isIntermittent = prev.isIntermittent || nameIntermittent || prev.state != "active",
+                    activeHoursMask = prev.activeHoursMask or hourBit,
+                    activeDowMask = prev.activeDowMask or dowBit,
+                    lastHttpCode = 200,
+                    failWindows = 0,
+                    lastFailWindowAt = 0L,
+                    firstFailAt = 0L,
+                    lastOkAt = now,
+                    quarantinedAt = 0L,
                 )
             }
             "stall", "buffering" -> {
@@ -1196,6 +1377,8 @@ class ServerDatabase private constructor(context: Context) :
                     lastStallAt = now,
                     avgLatencyMs = if (latencyMs > 0L) latencyMs else prev.avgLatencyMs,
                     updatedAt = now,
+                    state = if (prev.state == "active" && newStalls >= 2) "cooldown" else prev.state,
+                    isIntermittent = prev.isIntermittent || nameIntermittent,
                 )
             }
             "error" -> {
@@ -1203,9 +1386,37 @@ class ServerDatabase private constructor(context: Context) :
                 if (!groupKey.isNullOrBlank() && newFails >= 2 && sourcePrefsCache[groupKey] == cleanUrl) {
                     clearPreferredSource(groupKey)
                 }
+                val isInterm = prev.isIntermittent || nameIntermittent
+                val newWindow = prev.lastFailWindowAt == 0L || (now - prev.lastFailWindowAt) >= 6L * 3600_000L
+                val failWindows = if (newWindow) (prev.failWindows + 1).coerceAtMost(50) else prev.failWindows
+                val lastWinAt = if (newWindow) now else prev.lastFailWindowAt
+                val firstFailAt = if (prev.firstFailAt > 0L) prev.firstFailAt else now
+                val ageMs = now - firstFailAt
+                val shouldQuarantine = if (isInterm) {
+                    failWindows >= 6 && ageMs >= 21L * 86_400_000L
+                } else {
+                    (httpStatus == 410 && failWindows >= 2) ||
+                        (failWindows >= 4 && ageMs >= 7L * 86_400_000L)
+                }
+                val nextState = when {
+                    prev.state == "purge_ready" -> "purge_ready"
+                    prev.state == "quarantine" || shouldQuarantine -> "quarantine"
+                    else -> "cooldown"
+                }
+                val qAt = when {
+                    nextState == "quarantine" && prev.quarantinedAt <= 0L -> now
+                    else -> prev.quarantinedAt
+                }
                 prev.copy(
                     failCount = newFails,
                     updatedAt = now,
+                    state = nextState,
+                    isIntermittent = isInterm,
+                    lastHttpCode = if (httpStatus > 0) httpStatus else prev.lastHttpCode,
+                    failWindows = failWindows,
+                    lastFailWindowAt = lastWinAt,
+                    firstFailAt = firstFailAt,
+                    quarantinedAt = qAt,
                 )
             }
             "healthy" -> {
@@ -1214,47 +1425,149 @@ class ServerDatabase private constructor(context: Context) :
                     prev.avgLatencyMs <= 0L -> latencyMs
                     else -> ((prev.avgLatencyMs * 7L) + (latencyMs * 3L)) / 10L
                 }
+                // Positive flapping: if it recovered from cooldown/quarantine/error, mark as intermittent so we never prematurely purge it!
+                val flappedBack = prev.failCount > 0 || prev.failWindows > 0 || prev.state != "active"
                 prev.copy(
                     stallCount = (prev.stallCount - 1).coerceAtLeast(0),
                     failCount = 0,
                     successCount = (prev.successCount + 1).coerceAtMost(50),
                     avgLatencyMs = emaLatency,
                     updatedAt = now,
+                    state = "active",
+                    isIntermittent = prev.isIntermittent || nameIntermittent || flappedBack,
+                    activeHoursMask = prev.activeHoursMask or hourBit,
+                    activeDowMask = prev.activeDowMask or dowBit,
+                    lastHttpCode = 200,
+                    failWindows = 0,
+                    lastFailWindowAt = 0L,
+                    firstFailAt = 0L,
+                    lastOkAt = now,
+                    quarantinedAt = 0L,
                 )
             }
             else -> prev.copy(updatedAt = now)
         }
         sourceHealthCache[cleanUrl] = next
-        synchronized(writeLock) {
-            runCatching {
+        pendingHealthWrites[cleanUrl] = next
+        if (healthFlushScheduled.compareAndSet(false, true)) {
+            runCatching { clientTouchExecutor.execute { flushPendingSourceHealth() } }
+                .onFailure { healthFlushScheduled.set(false) }
+        }
+    }
+
+    private fun flushPendingSourceHealth() {
+        try {
+            val batch = ArrayList<Pair<String, PersistedSourceHealth>>()
+            val it = pendingHealthWrites.entries.iterator()
+            while (it.hasNext()) {
+                val entry = it.next()
+                batch += entry.key to entry.value
+                pendingHealthWrites.remove(entry.key, entry.value)
+            }
+            if (batch.isEmpty()) return
+            synchronized(writeLock) {
                 val db = writableDatabase
-                createExtraTables(db)
-                val cv = ContentValues().apply {
-                    put("url", cleanUrl)
-                    put("stall_count", next.stallCount)
-                    put("fail_count", next.failCount)
-                    put("success_count", next.successCount)
-                    put("avg_latency_ms", next.avgLatencyMs)
-                    put("last_stall_at", next.lastStallAt)
-                    put("updated_at", next.updatedAt)
+                db.beginTransaction()
+                try {
+                    db.compileStatement(
+                        """
+                        INSERT OR REPLACE INTO source_health(
+                            url, stall_count, fail_count, success_count, avg_latency_ms, last_stall_at, updated_at,
+                            state, is_intermittent, active_hours_mask, active_dow_mask, last_http_code,
+                            fail_windows, last_fail_window_at, first_fail_at, last_ok_at, quarantined_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """.trimIndent(),
+                    ).use { stmt ->
+                        for ((u, h) in batch) {
+                            stmt.clearBindings()
+                            stmt.bindString(1, u)
+                            stmt.bindLong(2, h.stallCount.toLong())
+                            stmt.bindLong(3, h.failCount.toLong())
+                            stmt.bindLong(4, h.successCount.toLong())
+                            stmt.bindLong(5, h.avgLatencyMs)
+                            stmt.bindLong(6, h.lastStallAt)
+                            stmt.bindLong(7, h.updatedAt)
+                            stmt.bindString(8, h.state)
+                            stmt.bindLong(9, if (h.isIntermittent) 1L else 0L)
+                            stmt.bindLong(10, h.activeHoursMask.toLong())
+                            stmt.bindLong(11, h.activeDowMask.toLong())
+                            stmt.bindLong(12, h.lastHttpCode.toLong())
+                            stmt.bindLong(13, h.failWindows.toLong())
+                            stmt.bindLong(14, h.lastFailWindowAt)
+                            stmt.bindLong(15, h.firstFailAt)
+                            stmt.bindLong(16, h.lastOkAt)
+                            stmt.bindLong(17, h.quarantinedAt)
+                            stmt.executeInsert()
+                        }
+                    }
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
                 }
-                db.insertWithOnConflict("source_health", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+        } catch (err: Throwable) {
+            Log.w("CasaDB", "flushPendingSourceHealth failed: ${err.message}")
+        } finally {
+            healthFlushScheduled.set(false)
+            if (pendingHealthWrites.isNotEmpty() && healthFlushScheduled.compareAndSet(false, true)) {
+                runCatching { clientTouchExecutor.execute { flushPendingSourceHealth() } }
+                    .onFailure { healthFlushScheduled.set(false) }
             }
         }
     }
 
-    fun persistentSourceScoreAdjustment(groupKey: String?, url: String): Int {
+    fun updateSourceHealthState(url: String, newState: String) {
+        val clean = url.trim()
+        if (clean.isBlank()) return
+        ensureSourceMetaLoaded()
+        val prev = sourceHealthCache[clean] ?: return
+        val next = prev.copy(state = newState, updatedAt = System.currentTimeMillis())
+        sourceHealthCache[clean] = next
+        pendingHealthWrites[clean] = next
+        if (healthFlushScheduled.compareAndSet(false, true)) {
+            runCatching { clientTouchExecutor.execute { flushPendingSourceHealth() } }
+                .onFailure { healthFlushScheduled.set(false) }
+        }
+    }
+
+    fun snapshotSourceHealth(): Map<String, PersistedSourceHealth> {
+        ensureSourceMetaLoaded()
+        return LinkedHashMap(sourceHealthCache)
+    }
+
+    fun persistentSourceScoreAdjustment(
+        groupKey: String?,
+        url: String,
+        playlistId: String? = null,
+    ): Int {
         ensureSourceMetaLoaded()
         val cleanUrl = url.trim()
         val entry = sourceHealthCache[cleanUrl]
         val now = System.currentTimeMillis()
         val recentStall = entry != null && entry.lastStallAt > 0L && (now - entry.lastStallAt) < 24L * 3600_000L
         var adj = 0
+        if (!playlistId.isNullOrBlank()) {
+            val accState = providerAccountByPlaylistCache[playlistId]?.state
+            if (accState == "quarantine" || accState == "purge_ready") {
+                adj += 1500
+            } else if (accState == "suspect") {
+                adj += 450
+            }
+        }
         val prefUrl = if (!groupKey.isNullOrBlank()) sourcePrefsCache[groupKey] else null
-        if (prefUrl == cleanUrl && (!recentStall || (entry?.stallCount ?: 0) == 0)) {
+        if (prefUrl == cleanUrl && (!recentStall || (entry?.stallCount ?: 0) == 0) && entry?.state != "quarantine" && entry?.state != "purge_ready") {
             adj -= 250
         }
         if (entry != null) {
+            when (entry.state) {
+                "purge_ready", "quarantine" -> adj += 1200
+                "cooldown" -> adj += 280
+            }
+            if (entry.lastHttpCode in setOf(401, 458)) {
+                adj += 900
+            } else if (entry.lastHttpCode in setOf(403, 404, 410)) {
+                adj += 450
+            }
             if (recentStall && entry.stallCount > 0) {
                 adj += (entry.stallCount * 80).coerceAtMost(400)
             }
@@ -1266,7 +1579,7 @@ class ServerDatabase private constructor(context: Context) :
                 entry.avgLatencyMs > 1800L -> adj += 25
                 entry.avgLatencyMs > 1200L -> adj += 10
             }
-            if (entry.successCount > 0 && (!recentStall || entry.stallCount == 0) && entry.failCount == 0) {
+            if (entry.successCount > 0 && (!recentStall || entry.stallCount == 0) && entry.failCount == 0 && entry.state == "active") {
                 adj -= (15 + entry.successCount * 8).coerceAtMost(60)
             }
         }
@@ -2647,7 +2960,7 @@ class ServerDatabase private constructor(context: Context) :
                     { cand ->
                         if (!sortSelfByScore && cand.id == channel.id) Int.MIN_VALUE / 2
                         else alternativeReliabilityScore(cand, targetKey) +
-                            persistentSourceScoreAdjustment(effectiveGroupKey, cand.url) +
+                            persistentSourceScoreAdjustment(effectiveGroupKey, cand.url, cand.playlistId) +
                             (dynamicScoreAdjustment?.invoke(cand.url) ?: 0)
                     },
                     { it.number },
@@ -4027,7 +4340,7 @@ class ServerDatabase private constructor(context: Context) :
             arrayOf(playlistId),
         ).use { if (it.moveToFirst()) it.getInt(0) else 0 }
 
-    fun sampleChannelsForPlaylist(playlistId: String, limit: Int = 16): List<IptvChannel> {
+    fun sampleChannelsForPlaylist(playlistId: String, limit: Int = 20): List<IptvChannel> {
         val db = readableDatabase
         val bounds = db.rawQuery(
             "SELECT MIN(position), MAX(position) FROM playlist_channels WHERE playlist_id = ?",
@@ -4041,7 +4354,7 @@ class ServerDatabase private constructor(context: Context) :
         }
 
         val target = limit.coerceIn(1, 24)
-        val sampleCount = (target * 2).coerceAtMost(32)
+        val sampleCount = (target * 2).coerceAtMost(40)
         val out = ArrayList<IptvChannel>(sampleCount)
         val seenIds = HashSet<String>()
         if (bounds != null) {
@@ -4084,22 +4397,38 @@ class ServerDatabase private constructor(context: Context) :
             }
         }
         if (out.isEmpty()) return emptyList()
-        val preferred = out.filter { ch ->
+        fun isVodLike(ch: IptvChannel): Boolean {
             val raw = ch.url.lowercase(java.util.Locale.ROOT)
             val path = raw.substringBefore('?')
-            !path.endsWith(".mp4") &&
-                !path.endsWith(".mkv") &&
-                !path.endsWith(".avi") &&
-                !path.endsWith(".mov") &&
-                !path.endsWith(".m4v") &&
-                !path.endsWith(".jpg") &&
-                !path.endsWith(".jpeg") &&
-                !path.endsWith(".png") &&
-                !path.endsWith(".webp") &&
-                !raw.contains("/movie/") &&
-                !raw.contains("/series/")
+            return ch.isVod ||
+                path.endsWith(".mp4") || path.endsWith(".mkv") || path.endsWith(".avi") ||
+                path.endsWith(".mov") || path.endsWith(".m4v") ||
+                raw.contains("/movie/") || raw.contains("/series/")
         }
-        val pool = if (preferred.isNotEmpty()) preferred else out
+        fun isImageAsset(ch: IptvChannel): Boolean {
+            val path = ch.url.lowercase(java.util.Locale.ROOT).substringBefore('?')
+            return path.endsWith(".jpg") || path.endsWith(".jpeg") || path.endsWith(".png") || path.endsWith(".webp")
+        }
+        val cleanLive = out.filter { ch ->
+            !isImageAsset(ch) && !isVodLike(ch) &&
+                !ch.name.contains("[Not 24/7]", ignoreCase = true) &&
+                !ch.name.contains("[Geo-blocked]", ignoreCase = true)
+        }
+        val flaggedLive = out.filter { ch ->
+            !isImageAsset(ch) && !isVodLike(ch) &&
+                (ch.name.contains("[Not 24/7]", ignoreCase = true) || ch.name.contains("[Geo-blocked]", ignoreCase = true))
+        }
+        val vodSamples = out.filter { !isImageAsset(it) && isVodLike(it) }
+        val pool = ArrayList<IptvChannel>(target)
+        pool.addAll(cleanLive.take((target - minOf(4, vodSamples.size)).coerceAtLeast(1)))
+        pool.addAll(vodSamples.take(4))
+        if (pool.size < target) {
+            for (ch in cleanLive + flaggedLive + vodSamples) {
+                if (pool.size >= target) break
+                if (ch !in pool) pool += ch
+            }
+        }
+        if (pool.isEmpty()) pool.addAll(out)
         val distinctHostFirst = ArrayList<IptvChannel>(pool.size)
         val remainder = ArrayList<IptvChannel>(pool.size)
         val seenHosts = HashSet<String>()
@@ -4178,29 +4507,79 @@ class ServerDatabase private constructor(context: Context) :
             db.beginTransaction()
             try {
                 db.delete("playlists", "id = ?", arrayOf(id))
-                if (!skipOrphanScan) {
-                    val deletedCount = db.delete(
-                        "channels",
-                        "NOT EXISTS (SELECT 1 FROM playlist_channels pc WHERE pc.channel_id = channels.id) AND (playlist_id = ? OR NOT EXISTS (SELECT 1 FROM playlists p WHERE p.id = channels.playlist_id))",
-                        arrayOf(id),
-                    )
-                    if (deletedCount > 0) resetSearchIndexLocked(db)
-                    db.execSQL(
-                        """
-                        UPDATE channels
-                        SET playlist_id = (SELECT pc.playlist_id FROM playlist_channels pc WHERE pc.channel_id = channels.id LIMIT 1)
-                        WHERE playlist_id = ?
-                          AND EXISTS (SELECT 1 FROM playlist_channels pc WHERE pc.channel_id = channels.id)
-                        """.trimIndent(),
-                        arrayOf(id),
-                    )
-                }
+                db.delete("provider_accounts", "playlist_id = ?", arrayOf(id))
                 db.setTransactionSuccessful()
             } finally {
                 db.endTransaction()
-                invalidateCatalogCache()
             }
         }
+        providerAccountByPlaylistCache.remove(id)
+        if (!skipOrphanScan) {
+            var anyDeleted = false
+            while (true) {
+                val deletedChunk = synchronized(writeLock) {
+                    val db = writableDatabase
+                    db.beginTransaction()
+                    try {
+                        db.execSQL(
+                            """
+                            DELETE FROM channels
+                            WHERE id IN (
+                                SELECT c.id FROM channels c
+                                WHERE c.playlist_id = ?
+                                  AND NOT EXISTS (SELECT 1 FROM playlist_channels pc WHERE pc.channel_id = c.id)
+                                  AND NOT EXISTS (SELECT 1 FROM profile_library pl WHERE pl.item_id = c.id AND pl.favorite = 1)
+                                LIMIT 2000
+                            )
+                            """.trimIndent(),
+                            arrayOf(id),
+                        )
+                        val changes = db.compileStatement("SELECT changes()").use { it.simpleQueryForLong().toInt() }
+                        db.setTransactionSuccessful()
+                        changes
+                    } finally {
+                        db.endTransaction()
+                    }
+                }
+                if (deletedChunk > 0) anyDeleted = true
+                if (deletedChunk < 2_000) break
+                runCatching { Thread.sleep(15L) }
+            }
+            while (true) {
+                val updatedChunk = synchronized(writeLock) {
+                    val db = writableDatabase
+                    db.beginTransaction()
+                    try {
+                        db.execSQL(
+                            """
+                            UPDATE channels
+                            SET playlist_id = (SELECT pc.playlist_id FROM playlist_channels pc WHERE pc.channel_id = channels.id LIMIT 1)
+                            WHERE id IN (
+                                SELECT c.id FROM channels c
+                                WHERE c.playlist_id = ?
+                                  AND EXISTS (SELECT 1 FROM playlist_channels pc WHERE pc.channel_id = c.id)
+                                LIMIT 2000
+                            )
+                            """.trimIndent(),
+                            arrayOf(id),
+                        )
+                        val changes = db.compileStatement("SELECT changes()").use { it.simpleQueryForLong().toInt() }
+                        db.setTransactionSuccessful()
+                        changes
+                    } finally {
+                        db.endTransaction()
+                    }
+                }
+                if (updatedChunk < 2_000) break
+                runCatching { Thread.sleep(15L) }
+            }
+            if (anyDeleted) {
+                synchronized(writeLock) {
+                    resetSearchIndexLocked(writableDatabase)
+                }
+            }
+        }
+        invalidateCatalogCache()
     }
 
     private fun samplePlaylistChannelIds(playlistId: String): List<String> {
@@ -4473,6 +4852,13 @@ class ServerDatabase private constructor(context: Context) :
                                 "INSERT OR IGNORE INTO playlist_channels(playlist_id, channel_id, position) VALUES (?, ?, ?)",
                             ).use { insertLink ->
                                 chunk.forEachIndexed { idx, channel ->
+                                    if (vodCanonReady && channel.isVod) {
+                                        val vodKey = VodTaxonomy.normalizeVodDedupKey(channel)
+                                        val existingCnt = vodCanonicalSourceCountCached(db, vodKey)
+                                        if (existingCnt >= MAX_VOD_SOURCES_PER_TITLE) {
+                                            return@forEachIndexed
+                                        }
+                                    }
                                     val cleanLogo = channel.logo?.takeIf { it.isNotBlank() }
                                     insertCh.clearBindings()
                                     insertCh.bindString(1, channel.id)
@@ -4762,34 +5148,65 @@ class ServerDatabase private constructor(context: Context) :
             try {
                 db.compileStatement(
                     """
-                    INSERT INTO diagnostic_logs(
-                        ts_ms, source, severity, code, device_id, device_name, app_version,
-                        client_ip, channel_id, channel_name, playback_mode, relay_key,
-                        stream_url, message, details_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    SELECT 1 FROM diagnostic_logs
+                    WHERE ts_ms = ? AND code = ? AND device_id = ? AND channel_id = ?
+                    LIMIT 1
                     """.trimIndent(),
-                ).use { stmt ->
-                    for (ev in events) {
-                        val codeClean = ev.code.trim().take(64)
-                        if (codeClean.isEmpty()) continue
-                        stmt.clearBindings()
-                        stmt.bindLong(1, ev.tsMs)
-                        stmt.bindString(2, ev.source.trim().ifBlank { "tv" }.take(24))
-                        stmt.bindString(3, ev.severity.trim().ifBlank { "warn" }.lowercase().take(16))
-                        stmt.bindString(4, codeClean)
-                        stmt.bindString(5, ev.deviceId.trim().take(96))
-                        stmt.bindString(6, ev.deviceName.trim().take(96))
-                        stmt.bindString(7, ev.appVersion.trim().take(32))
-                        stmt.bindString(8, ev.clientIp.trim().take(64))
-                        stmt.bindString(9, ev.channelId.trim().take(96))
-                        stmt.bindString(10, ev.channelName.trim().take(160))
-                        stmt.bindString(11, ev.playbackMode.trim().take(24))
-                        stmt.bindString(12, ev.relayKey.trim().take(64))
-                        stmt.bindString(13, ev.streamUrl.trim().take(512))
-                        stmt.bindString(14, ev.message.trim().take(500))
-                        stmt.bindString(15, ev.detailsJson.ifBlank { "{}" }.take(4096))
-                        stmt.executeInsert()
-                        inserted += 1
+                ).use { checkDup ->
+                    db.compileStatement(
+                        """
+                        INSERT INTO diagnostic_logs(
+                            ts_ms, source, severity, code, device_id, device_name, app_version,
+                            client_ip, channel_id, channel_name, playback_mode, relay_key,
+                            stream_url, message, details_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """.trimIndent(),
+                    ).use { stmt ->
+                        for (ev in events) {
+                            val codeClean = ev.code.trim().take(64)
+                            if (codeClean.isEmpty()) continue
+                            val devClean = ev.deviceId.trim().take(96)
+                            val chClean = ev.channelId.trim().take(96)
+                            val dedupKey = "${ev.tsMs}|$devClean|$codeClean|$chClean"
+                            val seenInMem = synchronized(recentDiagKeysLock) {
+                                if (recentDiagKeys.containsKey(dedupKey)) {
+                                    true
+                                } else {
+                                    recentDiagKeys[dedupKey] = ev.tsMs
+                                    false
+                                }
+                            }
+                            if (seenInMem) continue
+                            val dupInDb = runCatching {
+                                checkDup.clearBindings()
+                                checkDup.bindLong(1, ev.tsMs)
+                                checkDup.bindString(2, codeClean)
+                                checkDup.bindString(3, devClean)
+                                checkDup.bindString(4, chClean)
+                                checkDup.simpleQueryForString()
+                                true
+                            }.getOrDefault(false)
+                            if (dupInDb) continue
+
+                            stmt.clearBindings()
+                            stmt.bindLong(1, ev.tsMs)
+                            stmt.bindString(2, ev.source.trim().ifBlank { "tv" }.take(24))
+                            stmt.bindString(3, ev.severity.trim().ifBlank { "warn" }.lowercase().take(16))
+                            stmt.bindString(4, codeClean)
+                            stmt.bindString(5, devClean)
+                            stmt.bindString(6, ev.deviceName.trim().take(96))
+                            stmt.bindString(7, ev.appVersion.trim().take(32))
+                            stmt.bindString(8, ev.clientIp.trim().take(64))
+                            stmt.bindString(9, chClean)
+                            stmt.bindString(10, ev.channelName.trim().take(160))
+                            stmt.bindString(11, ev.playbackMode.trim().take(24))
+                            stmt.bindString(12, ev.relayKey.trim().take(64))
+                            stmt.bindString(13, ev.streamUrl.trim().take(512))
+                            stmt.bindString(14, ev.message.trim().take(500))
+                            stmt.bindString(15, ev.detailsJson.ifBlank { "{}" }.take(4096))
+                            stmt.executeInsert()
+                            inserted += 1
+                        }
                     }
                 }
                 db.setTransactionSuccessful()
@@ -5042,6 +5459,313 @@ class ServerDatabase private constructor(context: Context) :
         )
     }
 
+    /* ------------------------------------------------------------------ */
+    /* Provider Accounts, VOD Canonical Catalog & Safe Auto-Pruning       */
+    /* ------------------------------------------------------------------ */
+
+    fun isVodCanonReady(): Boolean = vodCanonReady
+
+    fun hasActivePlayingClient(): Boolean {
+        val now = System.currentTimeMillis() / 1000
+        return memClients.values.any { c ->
+            c.state.equals("playing", ignoreCase = true) && (now - c.lastSeen) <= CLIENT_TTL_SECONDS
+        }
+    }
+
+    fun listFavoriteChannelIds(): Set<String> = runCatching {
+        readableDatabase.rawQuery(
+            "SELECT DISTINCT item_id FROM profile_library WHERE favorite = 1",
+            null,
+        ).use { c ->
+            buildSet {
+                while (c.moveToNext()) add(c.getString(0))
+            }
+        }
+    }.getOrDefault(emptySet())
+
+    fun isFavoriteChannelId(channelId: String): Boolean = runCatching {
+        readableDatabase.rawQuery(
+            "SELECT 1 FROM profile_library WHERE item_id = ? AND favorite = 1 LIMIT 1",
+            arrayOf(channelId),
+        ).use { it.moveToFirst() }
+    }.getOrDefault(false)
+
+    fun upsertProviderAccount(row: ProviderAccountRow) {
+        ensureSourceMetaLoaded()
+        providerAccountByPlaylistCache[row.playlistId] = row
+        synchronized(writeLock) {
+            runCatching {
+                val db = writableDatabase
+                createExtraTables(db)
+                val cv = ContentValues().apply {
+                    put("account_key", row.accountKey)
+                    put("playlist_id", row.playlistId)
+                    put("host", row.host)
+                    put("kind", row.kind)
+                    put("state", row.state)
+                    put("xtream_status", row.xtreamStatus)
+                    put("xtream_exp_date", row.xtreamExpDate)
+                    put("fail_windows", row.failWindows)
+                    put("last_fail_window_at", row.lastFailWindowAt)
+                    put("first_failed_at", row.firstFailedAt)
+                    put("last_ok_at", row.lastOkAt)
+                    put("last_checked_at", row.lastCheckedAt)
+                    put("last_error", row.lastError)
+                    put("quarantined_at", row.quarantinedAt)
+                    put("updated_at", row.updatedAt)
+                }
+                db.insertWithOnConflict("provider_accounts", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+        }
+    }
+
+    fun getProviderAccountByPlaylist(playlistId: String): ProviderAccountRow? {
+        ensureSourceMetaLoaded()
+        providerAccountByPlaylistCache[playlistId]?.let { return it }
+        return runCatching {
+            readableDatabase.rawQuery(
+                """
+                SELECT account_key, playlist_id, host, kind, state, xtream_status, xtream_exp_date,
+                       fail_windows, last_fail_window_at, first_failed_at, last_ok_at,
+                       last_checked_at, last_error, quarantined_at, updated_at
+                FROM provider_accounts WHERE playlist_id = ? LIMIT 1
+                """.trimIndent(),
+                arrayOf(playlistId),
+            ).use { c -> if (c.moveToFirst()) readProviderAccount(c) else null }
+        }.getOrNull()?.also { providerAccountByPlaylistCache[playlistId] = it }
+    }
+
+    fun listProviderAccounts(limit: Int = 200): List<ProviderAccountRow> = runCatching {
+        readableDatabase.rawQuery(
+            """
+            SELECT account_key, playlist_id, host, kind, state, xtream_status, xtream_exp_date,
+                   fail_windows, last_fail_window_at, first_failed_at, last_ok_at,
+                   last_checked_at, last_error, quarantined_at, updated_at
+            FROM provider_accounts
+            ORDER BY CASE state WHEN 'purge_ready' THEN 0 WHEN 'quarantine' THEN 1 WHEN 'suspect' THEN 2 ELSE 3 END, updated_at DESC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(limit.coerceIn(1, 1000).toString()),
+        ).use { c -> c.mapAll(::readProviderAccount) }
+    }.getOrDefault(emptyList())
+
+    fun findChannelByUrl(url: String): IptvChannel? = runCatching {
+        readableDatabase.rawQuery(
+            "SELECT * FROM channels WHERE url = ? LIMIT 1",
+            arrayOf(url.trim()),
+        ).use { c -> if (c.moveToFirst()) readChannel(c) else null }
+    }.getOrNull()
+
+    fun countActiveAlternativeSourcesForUrl(url: String): Int {
+        val sample = findChannelByUrl(url) ?: return 0
+        val alternatives = listAlternativeChannels(sample, limit = 8, sortSelfByScore = false)
+        ensureSourceMetaLoaded()
+        return alternatives.count { alt ->
+            val u = alt.url.trim()
+            if (u == url.trim()) return@count false
+            val h = sourceHealthCache[u]
+            val accState = providerAccountByPlaylistCache[alt.playlistId]?.state
+            accState != "quarantine" && accState != "purge_ready" &&
+                (h == null || h.state == "active" || h.state == "cooldown")
+        }
+    }
+
+    fun deleteChannelsByUrlsChunked(urls: List<String>): Int {
+        if (urls.isEmpty()) return 0
+        val favIds = listFavoriteChannelIds()
+        var deletedTotal = 0
+        for (urlBatch in urls.distinct().chunked(100)) {
+            val ph = urlBatch.joinToString(",") { "?" }
+            val candidates = readableDatabase.rawQuery(
+                "SELECT id FROM channels WHERE url IN ($ph)",
+                urlBatch.toTypedArray(),
+            ).use { c ->
+                buildList {
+                    while (c.moveToNext()) {
+                        val id = c.getString(0)
+                        if (id !in favIds) add(id)
+                    }
+                }
+            }
+            if (candidates.isNotEmpty()) {
+                for (idChunk in candidates.chunked(200)) {
+                    val idPh = idChunk.joinToString(",") { "?" }
+                    val idArr = idChunk.toTypedArray()
+                    synchronized(writeLock) {
+                        val db = writableDatabase
+                        db.beginTransaction()
+                        try {
+                            db.execSQL("DELETE FROM playlist_channels WHERE channel_id IN ($idPh)", idArr)
+                            db.execSQL("DELETE FROM channels WHERE id IN ($idPh)", idArr)
+                            deletedTotal += idChunk.size
+                            db.setTransactionSuccessful()
+                        } finally {
+                            db.endTransaction()
+                        }
+                    }
+                }
+            }
+            val removedUrls = urlBatch.filter { u ->
+                val ch = findChannelByUrl(u)
+                ch == null || ch.id !in favIds
+            }
+            if (removedUrls.isNotEmpty()) {
+                removedUrls.forEach { u ->
+                    sourceHealthCache.remove(u)
+                    pendingHealthWrites.remove(u)
+                }
+                synchronized(writeLock) {
+                    val db = writableDatabase
+                    for (uChunk in removedUrls.chunked(100)) {
+                        val uPh = uChunk.joinToString(",") { "?" }
+                        runCatching { db.execSQL("DELETE FROM source_health WHERE url IN ($uPh)", uChunk.toTypedArray()) }
+                    }
+                }
+            }
+        }
+        if (deletedTotal > 0) invalidateCatalogCache()
+        return deletedTotal
+    }
+
+    private val vodSourceCountCache = object : LinkedHashMap<String, Int>(4096, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Int>?): Boolean = size > 4096
+    }
+
+    private fun vodCanonicalSourceCountCached(db: SQLiteDatabase, dedupKey: String): Int {
+        synchronized(vodSourceCountCache) {
+            vodSourceCountCache[dedupKey]?.let { return it }
+        }
+        val count = runCatching {
+            db.rawQuery(
+                "SELECT source_count FROM vod_canonical_catalog WHERE dedup_key = ? LIMIT 1",
+                arrayOf(dedupKey),
+            ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+        }.getOrDefault(0)
+        synchronized(vodSourceCountCache) {
+            vodSourceCountCache[dedupKey] = count
+        }
+        return count
+    }
+
+    fun incrementalPopulateVodCanonicalCatalog(stopCheck: () -> Boolean, maxBatches: Int = 25): Int {
+        var totalProcessed = 0
+        synchronized(bgAnalyticsLock) {
+            var lastRowId = runCatching {
+                readableDatabase.rawQuery(
+                    "SELECT val FROM search_meta WHERE key = 'vod_canon_cursor_rowid'",
+                    null,
+                ).use { c -> if (c.moveToFirst()) c.getString(0)?.toLongOrNull() ?: 0L else 0L }
+            }.getOrDefault(0L)
+            var reachedEnd = false
+            for (b in 0 until maxBatches) {
+                if (stopCheck()) break
+                val batch = ArrayList<Pair<Long, IptvChannel>>(2000)
+                readableDatabase.rawQuery(
+                    """
+                    SELECT rowid, id, name, url, logo, category, language, country, tvg_id, quality, number, added_at, playlist_id, content_type
+                    FROM channels
+                    WHERE rowid > ?
+                    ORDER BY rowid ASC
+                    LIMIT 2000
+                    """.trimIndent(),
+                    arrayOf(lastRowId.toString()),
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val rid = c.getLong(0)
+                        if (rid > lastRowId) lastRowId = rid
+                        val ct = c.getString(13).orEmpty()
+                        if (ct == "movie" || ct == "series") {
+                            batch += rid to readChannel(c)
+                        }
+                        totalProcessed++
+                    }
+                    if (c.count < 2000) reachedEnd = true
+                }
+                if (batch.isNotEmpty()) {
+                    val now = System.currentTimeMillis()
+                    synchronized(writeLock) {
+                        val wdb = writableDatabase
+                        createExtraTables(wdb)
+                        wdb.beginTransaction()
+                        try {
+                            wdb.compileStatement(
+                                """
+                                INSERT INTO vod_canonical_catalog(
+                                    dedup_key, channel_id, content_type, name_norm, display_name,
+                                    country, category, lang_flags, source_count, number, updated_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                                ON CONFLICT(dedup_key) DO UPDATE SET
+                                    source_count = vod_canonical_catalog.source_count + 1,
+                                    updated_at = excluded.updated_at
+                                """.trimIndent(),
+                            ).use { stmt ->
+                                for ((_, ch) in batch) {
+                                    val key = VodTaxonomy.normalizeVodDedupKey(ch)
+                                    val normName = key.substringAfter(':', ch.name.lowercase(Locale.ROOT))
+                                    val flags = VodTaxonomy.detectVodFlagCodes(ch).take(5).joinToString(",")
+                                    stmt.clearBindings()
+                                    stmt.bindString(1, key)
+                                    stmt.bindString(2, ch.id)
+                                    stmt.bindString(3, ch.contentType)
+                                    stmt.bindString(4, normName)
+                                    stmt.bindString(5, ch.name)
+                                    stmt.bindString(6, ch.country)
+                                    stmt.bindString(7, ch.category)
+                                    stmt.bindString(8, flags)
+                                    stmt.bindLong(9, ch.number.toLong())
+                                    stmt.bindLong(10, now)
+                                    stmt.executeInsert()
+                                }
+                            }
+                            wdb.execSQL(
+                                "INSERT OR REPLACE INTO search_meta(key, val) VALUES ('vod_canon_cursor_rowid', ?)",
+                                arrayOf(lastRowId.toString()),
+                            )
+                            if (reachedEnd) {
+                                wdb.execSQL("INSERT OR REPLACE INTO search_meta(key, val) VALUES ('vod_canon_ready', '1')")
+                                vodCanonReady = true
+                            }
+                            wdb.setTransactionSuccessful()
+                        } finally {
+                            wdb.endTransaction()
+                        }
+                    }
+                } else if (reachedEnd) {
+                    synchronized(writeLock) {
+                        val wdb = writableDatabase
+                        wdb.execSQL(
+                            "INSERT OR REPLACE INTO search_meta(key, val) VALUES ('vod_canon_cursor_rowid', ?)",
+                            arrayOf(lastRowId.toString()),
+                        )
+                        wdb.execSQL("INSERT OR REPLACE INTO search_meta(key, val) VALUES ('vod_canon_ready', '1')")
+                        vodCanonReady = true
+                    }
+                } else {
+                    synchronized(writeLock) {
+                        writableDatabase.execSQL(
+                            "INSERT OR REPLACE INTO search_meta(key, val) VALUES ('vod_canon_cursor_rowid', ?)",
+                            arrayOf(lastRowId.toString()),
+                        )
+                    }
+                }
+                if (reachedEnd) break
+                runCatching { Thread.sleep(20L) }
+            }
+        }
+        return totalProcessed
+    }
+
+    fun runIncrementalMaintenance() {
+        synchronized(writeLock) {
+            runCatching {
+                writableDatabase.rawQuery("PRAGMA wal_checkpoint(PASSIVE)", null).use { it.moveToFirst() }
+            }
+            runCatching {
+                writableDatabase.rawQuery("PRAGMA incremental_vacuum(400)", null).use { it.moveToFirst() }
+            }
+        }
+    }
+
     companion object {
         val VALID_ISO_SET = Locale.getISOCountries().toHashSet()
         private const val LIVE_CANON_VERSION = "v1"
@@ -5057,6 +5781,7 @@ class ServerDatabase private constructor(context: Context) :
         private const val CLIENT_TTL_SECONDS = 90
         const val DIAGNOSTIC_RETENTION_DAYS = 14
         private const val DIAGNOSTIC_MAX_ROWS = 50_000
+        private const val MAX_VOD_SOURCES_PER_TITLE = 8
         private const val ENABLED_CHANNEL_WHERE = """
             (EXISTS (
                 SELECT 1 FROM playlist_channels pc

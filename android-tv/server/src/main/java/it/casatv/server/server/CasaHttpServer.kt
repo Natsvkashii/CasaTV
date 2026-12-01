@@ -126,7 +126,16 @@ class CasaHttpServer(
                 runCatching { liveRelay.clearStaleFiles() }
                 runCatching { db.pruneOldDiagnosticLogs() }
                 runCatching { db.ensurePerformanceIndexes() }
-                runCatching { it.casatv.server.core.PlaylistImportEngine.get(context) }
+                runCatching {
+                    val engine = it.casatv.server.core.PlaylistImportEngine.get(context)
+                    engine.playbackActiveCheck = { liveRelay.hasActiveViewers() || db.hasActivePlayingClient() }
+                }
+                runCatching {
+                    it.casatv.server.core.StreamHealthManager.get(context).start(
+                        isPlaybackActive = { liveRelay.hasActiveViewers() || db.hasActivePlayingClient() },
+                        isImportActive = { it.casatv.server.core.PlaylistImportEngine.get(context).hasActiveImport() },
+                    )
+                }
                 if (Prefs.countryReclassVersion(context) < 2) {
                     runCatching {
                         val updated = db.reclassifyChannelCountries()
@@ -336,6 +345,7 @@ class CasaHttpServer(
             "timeshift" -> timeshiftRoutes(session, parts)
             "recordings" -> recordingsRoutes(session, parts)
             "diagnostics" -> diagnosticsRoutes(session, parts)
+            "maintenance" -> maintenanceRoutes(session, parts)
             "refresh", "scan" -> maintenance(session, parts)
             "settings" -> settingsRoutes(session, parts)
             else -> errorResponse(Response.Status.NOT_FOUND, "Endpoint non trovato")
@@ -725,8 +735,9 @@ class CasaHttpServer(
                     val url = body.string("url").trim().ifBlank { iptvChannel.url.trim() }
                     val event = body.string("event").trim().ifBlank { "stall" }
                     val latencyMs = body.long("latencyMs") ?: -1L
+                    val httpStatus = body.int("httpStatus") ?: body.int("httpStatusCode") ?: 0
                     val groupKey = db.canonicalGroupKeyForChannel(iptvChannel)
-                    db.recordSourceFeedback(groupKey, url, event, latencyMs)
+                    db.recordSourceFeedback(groupKey, url, event, latencyMs, httpStatus = httpStatus, channelName = iptvChannel.name)
                     when (event.lowercase(Locale.ROOT)) {
                         "manual_select" -> liveRelay.markPreferredSource(iptvChannel.id, groupKey, url)
                         "stall", "buffering" -> liveRelay.recordStreamStall(url, groupKey)
@@ -3463,6 +3474,104 @@ class CasaHttpServer(
             })
         }
         return errorResponse(Response.Status.NOT_FOUND, "Endpoint diagnostica non trovato")
+    }
+
+    private fun maintenanceRoutes(session: IHTTPSession, parts: List<String>): Response {
+        requireAdmin(session)?.let { return it }
+        val healthMgr = it.casatv.server.core.StreamHealthManager.get(context)
+        val sub = parts.getOrNull(1)
+        if (sub == "status" && session.method == Method.GET) {
+            val s = healthMgr.snapshot()
+            return jsonResponse(buildJsonObject {
+                put("ok", true)
+                put("running", s.running)
+                put("phase", s.phase)
+                put("progressDone", s.progressDone)
+                put("progressTotal", s.progressTotal)
+                put("lastSummary", s.lastSummary)
+                put("lastVerifyAtMs", s.lastVerifyAtMs)
+                put("lastCleanupAtMs", s.lastCleanupAtMs)
+                put("totalAutoPurgedStreams", s.totalAutoPurgedStreams)
+                put("totalAutoPurgedPlaylists", s.totalAutoPurgedPlaylists)
+                put("playlistsOk", s.playlistsOk)
+                put("playlistsWarn", s.playlistsWarn)
+                put("playlistsDisabled", s.playlistsDisabled)
+                put("accountsActive", s.accountsActive)
+                put("accountsSuspect", s.accountsSuspect)
+                put("accountsQuarantine", s.accountsQuarantine)
+                put("accountsPurgeReady", s.accountsPurgeReady)
+                put("sourcesActive", s.sourcesActive)
+                put("sourcesCooldown", s.sourcesCooldown)
+                put("sourcesQuarantine", s.sourcesQuarantine)
+                put("sourcesPurgeReady", s.sourcesPurgeReady)
+                put("intermittentCount", s.intermittentCount)
+                put("vodCanonReady", s.vodCanonReady)
+                put("importPausedForPlayback", s.importPausedForPlayback)
+            })
+        }
+        if (sub == "accounts" && session.method == Method.GET) {
+            val limit = session.parm("limit").toIntOrNull()?.coerceIn(1, 500) ?: 200
+            val rows = db.listProviderAccounts(limit)
+            val playlistsById = db.listPlaylists().associateBy { it.id }
+            return jsonResponse(buildJsonObject {
+                put("ok", true)
+                put("count", rows.size)
+                putJsonArray("accounts") {
+                    for (r in rows) {
+                        add(buildJsonObject {
+                            put("accountKey", r.accountKey)
+                            put("playlistId", r.playlistId)
+                            put("playlistName", playlistsById[r.playlistId]?.name.orEmpty())
+                            put("channelCount", playlistsById[r.playlistId]?.channelCount ?: 0)
+                            put("enabled", playlistsById[r.playlistId]?.enabled ?: true)
+                            put("host", r.host)
+                            put("kind", r.kind)
+                            put("state", r.state)
+                            put("xtreamStatus", r.xtreamStatus)
+                            put("xtreamExpDate", r.xtreamExpDate)
+                            put("failWindows", r.failWindows)
+                            put("lastFailWindowAt", r.lastFailWindowAt)
+                            put("firstFailedAt", r.firstFailedAt)
+                            put("lastOkAt", r.lastOkAt)
+                            put("lastCheckedAt", r.lastCheckedAt)
+                            put("lastError", r.lastError)
+                            put("quarantinedAt", r.quarantinedAt)
+                        })
+                    }
+                }
+            })
+        }
+        if (sub == "verify-warn" && session.method == Method.POST) {
+            val body = session.jsonBody()
+            val maxCount = (body.int("limit") ?: session.parm("limit").toIntOrNull() ?: 100).coerceIn(1, 300)
+            val started = healthMgr.triggerVerifyWarnPlaylistsAsync(maxCount)
+            return jsonResponse(buildJsonObject {
+                put("ok", true)
+                put("started", started)
+                put("maxCount", maxCount)
+            })
+        }
+        if (sub == "run-cleanup" && session.method == Method.POST) {
+            val body = session.jsonBody()
+            val purgeDeadPls = body.bool("purgeConfirmedDeadPlaylists") ?: false
+            val started = healthMgr.triggerSafeCleanupAsync(purgeDeadPls)
+            return jsonResponse(buildJsonObject {
+                put("ok", true)
+                put("started", started)
+                put("purgeConfirmedDeadPlaylists", purgeDeadPls)
+            })
+        }
+        if (sub == "restore-playlist" && session.method == Method.POST) {
+            val body = session.jsonBody()
+            val playlistId = body.string("playlistId").ifBlank { session.parm("playlistId") }.trim()
+            if (playlistId.isBlank()) return errorResponse(Response.Status.BAD_REQUEST, "playlistId richiesto")
+            val restored = healthMgr.restorePlaylist(playlistId)
+            return jsonResponse(buildJsonObject {
+                put("ok", restored)
+                put("playlistId", playlistId)
+            })
+        }
+        return errorResponse(Response.Status.NOT_FOUND, "Endpoint manutenzione non trovato")
     }
 
     /* ------------------------------------------------------------------ */

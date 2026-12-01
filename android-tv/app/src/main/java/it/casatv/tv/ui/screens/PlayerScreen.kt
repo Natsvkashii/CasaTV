@@ -1414,11 +1414,12 @@ fun PlayerScreen(vm: MainViewModel) {
                     }
                     return
                 }
-                val isPermanentSourceError = (httpStatusCode != null && httpStatusCode in intArrayOf(401, 403, 404, 410)) ||
+                val isPermanentSourceError = (httpStatusCode != null && httpStatusCode in intArrayOf(401, 403, 404, 410, 458)) ||
+                    diagCode == TvDiagnosticCodes.TV_FORMAT_ERR ||
                     error.cause is java.net.UnknownHostException ||
                     error.cause?.cause is java.net.UnknownHostException
                 val srcUrl = currentStreamUrlState.orEmpty()
-                if (!latestChannel.isVodContent && srcUrl.isNotBlank()) {
+                if (srcUrl.isNotBlank()) {
                     vm.reportChannelSourceAsync(latestChannel.id, srcUrl, "error")
                 }
                 scheduleAutoReconnect(error.errorCodeName, immediateSourceFailover = isPermanentSourceError)
