@@ -2845,7 +2845,7 @@ fun PlayerScreen(vm: MainViewModel) {
             )
         }
 
-        if (buffering && errorMessage == null && !failingOver && !reconnecting) {
+        if ((buffering || failingOver) && errorMessage == null && !reconnecting) {
             Column(
                 modifier = Modifier.align(Alignment.Center),
                 horizontalAlignment = Alignment.CenterHorizontally,

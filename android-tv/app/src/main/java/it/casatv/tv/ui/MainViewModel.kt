@@ -957,6 +957,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val wasGuest = previousProfile?.id == "guest" || prefs.getString(KEY_PROFILE_ID, null) == "guest"
         profileSelectedByUser = true
         _profileBusy.value = true
+        zapJob?.cancel()
+        zapMoreJob?.cancel()
+        zapMoreJob = null
+        zapOffset = 0
+        zapCountryCode = null
+        _zapQueue.value = emptyList()
+        _tvTotal.value = 0
+        _tvHasMore.value = false
+        _tvLoadingMore.value = false
+        _tvError.value = null
+        _tvLoading.value = true
         _savedProfileId.value = profile.id
         prefs.edit().putString(KEY_PROFILE_ID, profile.id).apply()
         _activeProfile.value = profile
@@ -1211,7 +1222,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _tvHasMore.value = false
         _tvLoadingMore.value = false
         _zapQueue.value = emptyList()
-        _tvLoading.value = false
+        _tvLoading.value = true
         _tvError.value = null
         _tvFallback.value = false
         _tvInitialized.value = false
@@ -1265,7 +1276,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _tvError.value = null
             try {
                 val code = normalizeCountryCode(country)
-                val pageSize = 250
+                val pageSize = 500
+                val cap = maxTvZapQueue
                 var fallback = false
                 var effectiveCode: String? = code
                 var page = if (code != null) {
@@ -1282,11 +1294,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     effectiveCode = null
                 }
 
-                val items = page.items.sortedWith(channelOrder)
+                val collected = ArrayList<Channel>(page.total.coerceIn(page.items.size, cap))
+                val seenIds = HashSet<String>(page.total.coerceIn(page.items.size, cap))
+                page.items.forEach { if (seenIds.add(it.id)) collected.add(it) }
+                var nextOffset = page.items.size
+                var lastHasMore = page.hasMore
+                var totalCount = page.total
+
+                while (lastHasMore && page.items.isNotEmpty() && collected.size < cap) {
+                    page = api.channels(
+                        country = effectiveCode,
+                        type = "live",
+                        limit = pageSize,
+                        offset = nextOffset,
+                        sort = "number",
+                        paginated = true,
+                    )
+                    if (page.items.isEmpty()) {
+                        lastHasMore = false
+                        break
+                    }
+                    page.items.forEach { if (collected.size < cap && seenIds.add(it.id)) collected.add(it) }
+                    nextOffset += page.items.size
+                    totalCount = totalCount.coerceAtLeast(page.total)
+                    lastHasMore = page.hasMore
+                }
+
+                val items = collected.sortedWith(channelOrder)
                 zapCountryCode = effectiveCode
-                zapOffset = page.items.size
-                _tvTotal.value = page.total.coerceAtLeast(items.size)
-                _tvHasMore.value = page.hasMore && items.size < maxTvZapQueue
+                zapOffset = nextOffset
+                _tvTotal.value = totalCount.coerceAtLeast(items.size)
+                _tvHasMore.value = lastHasMore && items.size < cap
                 _zapQueue.value = items
                 _tvFallback.value = fallback
                 _tvInitialized.value = true

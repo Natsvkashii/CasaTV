@@ -36,6 +36,7 @@ import it.casatv.tv.ui.theme.CasaBorder
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -43,6 +44,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -78,8 +80,7 @@ fun CasaTvApp(vm: MainViewModel) {
     var inSettings by rememberSaveable { mutableStateOf(false) }
     var inRecordings by rememberSaveable { mutableStateOf(false) }
     var showStartupIntro by rememberSaveable { mutableStateOf(true) }
-    var revealUnderlying by rememberSaveable { mutableStateOf(false) }
-    if (!showStartupIntro && !revealUnderlying) revealUnderlying = true
+    val introZoomProgress = remember { mutableFloatStateOf(0f) }
     val startupPreloadReady by vm.startupPreloadReady.collectAsStateWithLifecycle()
     val profiles by vm.profiles.collectAsStateWithLifecycle()
     val activeSeries by vm.activeSeriesDetail.collectAsStateWithLifecycle()
@@ -117,7 +118,24 @@ fun CasaTvApp(vm: MainViewModel) {
                 .fillMaxSize()
                 .background(CasaBackground),
         ) {
-            if (!showStartupIntro || revealUnderlying) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        if (showStartupIntro) {
+                            val z = introZoomProgress.floatValue
+                            val revealT = ((z - 0.36f) / 0.52f).coerceIn(0f, 1f)
+                            val eased = 1f - (1f - revealT) * (1f - revealT) * (1f - revealT)
+                            alpha = eased
+                            scaleX = 0.91f + 0.09f * eased
+                            scaleY = 0.91f + 0.09f * eased
+                        } else {
+                            alpha = 1f
+                            scaleX = 1f
+                            scaleY = 1f
+                        }
+                    },
+            ) {
                 BackgroundGlow()
                 if (profileGate) {
                     ProfileGateScreen(vm, introActive = showStartupIntro)
@@ -189,7 +207,7 @@ fun CasaTvApp(vm: MainViewModel) {
                     preloadReady = startupPreloadReady,
                     onFinished = { showStartupIntro = false },
                     profiles = profiles,
-                    onRevealUnderlying = { revealUnderlying = true },
+                    zoomProgressState = introZoomProgress,
                     modifier = Modifier.fillMaxSize(),
                 )
             }

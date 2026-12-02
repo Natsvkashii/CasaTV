@@ -1,5 +1,6 @@
 package it.casatv.tv.ui.components
 
+import android.os.SystemClock
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -36,7 +37,6 @@ import androidx.compose.ui.unit.sp
 import it.casatv.tv.ui.LocalAppStrings
 import it.casatv.tv.ui.theme.CasaText
 import kotlin.math.PI
-import kotlin.math.cos
 import kotlin.math.sin
 import kotlinx.coroutines.isActive
 
@@ -50,7 +50,8 @@ private class LoaderPathCache {
 /**
  * Loading state for channel/VOD lists:
  * CasaTV retro TV rapidly zapping channels + "CARICAMENTO..." with 3 sequential dots.
- * Uses draw-phase / graphicsLayer reads only -> zero recompositions per frame.
+ * Driven by monotonic [SystemClock.uptimeMillis] read only in draw/graphicsLayer phases,
+ * so animations never jump, pause, or reset across recompositions.
  */
 @Composable
 fun CasaTvZappingLoader(
@@ -61,22 +62,13 @@ fun CasaTvZappingLoader(
 ) {
     val strings = LocalAppStrings.current
     val strokeColor = CasaText
-    val elapsedNsState = remember { mutableLongStateOf(0L) }
+    val uptimeMsState = remember { mutableLongStateOf(SystemClock.uptimeMillis()) }
     val pathCache = remember { LoaderPathCache() }
 
     LaunchedEffect(Unit) {
-        var lastNs = 0L
-        var accumNs = 0L
         while (isActive) {
-            withFrameNanos { frameNs ->
-                if (lastNs == 0L) {
-                    lastNs = frameNs
-                    return@withFrameNanos
-                }
-                val dtNs = (frameNs - lastNs).coerceIn(1_000_000L, 40_000_000L)
-                lastNs = frameNs
-                accumNs += dtNs
-                elapsedNsState.longValue = accumNs
+            withFrameNanos {
+                uptimeMsState.longValue = SystemClock.uptimeMillis()
             }
         }
     }
@@ -91,14 +83,15 @@ fun CasaTvZappingLoader(
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Canvas(modifier = Modifier.size(tvSize)) {
-            val elapsedSec = elapsedNsState.longValue / 1_000_000_000f
+            val uptimeMs = uptimeMsState.longValue
+            val uptimeSec = uptimeMs / 1000.0
             val zapStepMs = 185L
-            val elapsedMs = elapsedNsState.longValue / 1_000_000L
-            val channelIdx = ((elapsedMs / zapStepMs) % 6L).toInt()
-            val withinZapMs = (elapsedMs % zapStepMs)
-            val inStatic = withinZapMs < 28L
-            val knobDeg = ((elapsedMs / zapStepMs) * 36f) % 360f
-            val jitter = if (inStatic) sin(elapsedSec * 90.0).toFloat() * 1.4f else 0f
+            val zapIndex = uptimeMs / zapStepMs
+            val channelIdx = (zapIndex % 6L).toInt()
+            val withinZapMs = uptimeMs % zapStepMs
+            val inStatic = withinZapMs < 26L
+            val knobDeg = (zapIndex % 10L) * 36f
+            val jitter = if (inStatic) sin(uptimeSec * 90.0).toFloat() * 1.4f else 0f
 
             drawRetroTvChassis(
                 strokeColor = strokeColor,
@@ -109,7 +102,7 @@ fun CasaTvZappingLoader(
                 pathCache = pathCache,
             ) { crtLeft, crtTop, crtW, crtH, u ->
                 if (inStatic) {
-                    drawAnalogSnow(crtLeft, crtTop, crtW, crtH, seed = (elapsedMs / 16L).toInt())
+                    drawZapStaticFlash(crtLeft, crtTop, crtW, crtH, seedSec = uptimeSec.toFloat(), u = u)
                 } else {
                     drawMiniChannel(
                         idx = channelIdx,
@@ -118,7 +111,7 @@ fun CasaTvZappingLoader(
                         width = crtW,
                         height = crtH,
                         u = u,
-                        elapsedSec = elapsedSec,
+                        uptimeSec = uptimeSec,
                         wave = pathCache.wave,
                     )
                 }
@@ -146,7 +139,7 @@ fun CasaTvZappingLoader(
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.graphicsLayer {
-                            val step = ((elapsedNsState.longValue / 340_000_000L) % 4L).toInt()
+                            val step = ((uptimeMsState.longValue / 340L) % 4L).toInt()
                             alpha = if (step >= dotIdx) 1f else 0f
                         },
                     )
@@ -158,7 +151,7 @@ fun CasaTvZappingLoader(
 
 /**
  * Signal indicator using the CasaTV retro TV logo:
- * - [seeking] == true: V-antennas animate side to side searching for signal inside Player tuning.
+ * - [seeking] == true: V-antennas animate continuously side to side searching for signal.
  * - [seeking] == false: antennas stopped, CRT displays classic analog gray no-signal snow.
  */
 @Composable
@@ -168,37 +161,30 @@ fun CasaTvSignalLoader(
     tvSize: Dp = 112.dp,
     strokeColor: Color = Color.White,
 ) {
-    val elapsedNsState = remember { mutableLongStateOf(0L) }
+    val uptimeMsState = remember { mutableLongStateOf(SystemClock.uptimeMillis()) }
     val pathCache = remember { LoaderPathCache() }
 
     LaunchedEffect(seeking) {
         if (!seeking) return@LaunchedEffect
-        var lastNs = 0L
-        var accumNs = 0L
         while (isActive) {
-            withFrameNanos { frameNs ->
-                if (lastNs == 0L) {
-                    lastNs = frameNs
-                    return@withFrameNanos
-                }
-                val dtNs = (frameNs - lastNs).coerceIn(1_000_000L, 40_000_000L)
-                lastNs = frameNs
-                accumNs += dtNs
-                elapsedNsState.longValue = accumNs
+            withFrameNanos {
+                uptimeMsState.longValue = SystemClock.uptimeMillis()
             }
         }
     }
 
     Canvas(modifier = modifier.size(tvSize)) {
-        val elapsedSec = if (seeking) elapsedNsState.longValue / 1_000_000_000f else 0f
-        val leftAntDeg = if (seeking) sin(elapsedSec * 5.2).toFloat() * 19f else 0f
-        val rightAntDeg = if (seeking) -cos(elapsedSec * 4.4).toFloat() * 16f else 0f
+        val uptimeMs = if (seeking) uptimeMsState.longValue else 0L
+        val phase = (uptimeMs / 1000.0) * 4.2
+        val leftAntDeg = if (seeking) sin(phase).toFloat() * 18f else 0f
+        val rightAntDeg = if (seeking) sin(phase + 1.15).toFloat() * 15f else 0f
+        val knob1Deg = if (seeking) ((uptimeMs % 12_000L) / 12_000f) * 360f else 0f
 
         drawRetroTvChassis(
             strokeColor = strokeColor,
             leftAntDeg = leftAntDeg,
             rightAntDeg = rightAntDeg,
-            knob1Deg = if (seeking) elapsedSec * 28f else 0f,
+            knob1Deg = knob1Deg,
             knob2Deg = if (seeking) -36f else 0f,
             pathCache = pathCache,
         ) { crtLeft, crtTop, crtW, crtH, u ->
@@ -206,9 +192,9 @@ fun CasaTvSignalLoader(
                 drawRect(Color(0xFF0A0D12), Offset(crtLeft, crtTop), Size(crtW, crtH))
                 val cx = crtLeft + crtW / 2f
                 val cy = crtTop + crtH / 2f
-                val phase = (elapsedSec * 1.45f) % 1f
+                val ringPhase = ((uptimeMs % 1_400L) / 1_400f)
                 for (k in 0 until 3) {
-                    val p = (phase + k * 0.33f) % 1f
+                    val p = (ringPhase + k * 0.333f) % 1f
                     drawCircle(
                         color = Color.White.copy(alpha = (1f - p) * 0.85f),
                         radius = (10f + p * 64f) * u,
@@ -318,6 +304,29 @@ private fun DrawScope.drawRetroTvChassis(
     drawLine(strokeColor, px(346f, 361f), px(408f, 361f), spkStroke, StrokeCap.Round)
 }
 
+private fun DrawScope.drawZapStaticFlash(
+    left: Float,
+    top: Float,
+    width: Float,
+    height: Float,
+    seedSec: Float,
+    u: Float,
+) {
+    drawRect(Color(0xFF141414), Offset(left, top), Size(width, height))
+    val bands = 8
+    val bandH = height / bands
+    for (i in 0 until bands) {
+        val v = ((sin(seedSec * 213.7 + i * 47.3) + 1.0) * 0.5).toFloat()
+        if (v > 0.35f) {
+            drawRect(
+                color = Color.White.copy(alpha = 0.25f + 0.55f * v),
+                topLeft = Offset(left + ((v * 37f) % 19f) * u, top + i * bandH),
+                size = Size(width * (0.45f + v * 0.5f), bandH * 0.55f),
+            )
+        }
+    }
+}
+
 private val ANALOG_GRAY_SHADES = arrayOf(
     Color(0xFF202020),
     Color(0xFF3E3E3E),
@@ -350,7 +359,6 @@ private fun DrawScope.drawAnalogSnow(
             )
         }
     }
-    // Classic analog interference bar near lower-middle
     drawRect(
         color = Color(0x2EFFFFFF),
         topLeft = Offset(left, top + height * 0.62f),
@@ -380,7 +388,7 @@ private fun DrawScope.drawMiniChannel(
     width: Float,
     height: Float,
     u: Float,
-    elapsedSec: Float,
+    uptimeSec: Double,
     wave: Path,
 ) {
     val cx = left + width / 2f
@@ -408,7 +416,7 @@ private fun DrawScope.drawMiniChannel(
         }
         2 -> {
             drawRect(Color(0xFF0D1812), Offset(left, top), Size(width, height))
-            val ballT = (elapsedSec * 2.4f) % 1f
+            val ballT = ((uptimeSec * 2.4) % 1.0).toFloat()
             val bx = (left + 28f * u) + (width - 56f * u) * ballT
             val by = (top + height - 30f * u) - sin(ballT * PI).toFloat() * (height * 0.54f)
             drawLine(dim, Offset(left + 20f * u, top + height - 28f * u), Offset(left + width - 20f * u, top + height - 28f * u), 3f * u)
@@ -427,7 +435,7 @@ private fun DrawScope.drawMiniChannel(
             val startX = cx - ((5 * barW + 4 * gap) / 2f)
             val bottomY = top + height - 34f * u
             for (i in 0 until 5) {
-                val hFrac = 0.35f + 0.60f * ((sin(elapsedSec * 9.0 + i * 1.4) + 1.0) * 0.5).toFloat()
+                val hFrac = 0.35f + 0.60f * ((sin(uptimeSec * 9.0 + i * 1.4) + 1.0) * 0.5).toFloat()
                 val bh = (height * 0.56f) * hFrac
                 drawRoundRect(white, Offset(startX + i * (barW + gap), bottomY - bh), Size(barW, bh), CornerRadius(4f * u, 4f * u))
             }

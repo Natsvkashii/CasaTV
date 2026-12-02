@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableFloatState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
@@ -61,13 +62,22 @@ private const val ACT1_END_SEC = 0.85f
 private const val ACT2_END_SEC = 1.45f
 private const val MIN_BEFORE_ZOOM_SEC = 3.45f
 private const val MAX_WAIT_PRELOAD_SEC = 7.40f
-private const val ACT4_ZOOM_DURATION_SEC = 0.80f
+private const val ACT4_ZOOM_DURATION_SEC = 0.85f
 
 private fun clamp01(v: Float): Float = v.coerceIn(0f, 1f)
 
 private fun easeOutCubic(t: Float): Float {
     val u = 1f - clamp01(t)
     return 1f - u * u * u
+}
+
+private fun easeInOutCubic(t: Float): Float {
+    val c = clamp01(t)
+    return if (c < 0.5f) {
+        4f * c * c * c
+    } else {
+        1f - (-2f * c + 2f).pow(3) / 2f
+    }
 }
 
 private fun easeOutBack(t: Float, overshoot: Float = 1.6f): Float {
@@ -108,13 +118,13 @@ private fun computeZoomRawT(elapsedSec: Float, zoomStartSec: Float): Float =
 
 private fun computeZoomFactor(zoomRawT: Float): Float = when {
     zoomRawT <= 0f -> 1f
-    zoomRawT < 0.11f -> 1f - 0.045f * sin((zoomRawT / 0.11f) * PI).toFloat()
-    else -> 1f + 15.5f * clamp01((zoomRawT - 0.11f) / 0.89f).pow(2.6f)
+    zoomRawT < 0.10f -> 1f - 0.04f * sin((zoomRawT / 0.10f) * PI).toFloat()
+    else -> 1f + 8.5f * easeInOutCubic(clamp01((zoomRawT - 0.10f) / 0.90f))
 }
 
 private fun computeOverlayAlpha(elapsedNs: Long, zoomStartSec: Float): Float {
     val zoomRawT = computeZoomRawT(elapsedNs / 1_000_000_000f, zoomStartSec)
-    return if (zoomRawT > 0.62f) 1f - clamp01((zoomRawT - 0.62f) / 0.38f) else 1f
+    return if (zoomRawT > 0.42f) 1f - easeInOutCubic(clamp01((zoomRawT - 0.42f) / 0.48f)) else 1f
 }
 
 private fun computeWordmarkAlpha(elapsedNs: Long, zoomStartSec: Float): Float {
@@ -144,6 +154,7 @@ fun StartupSplashScreen(
     onFinished: () -> Unit,
     modifier: Modifier = Modifier,
     profiles: List<Profile> = emptyList(),
+    zoomProgressState: MutableFloatState? = null,
     onRevealUnderlying: () -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -195,7 +206,7 @@ fun StartupSplashScreen(
         var accumNs = 0L
         while (isActive && !zapState.done) {
             withFrameNanos { frameNs ->
-                if (zapState.warmupFrames < 2) {
+                if (zapState.warmupFrames < 4) {
                     zapState.warmupFrames += 1
                     lastFrameNs = frameNs
                     return@withFrameNanos
@@ -256,6 +267,7 @@ fun StartupSplashScreen(
                 }
 
                 elapsedNsState.longValue = accumNs
+                zoomProgressState?.floatValue = computeZoomRawT(elapsedSec, zapState.zoomStartSec)
                 if (zapState.zoomStartSec >= 0f &&
                     (elapsedSec - zapState.zoomStartSec) >= ACT4_ZOOM_DURATION_SEC
                 ) {
@@ -477,7 +489,7 @@ fun StartupSplashScreen(
                                     )
                                 } else if (showProfilesScene) {
                                     val colorProgress = if (zoomRawT > 0f) {
-                                        easeOutCubic(clamp01((zoomRawT - 0.10f) / 0.52f))
+                                        easeOutCubic(clamp01((zoomRawT - 0.04f) / 0.46f))
                                     } else {
                                         0f
                                     }
