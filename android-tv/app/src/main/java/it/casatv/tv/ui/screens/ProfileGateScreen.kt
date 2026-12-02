@@ -33,8 +33,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -70,8 +72,11 @@ import it.casatv.tv.ui.LocalAppStrings
 import it.casatv.tv.ui.MainViewModel
 import it.casatv.tv.ui.buildCountryCatalog
 import it.casatv.tv.ui.components.BackgroundGlow
+import it.casatv.tv.ui.components.CasaTvZappingLoader
 import it.casatv.tv.ui.components.CountryFlagIcon
 import it.casatv.tv.ui.components.ProfileAvatarBadge
+import it.casatv.tv.ui.components.ProfilePinDialog
+import it.casatv.tv.ui.components.ProfilePinSetupPromptDialog
 import it.casatv.tv.ui.components.TvButton
 import it.casatv.tv.ui.theme.CasaBackground
 import it.casatv.tv.ui.theme.CasaBorder
@@ -101,6 +106,11 @@ fun ProfileGateScreen(
     var managing by rememberSaveable { mutableStateOf(false) }
     var creating by rememberSaveable { mutableStateOf(false) }
     var editing by remember { mutableStateOf<Profile?>(null) }
+    var pinVerifyTarget by remember { mutableStateOf<Profile?>(null) }
+    var pinSetupPromptTarget by remember { mutableStateOf<Profile?>(null) }
+    var pinCreateTarget by remember { mutableStateOf<Profile?>(null) }
+    var pinError by remember { mutableStateOf<String?>(null) }
+    var pinBusy by remember { mutableStateOf(false) }
 
     val countries = remember(config?.facets?.countries, strings.language) {
         buildCountryCatalog(config?.facets?.countries.orEmpty(), strings.language)
@@ -136,6 +146,9 @@ fun ProfileGateScreen(
     BackHandler(enabled = true) {
         when {
             busy -> vm.cancelProfileSelection()
+            pinVerifyTarget != null -> if (!pinBusy) { pinVerifyTarget = null; pinError = null }
+            pinCreateTarget != null -> if (!pinBusy) { pinCreateTarget = null; pinError = null }
+            pinSetupPromptTarget != null -> pinSetupPromptTarget = null
             creating -> creating = false
             editing != null -> editing = null
             managing -> managing = false
@@ -234,7 +247,12 @@ fun ProfileGateScreen(
                                         editing = profile
                                     }
                                 } else {
-                                    vm.selectProfile(profile)
+                                    pinError = null
+                                    when {
+                                        profile.hasPin -> pinVerifyTarget = profile
+                                        !profile.isGuest && !profile.pinPromptDismissed -> pinSetupPromptTarget = profile
+                                        else -> vm.selectProfile(profile)
+                                    }
                                 }
                             },
                             modifier = Modifier
@@ -285,8 +303,8 @@ fun ProfileGateScreen(
                 contentAlignment = Alignment.Center,
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    CircularProgressIndicator(color = CasaGreen, strokeWidth = 3.dp)
-                    Spacer(Modifier.height(12.dp))
+                    CasaTvZappingLoader(tvSize = 86.dp, showLabel = false)
+                    Spacer(Modifier.height(10.dp))
                     Text(
                         text = strings.t("Aggiorno il profilo…", "Updating profile…"),
                         color = CasaMuted,
@@ -294,6 +312,87 @@ fun ProfileGateScreen(
                     )
                 }
             }
+        }
+
+        pinVerifyTarget?.let { target ->
+            ProfilePinDialog(
+                title = strings.t("Inserisci il PIN", "Enter PIN", "Introduce el PIN"),
+                subtitle = strings.t(
+                    "Inserisci il PIN a 4 cifre per \"${target.name}\"",
+                    "Enter 4-digit PIN for \"${target.name}\"",
+                    "Introduce el PIN de 4 dígitos para \"${target.name}\"",
+                ),
+                errorMessage = pinError,
+                busy = pinBusy,
+                onPinComplete = { enteredPin ->
+                    pinBusy = true
+                    pinError = null
+                    vm.verifyProfilePin(target.id, enteredPin) { ok, err ->
+                        pinBusy = false
+                        if (ok) {
+                            pinVerifyTarget = null
+                            vm.selectProfile(target)
+                        } else {
+                            pinError = err ?: strings.t("PIN errato", "Incorrect PIN", "PIN incorrecto")
+                        }
+                    }
+                },
+                onDismiss = {
+                    if (!pinBusy) {
+                        pinVerifyTarget = null
+                        pinError = null
+                    }
+                },
+            )
+        }
+
+        pinSetupPromptTarget?.let { target ->
+            ProfilePinSetupPromptDialog(
+                profileName = target.name,
+                onSetupPin = {
+                    pinSetupPromptTarget = null
+                    pinError = null
+                    pinCreateTarget = target
+                },
+                onSkip = {
+                    pinSetupPromptTarget = null
+                    vm.dismissProfilePinPrompt(target.id)
+                    vm.selectProfile(target)
+                },
+            )
+        }
+
+        pinCreateTarget?.let { target ->
+            ProfilePinDialog(
+                title = strings.t("Crea PIN a 4 cifre", "Create 4-digit PIN", "Crea PIN de 4 dígitos"),
+                subtitle = strings.t(
+                    "Scegli un PIN per accedere a \"${target.name}\"",
+                    "Choose a PIN to access \"${target.name}\"",
+                    "Elige un PIN para acceder a \"${target.name}\"",
+                ),
+                errorMessage = pinError,
+                busy = pinBusy,
+                onPinComplete = { newPin ->
+                    pinBusy = true
+                    pinError = null
+                    vm.setProfilePin(target.id, newPin) { ok, err ->
+                        pinBusy = false
+                        if (ok) {
+                            val updatedTarget = profiles.firstOrNull { it.id == target.id } ?: target.copy(hasPin = true, pinPromptDismissed = true)
+                            pinCreateTarget = null
+                            vm.selectProfile(updatedTarget)
+                        } else {
+                            pinError = err ?: strings.t("Errore salvataggio PIN", "Failed to save PIN", "Error al guardar PIN")
+                        }
+                    }
+                },
+                onDismiss = {
+                    if (!pinBusy) {
+                        pinCreateTarget = null
+                        pinError = null
+                    }
+                },
+            )
         }
     }
 }
@@ -333,23 +432,46 @@ private fun AppleProfileTile(
             else -> CasaBorder
         }
         Box(
-            modifier = Modifier
-                .size(118.dp)
-                .clip(CircleShape)
-                .background(tileBg)
-                .border(
-                    width = if (focused) 3.dp else if (active) 1.5.dp else 1.dp,
-                    color = tileBorder,
-                    shape = CircleShape,
-                ),
+            modifier = Modifier.size(118.dp),
             contentAlignment = Alignment.Center,
         ) {
-            ProfileAvatarBadge(
-                avatar = profile.avatar,
-                name = profile.name,
-                size = if (focused) 94.dp else 88.dp,
-                isGuest = profile.isGuest,
-            )
+            Box(
+                modifier = Modifier
+                    .size(118.dp)
+                    .clip(CircleShape)
+                    .background(tileBg)
+                    .border(
+                        width = if (focused) 3.dp else if (active) 1.5.dp else 1.dp,
+                        color = tileBorder,
+                        shape = CircleShape,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                ProfileAvatarBadge(
+                    avatar = profile.avatar,
+                    name = profile.name,
+                    size = if (focused) 94.dp else 88.dp,
+                    isGuest = profile.isGuest,
+                )
+            }
+            if (profile.hasPin) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(CasaSurfaceHigh)
+                        .border(1.5.dp, tileBorder, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Lock,
+                        contentDescription = null,
+                        tint = CasaGreen,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+            }
         }
         Spacer(Modifier.height(12.dp))
         Text(

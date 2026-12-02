@@ -815,15 +815,10 @@ fun LoadingBox(
     modifier: Modifier = Modifier,
 ) {
     Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            CircularProgressIndicator(
-                color = CasaGreen,
-                strokeWidth = 3.dp,
-                modifier = Modifier.size(34.dp),
-            )
-            Spacer(Modifier.height(14.dp))
-            Text(text, color = CasaMuted, fontSize = 13.sp)
-        }
+        CasaTvZappingLoader(
+            tvSize = 112.dp,
+            showLabel = true,
+        )
     }
 }
 

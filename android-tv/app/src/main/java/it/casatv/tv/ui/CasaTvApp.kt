@@ -81,6 +81,7 @@ fun CasaTvApp(vm: MainViewModel) {
     var revealUnderlying by rememberSaveable { mutableStateOf(false) }
     if (!showStartupIntro && !revealUnderlying) revealUnderlying = true
     val startupPreloadReady by vm.startupPreloadReady.collectAsStateWithLifecycle()
+    val profiles by vm.profiles.collectAsStateWithLifecycle()
     val activeSeries by vm.activeSeriesDetail.collectAsStateWithLifecycle()
     var message by remember { mutableStateOf<String?>(null) }
 
@@ -187,6 +188,7 @@ fun CasaTvApp(vm: MainViewModel) {
                 it.casatv.tv.ui.screens.StartupSplashScreen(
                     preloadReady = startupPreloadReady,
                     onFinished = { showStartupIntro = false },
+                    profiles = profiles,
                     onRevealUnderlying = { revealUnderlying = true },
                     modifier = Modifier.fillMaxSize(),
                 )

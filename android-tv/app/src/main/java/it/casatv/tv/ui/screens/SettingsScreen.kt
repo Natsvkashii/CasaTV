@@ -85,6 +85,7 @@ import it.casatv.tv.ui.LocalAppStrings
 import it.casatv.tv.ui.MainViewModel
 import it.casatv.tv.ui.buildCountryCatalog
 import it.casatv.tv.ui.countryFacet
+import it.casatv.tv.ui.components.ProfilePinDialog
 import it.casatv.tv.ui.components.TvButton
 import it.casatv.tv.ui.formatNumber
 import it.casatv.tv.ui.relativeTime
@@ -300,6 +301,11 @@ fun SettingsScreen(
     var confirmDisconnect by remember { mutableStateOf(false) }
     var countryPicker by remember { mutableStateOf(false) }
     var serverPicker by remember { mutableStateOf(false) }
+    // null | "create" | "verify_change" | "new_after_change" | "remove"
+    var pinDialogStep by remember { mutableStateOf<String?>(null) }
+    var verifiedCurrentPin by remember { mutableStateOf("") }
+    var pinError by remember { mutableStateOf<String?>(null) }
+    var pinBusy by remember { mutableStateOf(false) }
     var activeSection by remember { mutableStateOf(SettingsSection.ProfileAndAppearance) }
     val rightPaneFirstFocus = remember { FocusRequester() }
     val detailScroll = rememberScrollState()
@@ -458,6 +464,16 @@ fun SettingsScreen(
                                     ) {}
                                 },
                                 onChangeCountry = { countryPicker = true },
+                                onSetOrChangePin = {
+                                    pinError = null
+                                    verifiedCurrentPin = ""
+                                    pinDialogStep = if (active.hasPin) "verify_change" else "create"
+                                },
+                                onRemovePin = {
+                                    pinError = null
+                                    verifiedCurrentPin = ""
+                                    pinDialogStep = "remove"
+                                },
                                 firstActionFocus = rightPaneFirstFocus,
                             )
                         }
@@ -1033,6 +1049,90 @@ fun SettingsScreen(
             onDismiss = { serverPicker = false },
         )
     }
+
+    val activeForPin = profile
+    val step = pinDialogStep
+    if (activeForPin != null && !activeForPin.isGuest && step != null) {
+        val (dialogTitle, dialogSubtitle) = when (step) {
+            "create" -> strings.t("Imposta PIN profilo", "Set profile PIN", "Configurar PIN de perfil") to
+                strings.t(
+                    "Scegli un PIN di 4 numeri per \"${activeForPin.name}\"",
+                    "Choose a 4-digit PIN for \"${activeForPin.name}\"",
+                    "Elige un PIN de 4 números para \"${activeForPin.name}\"",
+                )
+            "verify_change" -> strings.t("PIN attuale", "Current PIN", "PIN actual") to
+                strings.t(
+                    "Inserisci il PIN attuale di \"${activeForPin.name}\"",
+                    "Enter the current PIN for \"${activeForPin.name}\"",
+                    "Introduce el PIN actual de \"${activeForPin.name}\"",
+                )
+            "new_after_change" -> strings.t("Nuovo PIN", "New PIN", "Nuevo PIN") to
+                strings.t(
+                    "Inserisci il nuovo PIN di 4 numeri",
+                    "Enter the new 4-digit PIN",
+                    "Introduce el nuevo PIN de 4 números",
+                )
+            else -> strings.t("Rimuovi PIN", "Remove PIN", "Eliminar PIN") to
+                strings.t(
+                    "Inserisci il PIN attuale per rimuoverlo",
+                    "Enter current PIN to remove it",
+                    "Introduce el PIN actual para eliminarlo",
+                )
+        }
+        ProfilePinDialog(
+            title = dialogTitle,
+            subtitle = dialogSubtitle,
+            errorMessage = pinError,
+            busy = pinBusy,
+            onPinComplete = { enteredPin ->
+                pinBusy = true
+                pinError = null
+                when (step) {
+                    "create" -> {
+                        vm.setProfilePin(activeForPin.id, enteredPin) { ok, err ->
+                            pinBusy = false
+                            if (ok) pinDialogStep = null else pinError = err
+                        }
+                    }
+                    "verify_change" -> {
+                        vm.verifyProfilePin(activeForPin.id, enteredPin) { ok, err ->
+                            pinBusy = false
+                            if (ok) {
+                                verifiedCurrentPin = enteredPin
+                                pinDialogStep = "new_after_change"
+                            } else {
+                                pinError = err ?: strings.t("PIN errato", "Incorrect PIN", "PIN incorrecto")
+                            }
+                        }
+                    }
+                    "new_after_change" -> {
+                        vm.setProfilePin(activeForPin.id, enteredPin, verifiedCurrentPin) { ok, err ->
+                            pinBusy = false
+                            if (ok) {
+                                verifiedCurrentPin = ""
+                                pinDialogStep = null
+                            } else {
+                                pinError = err
+                            }
+                        }
+                    }
+                    "remove" -> {
+                        vm.setProfilePin(activeForPin.id, "", enteredPin) { ok, err ->
+                            pinBusy = false
+                            if (ok) pinDialogStep = null else pinError = err
+                        }
+                    }
+                }
+            },
+            onDismiss = {
+                if (!pinBusy) {
+                    pinDialogStep = null
+                    verifiedCurrentPin = ""
+                    pinError = null
+                }
+            },
+        )
+    }
     }
 }
 
@@ -1153,6 +1253,8 @@ private fun ProfileCard(
     onSwitchProfile: () -> Unit,
     onLanguage: (String) -> Unit,
     onChangeCountry: () -> Unit,
+    onSetOrChangePin: () -> Unit,
+    onRemovePin: () -> Unit,
     firstActionFocus: FocusRequester? = null,
 ) {
     val strings = LocalAppStrings.current
@@ -1247,6 +1349,51 @@ private fun ProfileCard(
                 onClick = onChangeCountry,
                 primary = false,
             )
+        }
+
+        if (!profile.isGuest) {
+            Spacer(Modifier.height((13 * s).dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy((8 * s).dp),
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = strings.t("PIN PROFILO", "PROFILE PIN", "PIN DE PERFIL"),
+                        color = CasaDim,
+                        fontSize = (9 * s).sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.1.sp,
+                    )
+                    Spacer(Modifier.height((4 * s).dp))
+                    Text(
+                        text = if (profile.hasPin) {
+                            strings.t("PIN a 4 numeri attivo", "4-digit PIN active", "PIN de 4 números activo")
+                        } else {
+                            strings.t("Nessun PIN configurato", "No PIN configured", "Sin PIN configurado")
+                        },
+                        color = if (profile.hasPin) CasaGreen else CasaMuted,
+                        fontSize = (12.5f * s).sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+                TvButton(
+                    text = if (profile.hasPin) {
+                        strings.t("Cambia PIN", "Change PIN", "Cambiar PIN")
+                    } else {
+                        strings.t("Imposta PIN", "Set PIN", "Configurar PIN")
+                    },
+                    onClick = onSetOrChangePin,
+                    primary = false,
+                )
+                if (profile.hasPin) {
+                    TvButton(
+                        text = strings.t("Rimuovi PIN", "Remove PIN", "Quitar PIN"),
+                        onClick = onRemovePin,
+                        primary = false,
+                    )
+                }
+            }
         }
 
         if (tvCountry != null) {

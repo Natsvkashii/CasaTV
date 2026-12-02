@@ -36,11 +36,19 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import it.casatv.tv.CasaTvApplication
+import it.casatv.tv.data.Profile
+import it.casatv.tv.ui.components.avatarColors
+import it.casatv.tv.ui.theme.CasaBackground
+import it.casatv.tv.ui.theme.CasaGreen
+import it.casatv.tv.ui.theme.CasaIsLight
+import it.casatv.tv.ui.theme.CasaSurface
+import it.casatv.tv.ui.theme.CasaText
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.pow
@@ -135,6 +143,7 @@ fun StartupSplashScreen(
     preloadReady: Boolean,
     onFinished: () -> Unit,
     modifier: Modifier = Modifier,
+    profiles: List<Profile> = emptyList(),
     onRevealUnderlying: () -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -142,6 +151,14 @@ fun StartupSplashScreen(
     val latestReady by rememberUpdatedState(preloadReady)
     val latestFinished by rememberUpdatedState(onFinished)
     val latestRevealUnderlying by rememberUpdatedState(onRevealUnderlying)
+    val previewColors = remember(profiles) {
+        profiles.take(5).map { avatarColors(it.avatar, it.name) }
+    }
+    val targetBgColor = CasaBackground
+    val targetSurfaceColor = CasaSurface
+    val targetTextColor = CasaText
+    val targetAccentColor = CasaGreen
+    val isLightTheme = CasaIsLight
 
     val elapsedNsState = remember { mutableLongStateOf(0L) }
 
@@ -446,8 +463,10 @@ fun StartupSplashScreen(
                                 }
                             }
                             else -> {
-                                // Act III & IV: Live minimal channels + static flash between channels
-                                if (zapState.staticRemainingSec > 0f) {
+                                // Act III & IV: Live minimal channels -> dynamic profiles preview -> full-color zoom
+                                val showProfilesScene = zapState.zoomStartSec >= 0f ||
+                                    (zapState.revealedUnderlying && zapState.staticRemainingSec <= 0f)
+                                if (zapState.staticRemainingSec > 0f && zapState.zoomStartSec < 0f) {
                                     drawStaticNoise(
                                         left = crtLeft,
                                         top = crtTop,
@@ -455,6 +474,26 @@ fun StartupSplashScreen(
                                         height = crtH,
                                         seed = elapsedSec,
                                         u = u,
+                                    )
+                                } else if (showProfilesScene) {
+                                    val colorProgress = if (zoomRawT > 0f) {
+                                        easeOutCubic(clamp01((zoomRawT - 0.10f) / 0.52f))
+                                    } else {
+                                        0f
+                                    }
+                                    drawProfilesPreviewScene(
+                                        left = crtLeft,
+                                        top = crtTop,
+                                        width = crtW,
+                                        height = crtH,
+                                        u = u,
+                                        previewColors = previewColors,
+                                        colorProgress = colorProgress,
+                                        targetBg = targetBgColor,
+                                        targetSurface = targetSurfaceColor,
+                                        targetText = targetTextColor,
+                                        targetAccent = targetAccentColor,
+                                        isLightTheme = isLightTheme,
                                     )
                                 } else {
                                     drawChannelScene(
@@ -480,13 +519,16 @@ fun StartupSplashScreen(
                             }
                         }
 
-                        // Subtle CRT scanlines (skipped once zoom starts, wider spacing for fewer draw calls)
-                        if (elapsedSec >= ACT1_END_SEC && zoomRawT <= 0.08f) {
+                        // Subtle CRT scanlines (fade out smoothly as real colors come in during zoom)
+                        val scanlineFade = if (zoomRawT > 0f) {
+                            1f - clamp01((zoomRawT - 0.04f) / 0.28f)
+                        } else 1f
+                        if (elapsedSec >= ACT1_END_SEC && scanlineFade > 0.02f) {
                             val lineStep = if (isLowRam) 16f * u else 10f * u
                             var sy = crtTop + lineStep
                             while (sy < crtTop + crtH) {
                                 drawLine(
-                                    color = Color.Black.copy(alpha = 0.24f),
+                                    color = Color.Black.copy(alpha = 0.24f * scanlineFade),
                                     start = Offset(crtLeft, sy),
                                     end = Offset(crtLeft + crtW, sy),
                                     strokeWidth = 1.6f * u,
@@ -765,4 +807,105 @@ private fun DrawScope.drawChannelScene(
             drawCircle(white, 11f * u, Offset(cx, cy))
         }
     }
+}
+
+private fun DrawScope.drawProfilesPreviewScene(
+    left: Float,
+    top: Float,
+    width: Float,
+    height: Float,
+    u: Float,
+    previewColors: List<Pair<Color, Color>>,
+    colorProgress: Float,
+    targetBg: Color,
+    targetSurface: Color,
+    targetText: Color,
+    targetAccent: Color,
+    isLightTheme: Boolean,
+) {
+    val bgColor = lerp(Color(0xFF0A0A0A), targetBg, colorProgress)
+    drawRect(bgColor, Offset(left, top), Size(width, height))
+
+    val titleColor = lerp(Color.White.copy(alpha = 0.85f), targetText.copy(alpha = 0.90f), colorProgress)
+    val subColor = lerp(Color.White.copy(alpha = 0.42f), targetText.copy(alpha = 0.46f), colorProgress)
+    val surfaceColor = lerp(Color(0xFF1A1A1A), targetSurface, colorProgress)
+
+    val cx = left + width / 2f
+    val headerY = top + height * 0.21f
+    drawRoundRect(
+        color = titleColor,
+        topLeft = Offset(cx - 46f * u, headerY),
+        size = Size(92f * u, 6.5f * u),
+        cornerRadius = CornerRadius(3.2f * u, 3.2f * u),
+    )
+    drawRoundRect(
+        color = subColor,
+        topLeft = Offset(cx - 34f * u, headerY + 11f * u),
+        size = Size(68f * u, 3.2f * u),
+        cornerRadius = CornerRadius(1.6f * u, 1.6f * u),
+    )
+
+    val count = previewColors.size.coerceAtLeast(1)
+    val radius = when {
+        count <= 2 -> 19.5f * u
+        count == 3 -> 16.5f * u
+        count == 4 -> 14.0f * u
+        else -> 12.0f * u
+    }
+    val gap = when {
+        count <= 2 -> 18f * u
+        count == 3 -> 13f * u
+        else -> 9.5f * u
+    }
+    val rowWidth = count * (radius * 2f) + (count - 1) * gap
+    val startX = cx - rowWidth / 2f + radius
+    val rowY = top + height * 0.56f
+    val monoOuter = Color(0xFF6B6B6B)
+    val monoInner = Color(0xFFD6D6D6)
+
+    for (i in 0 until count) {
+        val itemCx = startX + i * (radius * 2f + gap)
+        val center = Offset(itemCx, rowY)
+        val isFocused = i == 0
+
+        // Outer circular tile housing matching AppleProfileTile
+        drawCircle(color = surfaceColor, radius = radius, center = center)
+        val baseRing = lerp(Color.White.copy(alpha = if (isFocused) 0.9f else 0.45f), if (isFocused) targetAccent else targetText.copy(alpha = 0.25f), colorProgress)
+        drawCircle(
+            color = baseRing,
+            radius = radius,
+            center = center,
+            style = Stroke(width = (if (isFocused) 2.4f else 1.1f) * u),
+        )
+
+        // Inner colored/monochrome avatar circle
+        val realPair = previewColors.getOrNull(i) ?: (Color(0xFF1D4ED8) to Color(0xFF60A5FA))
+        val innerC1 = lerp(monoOuter, realPair.first, colorProgress)
+        val innerC2 = lerp(monoInner, realPair.second, colorProgress)
+        val innerRadius = radius * 0.76f
+        drawCircle(color = innerC1, radius = innerRadius, center = center)
+        drawCircle(color = innerC2.copy(alpha = 0.55f), radius = innerRadius * 0.72f, center = Offset(center.x + innerRadius * 0.14f, center.y + innerRadius * 0.14f))
+
+        // Profile name bar underneath
+        val nameBarW = radius * 1.45f
+        val nameBarColor = lerp(
+            Color.White.copy(alpha = if (isFocused) 0.85f else 0.50f),
+            if (isFocused && !isLightTheme) targetAccent else targetText.copy(alpha = 0.72f),
+            colorProgress,
+        )
+        drawRoundRect(
+            color = nameBarColor,
+            topLeft = Offset(itemCx - nameBarW / 2f, rowY + radius + 5.5f * u),
+            size = Size(nameBarW, 3.6f * u),
+            cornerRadius = CornerRadius(1.8f * u, 1.8f * u),
+        )
+    }
+
+    // Bottom "Manage profiles" subtle pill
+    drawRoundRect(
+        color = lerp(Color.White.copy(alpha = 0.24f), targetSurface, colorProgress),
+        topLeft = Offset(cx - 26f * u, top + height * 0.82f),
+        size = Size(52f * u, 8.5f * u),
+        cornerRadius = CornerRadius(4.2f * u, 4.2f * u),
+    )
 }

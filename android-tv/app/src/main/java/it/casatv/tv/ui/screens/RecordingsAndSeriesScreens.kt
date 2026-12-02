@@ -399,7 +399,7 @@ fun RecordingsScreen(
 
         if (loading && recordings.isEmpty()) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = CasaText, strokeWidth = 3.dp)
+                it.casatv.tv.ui.components.CasaTvZappingLoader(tvSize = 104.dp, showLabel = true)
             }
         } else if (recordings.isEmpty()) {
             EmptyBox(

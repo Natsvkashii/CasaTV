@@ -1000,6 +1000,76 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_activeProfile.value != null && profileSelectedByUser) _profileGate.value = false
     }
 
+    private fun replaceProfileInState(updated: Profile) {
+        _profiles.value = sortProfiles(_profiles.value.map { if (it.id == updated.id) updated else it })
+        if (_activeProfile.value?.id == updated.id) {
+            _activeProfile.value = updated
+        }
+    }
+
+    fun verifyProfilePin(
+        profileId: String,
+        pin: String,
+        onResult: (Boolean, String?) -> Unit,
+    ) {
+        viewModelScope.launch {
+            try {
+                val ok = api.verifyProfilePin(profileId, pin)
+                if (ok) {
+                    onResult(true, null)
+                } else {
+                    val lang = _activeProfile.value?.language ?: "it"
+                    onResult(
+                        false,
+                        localize(lang, "PIN errato. Riprova.", "Incorrect PIN. Try again.", "PIN incorrecto. Inténtalo de nuevo."),
+                    )
+                }
+            } catch (error: Exception) {
+                onResult(false, humanError(error))
+            }
+        }
+    }
+
+    fun setProfilePin(
+        profileId: String,
+        newPin: String,
+        currentPin: String = "",
+        onResult: (Boolean, String?) -> Unit,
+    ) {
+        viewModelScope.launch {
+            try {
+                val updated = api.setProfilePin(profileId, newPin, currentPin)
+                replaceProfileInState(updated)
+                val msg = if (newPin.isBlank()) {
+                    localize(updated.language, "PIN profilo rimosso", "Profile PIN removed", "PIN del perfil eliminado")
+                } else {
+                    localize(updated.language, "PIN profilo salvato", "Profile PIN saved", "PIN del perfil guardado")
+                }
+                showMessage(msg)
+                onResult(true, null)
+            } catch (error: Exception) {
+                onResult(false, humanError(error))
+            }
+        }
+    }
+
+    fun dismissProfilePinPrompt(
+        profileId: String,
+        onDone: () -> Unit = {},
+    ) {
+        val current = _profiles.value.firstOrNull { it.id == profileId }
+        if (current != null) {
+            replaceProfileInState(current.copy(pinPromptDismissed = true))
+        }
+        viewModelScope.launch {
+            runCatching {
+                val updated = api.dismissProfilePinPrompt(profileId)
+                replaceProfileInState(updated)
+            }
+            onDone()
+        }
+    }
+
     fun createProfile(
         name: String,
         avatar: String,

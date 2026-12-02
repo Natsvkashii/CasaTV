@@ -2850,12 +2850,11 @@ fun PlayerScreen(vm: MainViewModel) {
                 modifier = Modifier.align(Alignment.Center),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                CircularProgressIndicator(
-                    color = Color.White,
-                    strokeWidth = 3.dp,
-                    modifier = Modifier.size(38.dp),
+                it.casatv.tv.ui.components.CasaTvSignalLoader(
+                    seeking = true,
+                    tvSize = 108.dp,
                 )
-                Spacer(Modifier.height(14.dp))
+                Spacer(Modifier.height(10.dp))
                 Text(
                     text = strings.t("Sintonizzazione…", "Tuning…", "Sintonizando…"),
                     color = Color.White.copy(alpha = 0.9f),
@@ -4601,13 +4600,12 @@ private fun PlaybackErrorScreen(
                 .border(1.dp, CasaBorder, RoundedCornerShape(8.dp))
                 .padding(horizontal = 48.dp, vertical = 34.dp),
         ) {
-            Icon(
-                imageVector = Icons.Filled.Warning,
-                contentDescription = null,
-                tint = if (isLight) it.casatv.tv.ui.theme.CasaRed else CasaAmber.copy(alpha = 0.9f),
-                modifier = Modifier.size(34.dp),
+            it.casatv.tv.ui.components.CasaTvSignalLoader(
+                seeking = false,
+                tvSize = 118.dp,
+                strokeColor = CasaText,
             )
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(10.dp))
             Text(
                 text = strings.t("Canale non disponibile", "Channel unavailable", "Canal no disponible"),
                 color = CasaText,

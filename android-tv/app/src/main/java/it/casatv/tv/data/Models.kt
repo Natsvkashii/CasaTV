@@ -127,6 +127,8 @@ data class Profile(
     val countryName: String = "",
     val flag: String = "",
     val isGuest: Boolean = false,
+    val hasPin: Boolean = false,
+    val pinPromptDismissed: Boolean = false,
     val createdAt: Long? = null,
     val updatedAt: Long? = null,
 ) {

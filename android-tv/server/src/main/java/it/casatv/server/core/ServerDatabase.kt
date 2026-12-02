@@ -191,7 +191,9 @@ class ServerDatabase private constructor(context: Context) :
                 language TEXT NOT NULL,
                 country TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                pin_hash TEXT NOT NULL DEFAULT '',
+                pin_prompt_dismissed INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent(),
         )
@@ -952,6 +954,18 @@ class ServerDatabase private constructor(context: Context) :
             "playlists",
             "content_hash",
             "ALTER TABLE playlists ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''",
+        )
+        ensureColumn(
+            db,
+            "profiles",
+            "pin_hash",
+            "ALTER TABLE profiles ADD COLUMN pin_hash TEXT NOT NULL DEFAULT ''",
+        )
+        ensureColumn(
+            db,
+            "profiles",
+            "pin_prompt_dismissed",
+            "ALTER TABLE profiles ADD COLUMN pin_prompt_dismissed INTEGER NOT NULL DEFAULT 0",
         )
         createPlaylistChannelsTable(db)
         createSearchIndexTables(db)
@@ -1849,6 +1863,58 @@ class ServerDatabase private constructor(context: Context) :
 
     fun clearGuestProfile() = synchronized(writeLock) {
         writableDatabase.delete("profile_library", "profile_id = ?", arrayOf("guest"))
+    }
+
+    private fun hashProfilePin(profileId: String, pin: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("casatv-pin:$profileId:${pin.trim()}".toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    fun verifyProfilePin(id: String, pin: String): Boolean {
+        val profile = getProfile(id) ?: return false
+        if (profile.pinHash.isBlank()) return true
+        return profile.pinHash == hashProfilePin(id, pin)
+    }
+
+    fun setProfilePin(
+        id: String,
+        newPin: String?,
+        currentPin: String? = null,
+    ): Result<ProfileRow> = synchronized(writeLock) {
+        if (id == "guest") return Result.failure(IllegalArgumentException("Il profilo ospite non supporta il PIN"))
+        val existing = getProfile(id)
+            ?: return Result.failure(NoSuchElementException("Profilo non trovato"))
+        if (existing.pinHash.isNotBlank()) {
+            val cur = currentPin.orEmpty().trim()
+            if (existing.pinHash != hashProfilePin(id, cur)) {
+                return Result.failure(IllegalAccessException("PIN attuale errato"))
+            }
+        }
+        val cleaned = newPin.orEmpty().trim()
+        if (cleaned.isNotEmpty() && (cleaned.length != 4 || !cleaned.all { it.isDigit() })) {
+            return Result.failure(IllegalArgumentException("Il PIN deve avere 4 cifre"))
+        }
+        val values = ContentValues().apply {
+            put("pin_hash", if (cleaned.isEmpty()) "" else hashProfilePin(id, cleaned))
+            put("pin_prompt_dismissed", 1)
+            put("updated_at", System.currentTimeMillis() / 1000)
+        }
+        writableDatabase.update("profiles", values, "id = ?", arrayOf(id))
+        cachedDefaultProfile = null
+        Result.success(getProfile(id)!!)
+    }
+
+    fun dismissProfilePinPrompt(id: String): ProfileRow? = synchronized(writeLock) {
+        val existing = getProfile(id) ?: return null
+        if (existing.pinPromptDismissed) return existing
+        val values = ContentValues().apply {
+            put("pin_prompt_dismissed", 1)
+            put("updated_at", System.currentTimeMillis() / 1000)
+        }
+        writableDatabase.update("profiles", values, "id = ?", arrayOf(id))
+        cachedDefaultProfile = null
+        getProfile(id)
     }
 
     fun setFavorite(profileId: String, itemId: String, favorite: Boolean) {
@@ -3201,15 +3267,21 @@ class ServerDatabase private constructor(context: Context) :
     /* Mapping                                                             */
     /* ------------------------------------------------------------------ */
 
-    private fun readProfile(cursor: Cursor): ProfileRow = ProfileRow(
-        id = cursor.getString(cursor.getColumnIndexOrThrow("id")),
-        name = cursor.getString(cursor.getColumnIndexOrThrow("name")),
-        avatar = cursor.getString(cursor.getColumnIndexOrThrow("avatar")),
-        language = cursor.getString(cursor.getColumnIndexOrThrow("language")),
-        country = cursor.getString(cursor.getColumnIndexOrThrow("country")),
-        createdAt = cursor.getLong(cursor.getColumnIndexOrThrow("created_at")),
-        updatedAt = cursor.getLong(cursor.getColumnIndexOrThrow("updated_at")),
-    )
+    private fun readProfile(cursor: Cursor): ProfileRow {
+        val pinIdx = cursor.getColumnIndex("pin_hash")
+        val dismissedIdx = cursor.getColumnIndex("pin_prompt_dismissed")
+        return ProfileRow(
+            id = cursor.getString(cursor.getColumnIndexOrThrow("id")),
+            name = cursor.getString(cursor.getColumnIndexOrThrow("name")),
+            avatar = cursor.getString(cursor.getColumnIndexOrThrow("avatar")),
+            language = cursor.getString(cursor.getColumnIndexOrThrow("language")),
+            country = cursor.getString(cursor.getColumnIndexOrThrow("country")),
+            createdAt = cursor.getLong(cursor.getColumnIndexOrThrow("created_at")),
+            updatedAt = cursor.getLong(cursor.getColumnIndexOrThrow("updated_at")),
+            pinHash = if (pinIdx >= 0 && !cursor.isNull(pinIdx)) cursor.getString(pinIdx).orEmpty() else "",
+            pinPromptDismissed = if (dismissedIdx >= 0 && !cursor.isNull(dismissedIdx)) cursor.getInt(dismissedIdx) != 0 else false,
+        )
+    }
 
     private fun readClient(cursor: Cursor): ClientRow = ClientRow(
         id = cursor.getString(cursor.getColumnIndexOrThrow("id")),

@@ -982,6 +982,46 @@ class CasaHttpServer(
         val id = decodeSegment(parts[1])
         val existing = db.getProfile(id)
             ?: return errorResponse(Response.Status.NOT_FOUND, "Profilo non trovato")
+        if (parts.size >= 3 && session.method == Method.POST) {
+            if (id == "guest") {
+                session.drainBodyIfPresent()
+                return errorResponse(Response.Status.BAD_REQUEST, "Il profilo ospite non supporta il PIN")
+            }
+            return when (parts[2]) {
+                "verify-pin" -> {
+                    val body = session.jsonBody()
+                    val pin = body.string("pin", "")
+                    if (db.verifyProfilePin(id, pin)) {
+                        jsonResponse(buildJsonObject { put("ok", true) })
+                    } else {
+                        errorResponse(Response.Status.FORBIDDEN, "PIN errato")
+                    }
+                }
+                "pin" -> {
+                    val body = session.jsonBody()
+                    val newPin = body.string("pin", "")
+                    val currentPin = body.string("currentPin", "")
+                    val res = db.setProfilePin(id, newPin, currentPin)
+                    res.fold(
+                        onSuccess = { updated -> jsonResponse(profileJson(updated, updated.language)) },
+                        onFailure = { err ->
+                            val status = when (err) {
+                                is IllegalAccessException -> Response.Status.FORBIDDEN
+                                is NoSuchElementException -> Response.Status.NOT_FOUND
+                                else -> Response.Status.BAD_REQUEST
+                            }
+                            errorResponse(status, err.message ?: "Errore salvataggio PIN")
+                        },
+                    )
+                }
+                "pin-prompt-dismissed" -> {
+                    session.drainBodyIfPresent()
+                    val updated = db.dismissProfilePinPrompt(id) ?: existing
+                    jsonResponse(profileJson(updated, updated.language))
+                }
+                else -> errorResponse(Response.Status.NOT_FOUND, "Endpoint profilo non trovato")
+            }
+        }
         return when (session.method) {
             Method.GET -> jsonResponse(profileJson(existing, lang))
             Method.PATCH -> {
@@ -3588,6 +3628,8 @@ class CasaHttpServer(
         put("countryName", countryName(profile.country, language))
         put("flag", countryFlag(profile.country))
         put("isGuest", profile.id == "guest")
+        put("hasPin", profile.pinHash.isNotBlank())
+        put("pinPromptDismissed", profile.pinPromptDismissed || profile.id == "guest")
         put("createdAt", profile.createdAt)
         put("updatedAt", profile.updatedAt)
     }

@@ -157,6 +157,49 @@ class CasaApi {
             )
         }.isSuccess
 
+    suspend fun verifyProfilePin(id: String, pin: String): Boolean {
+        val body = buildJsonObject {
+            put("pin", pin)
+        }.toString().toRequestBody(JSON_MEDIA_TYPE)
+        return try {
+            request(
+                base = baseUrl,
+                path = "/api/profiles/$id/verify-pin",
+                method = "POST",
+                body = body,
+                query = emptyMap(),
+            )
+            true
+        } catch (e: ApiException) {
+            if (e.status == 401 || e.status == 403) false else throw e
+        }
+    }
+
+    suspend fun setProfilePin(
+        id: String,
+        pin: String,
+        currentPin: String = "",
+    ): Profile {
+        val body = buildJsonObject {
+            put("pin", pin)
+            if (currentPin.isNotBlank()) put("currentPin", currentPin)
+        }.toString().toRequestBody(JSON_MEDIA_TYPE)
+        return sendJson(
+            base = baseUrl,
+            path = "/api/profiles/$id/pin",
+            method = "POST",
+            body = body,
+        )
+    }
+
+    suspend fun dismissProfilePinPrompt(id: String): Profile =
+        sendJson(
+            base = baseUrl,
+            path = "/api/profiles/$id/pin-prompt-dismissed",
+            method = "POST",
+            body = EMPTY_BODY,
+        )
+
     suspend fun channelSources(id: String): ChannelSources =
         getJson(baseUrl, "/api/channels/$id/streams")
 

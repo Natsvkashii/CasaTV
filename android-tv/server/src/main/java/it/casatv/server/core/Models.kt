@@ -12,6 +12,8 @@ data class ProfileRow(
     val country: String,
     val createdAt: Long,
     val updatedAt: Long,
+    val pinHash: String = "",
+    val pinPromptDismissed: Boolean = false,
 )
 
 /** A channel imported from an M3U playlist. Streamed directly to the TV. */
