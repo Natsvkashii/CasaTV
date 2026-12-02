@@ -25,7 +25,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
@@ -66,6 +65,54 @@ private fun easeOutBack(t: Float, overshoot: Float = 1.35f): Float {
     return 1f + x * x * ((overshoot + 1f) * x + overshoot)
 }
 
+private fun computeMobileJumpYNorm(act1T: Float): Float = when {
+    act1T < 0.42f -> (1f - easeOutCubic(act1T / 0.42f)) * 0.45f
+    act1T < 0.72f -> -sin(((act1T - 0.42f) / 0.30f) * PI).toFloat() * 0.09f
+    else -> {
+        val u = (act1T - 0.72f) / 0.28f
+        sin(u * PI).toFloat() * 0.025f * (1f - u)
+    }
+}
+
+private fun computeMobileImpactSquash(act1T: Float): Float =
+    if (act1T in 0.40f..0.75f) sin(((act1T - 0.40f) / 0.35f) * PI).toFloat() * 0.10f else 0f
+
+private fun computeMobileBodyScale(act1T: Float): Float =
+    if (act1T < 0.05f) 0.01f else easeOutBack(clamp01(act1T / 0.45f))
+
+private fun computeMobileAntBounceDeg(act1T: Float): Float = when {
+    act1T in 0.38f..1.0f -> {
+        val u = (act1T - 0.38f) / 0.62f
+        sin(u * PI * 3.0).toFloat() * 8.5f * (1f - u)
+    }
+    act1T < 0.38f -> -10f * (1f - act1T / 0.38f)
+    else -> 0f
+}
+
+private fun computeMobileZoomRawT(elapsedSec: Float, zoomStartSec: Float): Float =
+    if (zoomStartSec >= 0f) clamp01((elapsedSec - zoomStartSec) / M_ACT4_ZOOM_DURATION_SEC) else 0f
+
+private fun computeMobileZoomFactor(zoomRawT: Float): Float = when {
+    zoomRawT <= 0f -> 1f
+    zoomRawT < 0.11f -> 1f - 0.045f * sin((zoomRawT / 0.11f) * PI).toFloat()
+    else -> 1f + 15.5f * clamp01((zoomRawT - 0.11f) / 0.89f).pow(2.6f)
+}
+
+private fun computeMobileOverlayAlpha(elapsedNs: Long, zoomStartSec: Float): Float {
+    val zoomRawT = computeMobileZoomRawT(elapsedNs / 1_000_000_000f, zoomStartSec)
+    return if (zoomRawT > 0.62f) 1f - clamp01((zoomRawT - 0.62f) / 0.38f) else 1f
+}
+
+private fun computeMobileWordmarkAlpha(elapsedNs: Long, zoomStartSec: Float): Float {
+    val elapsedSec = elapsedNs / 1_000_000_000f
+    val zoomRawT = computeMobileZoomRawT(elapsedSec, zoomStartSec)
+    return when {
+        zoomRawT > 0f -> (1f - zoomRawT * 4f).coerceAtLeast(0f)
+        elapsedSec < M_ACT2_END_SEC -> clamp01((elapsedSec - 1.15f) / 0.45f)
+        else -> 1f
+    }
+}
+
 @Composable
 fun MobileStartupSplash(
     preloadReady: Boolean,
@@ -74,10 +121,16 @@ fun MobileStartupSplash(
 ) {
     val latestReady by rememberUpdatedState(preloadReady)
     val latestFinished by rememberUpdatedState(onFinished)
-    var elapsedNs by remember { mutableLongStateOf(0L) }
+    val elapsedNsState = remember { mutableLongStateOf(0L) }
 
-    val screenClipPath = remember { Path() }
-    val wavePath = remember { Path() }
+    val pathCache = remember {
+        object {
+            val screenClip = Path()
+            val wave = Path()
+            var clipW = -1f
+            var clipH = -1f
+        }
+    }
     val dashedStroke = remember { PathEffect.dashPathEffect(floatArrayOf(7f, 5f), 0f) }
 
     val zapState = remember {
@@ -89,6 +142,7 @@ fun MobileStartupSplash(
             var knobAngleDeg = 0f
             var zoomStartSec = -1f
             var avgFrameMs = 16.6f
+            var warmupFrames = 0
             var done = false
         }
     }
@@ -98,11 +152,16 @@ fun MobileStartupSplash(
         var accumNs = 0L
         while (isActive && !zapState.done) {
             withFrameNanos { frameNs ->
+                if (zapState.warmupFrames < 2) {
+                    zapState.warmupFrames += 1
+                    lastFrameNs = frameNs
+                    return@withFrameNanos
+                }
                 if (lastFrameNs == 0L) {
                     lastFrameNs = frameNs
                     return@withFrameNanos
                 }
-                val rawDtNs = (frameNs - lastFrameNs).coerceIn(1_000_000L, 60_000_000L)
+                val rawDtNs = (frameNs - lastFrameNs).coerceIn(1_000_000L, 33_333_333L)
                 lastFrameNs = frameNs
                 accumNs += rawDtNs
                 val dtSec = rawDtNs / 1_000_000_000f
@@ -136,7 +195,7 @@ fun MobileStartupSplash(
                     }
                 }
 
-                elapsedNs = accumNs
+                elapsedNsState.longValue = accumNs
                 if (zapState.zoomStartSec >= 0f &&
                     (elapsedSec - zapState.zoomStartSec) >= M_ACT4_ZOOM_DURATION_SEC
                 ) {
@@ -147,43 +206,10 @@ fun MobileStartupSplash(
         }
     }
 
-    val elapsedSec = elapsedNs / 1_000_000_000f
-    val act1T = clamp01(elapsedSec / M_ACT1_END_SEC)
-    val jumpAppearAlpha = clamp01(elapsedSec / 0.14f)
-    val jumpYNorm = if (act1T < 0.42f) {
-        (1f - easeOutCubic(act1T / 0.42f)) * 0.45f
-    } else if (act1T < 0.72f) {
-        -sin(((act1T - 0.42f) / 0.30f) * PI).toFloat() * 0.09f
-    } else {
-        val u = (act1T - 0.72f) / 0.28f
-        sin(u * PI).toFloat() * 0.025f * (1f - u)
-    }
-    val impactSquash = if (act1T in 0.40f..0.75f) sin(((act1T - 0.40f) / 0.35f) * PI).toFloat() * 0.10f else 0f
-    val bodyScale = if (act1T < 0.05f) 0.01f else easeOutBack(clamp01(act1T / 0.45f))
-    val antBounceDeg = if (act1T in 0.38f..1.0f) {
-        val u = (act1T - 0.38f) / 0.62f
-        sin(u * PI * 3.0).toFloat() * 8.5f * (1f - u)
-    } else if (act1T < 0.38f) -10f * (1f - act1T / 0.38f) else 0f
-    val highSpeedZapJitter = if (zapState.zapCount >= 4 && zapState.zoomStartSec < 0f) sin(elapsedSec * 48.0).toFloat() * 1.4f else 0f
-
-    val zoomRawT = if (zapState.zoomStartSec >= 0f) clamp01((elapsedSec - zapState.zoomStartSec) / M_ACT4_ZOOM_DURATION_SEC) else 0f
-    val zoomFactor = when {
-        zoomRawT <= 0f -> 1f
-        zoomRawT < 0.11f -> 1f - 0.045f * sin((zoomRawT / 0.11f) * PI).toFloat()
-        else -> 1f + 15.5f * clamp01((zoomRawT - 0.11f) / 0.89f).pow(2.6f)
-    }
-    val zoomCenterT = clamp01((zoomRawT - 0.11f) / 0.89f)
-    val overlayAlpha = if (zoomRawT > 0.62f) 1f - clamp01((zoomRawT - 0.62f) / 0.38f) else 1f
-    val wordmarkAlpha = when {
-        zoomRawT > 0f -> (1f - zoomRawT * 4f).coerceAtLeast(0f)
-        elapsedSec < M_ACT2_END_SEC -> clamp01((elapsedSec - 1.15f) / 0.45f)
-        else -> 1f
-    }
-
     Box(
         modifier = modifier
             .fillMaxSize()
-            .graphicsLayer { alpha = overlayAlpha }
+            .graphicsLayer { alpha = computeMobileOverlayAlpha(elapsedNsState.longValue, zapState.zoomStartSec) }
             .background(Color.Black),
         contentAlignment = Alignment.Center,
     ) {
@@ -192,6 +218,16 @@ fun MobileStartupSplash(
                 modifier = Modifier
                     .size(220.dp)
                     .graphicsLayer {
+                        val elapsedSec = elapsedNsState.longValue / 1_000_000_000f
+                        val act1T = clamp01(elapsedSec / M_ACT1_END_SEC)
+                        val jumpAppearAlpha = clamp01(elapsedSec / 0.14f)
+                        val jumpYNorm = computeMobileJumpYNorm(act1T)
+                        val impactSquash = computeMobileImpactSquash(act1T)
+                        val bodyScale = computeMobileBodyScale(act1T)
+                        val zoomRawT = computeMobileZoomRawT(elapsedSec, zapState.zoomStartSec)
+                        val zoomFactor = computeMobileZoomFactor(zoomRawT)
+                        val zoomCenterT = clamp01((zoomRawT - 0.11f) / 0.89f)
+
                         val tvPx = size.width
                         val unit = tvPx / 512f
                         val crtDx = (199f - 256f) * unit
@@ -206,6 +242,12 @@ fun MobileStartupSplash(
                     },
             ) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
+                    val elapsedSec = elapsedNsState.longValue / 1_000_000_000f
+                    val act1T = clamp01(elapsedSec / M_ACT1_END_SEC)
+                    val antBounceDeg = computeMobileAntBounceDeg(act1T)
+                    val highSpeedZapJitter = if (zapState.zapCount >= 4 && zapState.zoomStartSec < 0f) sin(elapsedSec * 48.0).toFloat() * 1.4f else 0f
+                    val zoomRawT = computeMobileZoomRawT(elapsedSec, zapState.zoomStartSec)
+
                     val u = size.minDimension / 512f
                     val ox = (size.width - 512f * u) / 2f
                     val oy = (size.height - 512f * u) / 2f
@@ -240,10 +282,14 @@ fun MobileStartupSplash(
                     val crtCorner = 26f * u
                     val crtCenter = Offset(crtLeft + crtW / 2f, crtTop + crtH / 2f)
 
-                    screenClipPath.reset()
-                    screenClipPath.addRoundRect(RoundRect(Rect(crtLeft, crtTop, crtLeft + crtW, crtTop + crtH), CornerRadius(crtCorner, crtCorner)))
+                    if (pathCache.clipW != size.width || pathCache.clipH != size.height) {
+                        pathCache.clipW = size.width
+                        pathCache.clipH = size.height
+                        pathCache.screenClip.reset()
+                        pathCache.screenClip.addRoundRect(RoundRect(Rect(crtLeft, crtTop, crtLeft + crtW, crtTop + crtH), CornerRadius(crtCorner, crtCorner)))
+                    }
 
-                    clipPath(screenClipPath) {
+                    clipPath(pathCache.screenClip) {
                         drawRect(Color(0xFF030303), Offset(crtLeft, crtTop), Size(crtW, crtH))
                         when {
                             elapsedSec < M_ACT1_END_SEC -> Unit
@@ -254,14 +300,17 @@ fun MobileStartupSplash(
                                     drawRect(white, Offset(crtCenter.x - beamW / 2f, crtCenter.y - 2f * u), Size(beamW, 4f * u))
                                 } else {
                                     val openFrac = easeOutCubic((pT - 0.35f) / 0.65f)
-                                    drawMobileScene(0, crtLeft, crtTop, crtW, crtH, u, elapsedSec, wavePath, dashedStroke, openFrac)
+                                    drawMobileScene(0, crtLeft, crtTop, crtW, crtH, u, elapsedSec, pathCache.wave, dashedStroke, openFrac)
                                     val maskH = (crtH - crtH * openFrac) / 2f
                                     if (maskH > 1f) {
                                         drawRect(Color.Black, Offset(crtLeft, crtTop), Size(crtW, maskH))
                                         drawRect(Color.Black, Offset(crtLeft, crtTop + crtH - maskH), Size(crtW, maskH))
                                     }
                                     val flashAlpha = (1f - (pT - 0.35f) / 0.65f) * 0.65f
-                                    drawCircle(Brush.radialGradient(listOf(white.copy(alpha = flashAlpha), Color.Transparent), crtCenter, crtW * 0.75f), crtW * 0.75f, crtCenter)
+                                    if (flashAlpha > 0.01f) {
+                                        drawCircle(white.copy(alpha = flashAlpha * 0.28f), crtW * 0.72f, crtCenter)
+                                        drawCircle(white.copy(alpha = flashAlpha * 0.55f), crtW * 0.36f, crtCenter)
+                                    }
                                 }
                             }
                             else -> {
@@ -273,15 +322,15 @@ fun MobileStartupSplash(
                                         if (v > 0.35f) drawRect(white.copy(alpha = 0.25f + 0.55f * v), Offset(crtLeft, crtTop + i * bh), Size(crtW, bh * 0.55f))
                                     }
                                 } else {
-                                    drawMobileScene(zapState.currentChannel, crtLeft, crtTop, crtW, crtH, u, elapsedSec, wavePath, dashedStroke, 1f)
+                                    drawMobileScene(zapState.currentChannel, crtLeft, crtTop, crtW, crtH, u, elapsedSec, pathCache.wave, dashedStroke, 1f)
                                 }
                             }
                         }
-                        if (elapsedSec >= M_ACT1_END_SEC) {
-                            var sy = crtTop + 8f * u
+                        if (elapsedSec >= M_ACT1_END_SEC && zoomRawT <= 0.08f) {
+                            var sy = crtTop + 10f * u
                             while (sy < crtTop + crtH) {
                                 drawLine(Color.Black.copy(alpha = 0.22f), Offset(crtLeft, sy), Offset(crtLeft + crtW, sy), 1.5f * u)
-                                sy += 8f * u
+                                sy += 10f * u
                             }
                         }
                     }
@@ -310,11 +359,13 @@ fun MobileStartupSplash(
             Spacer(Modifier.height(10.dp))
             Text(
                 text = "CasaTV",
-                color = Color.White.copy(alpha = wordmarkAlpha * 0.92f),
+                color = Color.White,
                 fontSize = 22.sp,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = 2.5.sp,
-                modifier = Modifier.padding(top = 4.dp),
+                modifier = Modifier
+                    .padding(top = 4.dp)
+                    .graphicsLayer { alpha = computeMobileWordmarkAlpha(elapsedNsState.longValue, zapState.zoomStartSec) * 0.92f },
             )
         }
     }

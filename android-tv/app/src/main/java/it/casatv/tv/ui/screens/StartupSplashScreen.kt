@@ -25,7 +25,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
@@ -68,6 +67,58 @@ private fun easeOutBack(t: Float, overshoot: Float = 1.6f): Float {
     return 1f + x * x * ((overshoot + 1f) * x + overshoot)
 }
 
+private fun computeJumpYNorm(act1T: Float): Float = when {
+    act1T < 0.42f -> (1f - easeOutCubic(act1T / 0.42f)) * 0.45f
+    act1T < 0.72f -> -sin(((act1T - 0.42f) / 0.30f) * PI).toFloat() * 0.09f
+    else -> {
+        val u = (act1T - 0.72f) / 0.28f
+        sin(u * PI).toFloat() * 0.025f * (1f - u)
+    }
+}
+
+private fun computeImpactSquash(act1T: Float): Float = if (act1T in 0.40f..0.75f) {
+    sin(((act1T - 0.40f) / 0.35f) * PI).toFloat() * 0.10f
+} else 0f
+
+private fun computeBodyScale(act1T: Float): Float = if (act1T < 0.05f) {
+    0.01f
+} else {
+    easeOutBack(clamp01(act1T / 0.45f), 1.35f)
+}
+
+private fun computeAntBounceDeg(act1T: Float): Float = when {
+    act1T in 0.38f..1.0f -> {
+        val u = (act1T - 0.38f) / 0.62f
+        sin(u * PI * 3.0).toFloat() * 8.5f * (1f - u)
+    }
+    act1T < 0.38f -> -10f * (1f - act1T / 0.38f)
+    else -> 0f
+}
+
+private fun computeZoomRawT(elapsedSec: Float, zoomStartSec: Float): Float =
+    if (zoomStartSec >= 0f) clamp01((elapsedSec - zoomStartSec) / ACT4_ZOOM_DURATION_SEC) else 0f
+
+private fun computeZoomFactor(zoomRawT: Float): Float = when {
+    zoomRawT <= 0f -> 1f
+    zoomRawT < 0.11f -> 1f - 0.045f * sin((zoomRawT / 0.11f) * PI).toFloat()
+    else -> 1f + 15.5f * clamp01((zoomRawT - 0.11f) / 0.89f).pow(2.6f)
+}
+
+private fun computeOverlayAlpha(elapsedNs: Long, zoomStartSec: Float): Float {
+    val zoomRawT = computeZoomRawT(elapsedNs / 1_000_000_000f, zoomStartSec)
+    return if (zoomRawT > 0.62f) 1f - clamp01((zoomRawT - 0.62f) / 0.38f) else 1f
+}
+
+private fun computeWordmarkAlpha(elapsedNs: Long, zoomStartSec: Float): Float {
+    val elapsedSec = elapsedNs / 1_000_000_000f
+    val zoomRawT = computeZoomRawT(elapsedSec, zoomStartSec)
+    return when {
+        zoomRawT > 0f -> (1f - zoomRawT * 4f).coerceAtLeast(0f)
+        elapsedSec < ACT2_END_SEC -> clamp01((elapsedSec - 1.15f) / 0.45f)
+        else -> 1f
+    }
+}
+
 /**
  * Director-choreographed 4-act startup animation:
  * 1) TV logo leaps in from zero with squash & stretch and rabbit-ear follow-through.
@@ -75,22 +126,33 @@ private fun easeOutBack(t: Float, overshoot: Float = 1.6f): Float {
  * 3) Channels switch in a progressively accelerating rhythm, adapting speed if
  *    the device is slow or preload data is still arriving (guaranteed >= 4.2s total).
  * 4) Exponential zoom centered directly inside the CRT screen into Profile selection.
+ *
+ * All frame updates are deferred exclusively to graphicsLayer / DrawScope so Compose
+ * executes zero recompositions per frame.
  */
 @Composable
 fun StartupSplashScreen(
     preloadReady: Boolean,
     onFinished: () -> Unit,
     modifier: Modifier = Modifier,
+    onRevealUnderlying: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val isLowRam = remember(context) { CasaTvApplication.isLowRamDevice(context) }
     val latestReady by rememberUpdatedState(preloadReady)
     val latestFinished by rememberUpdatedState(onFinished)
+    val latestRevealUnderlying by rememberUpdatedState(onRevealUnderlying)
 
-    var elapsedNs by remember { mutableLongStateOf(0L) }
+    val elapsedNsState = remember { mutableLongStateOf(0L) }
 
-    val screenClipPath = remember { Path() }
-    val wavePath = remember { Path() }
+    val pathCache = remember {
+        object {
+            val screenClip = Path()
+            val wave = Path()
+            var clipW = -1f
+            var clipH = -1f
+        }
+    }
     val dashedStroke = remember {
         PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
     }
@@ -105,6 +167,8 @@ fun StartupSplashScreen(
             var knobAngleDeg = 0f
             var zoomStartSec = -1f
             var avgFrameMs = 16.6f
+            var warmupFrames = 0
+            var revealedUnderlying = false
             var done = false
         }
     }
@@ -114,17 +178,30 @@ fun StartupSplashScreen(
         var accumNs = 0L
         while (isActive && !zapState.done) {
             withFrameNanos { frameNs ->
+                if (zapState.warmupFrames < 2) {
+                    zapState.warmupFrames += 1
+                    lastFrameNs = frameNs
+                    return@withFrameNanos
+                }
                 if (lastFrameNs == 0L) {
                     lastFrameNs = frameNs
                     return@withFrameNanos
                 }
-                val rawDtNs = (frameNs - lastFrameNs).coerceIn(1_000_000L, 60_000_000L)
+                val rawDtNs = (frameNs - lastFrameNs).coerceIn(1_000_000L, 33_333_333L)
                 lastFrameNs = frameNs
                 accumNs += rawDtNs
                 val dtSec = rawDtNs / 1_000_000_000f
                 val elapsedSec = accumNs / 1_000_000_000f
                 val frameMs = rawDtNs / 1_000_000f
                 zapState.avgFrameMs = zapState.avgFrameMs * 0.90f + frameMs * 0.10f
+
+                if (!zapState.revealedUnderlying &&
+                    (latestReady || elapsedSec >= MAX_WAIT_PRELOAD_SEC - 0.35f) &&
+                    elapsedSec >= MIN_BEFORE_ZOOM_SEC - 0.35f
+                ) {
+                    zapState.revealedUnderlying = true
+                    latestRevealUnderlying()
+                }
 
                 if (elapsedSec >= ACT2_END_SEC && zapState.zoomStartSec < 0f) {
                     val slowDevice = isLowRam || zapState.avgFrameMs > 28f
@@ -134,6 +211,10 @@ fun StartupSplashScreen(
                         zapState.zapCount >= 7
 
                     if (readyToZoom && zapState.staticRemainingSec <= 0f) {
+                        if (!zapState.revealedUnderlying) {
+                            zapState.revealedUnderlying = true
+                            latestRevealUnderlying()
+                        }
                         zapState.zoomStartSec = elapsedSec
                     } else {
                         if (zapState.staticRemainingSec > 0f) {
@@ -157,7 +238,7 @@ fun StartupSplashScreen(
                     }
                 }
 
-                elapsedNs = accumNs
+                elapsedNsState.longValue = accumNs
                 if (zapState.zoomStartSec >= 0f &&
                     (elapsedSec - zapState.zoomStartSec) >= ACT4_ZOOM_DURATION_SEC
                 ) {
@@ -168,80 +249,12 @@ fun StartupSplashScreen(
         }
     }
 
-    val elapsedSec = elapsedNs / 1_000_000_000f
-
-    // Act I: Jump & squash/stretch physics
-    val act1T = clamp01(elapsedSec / ACT1_END_SEC)
-    val jumpAppearAlpha = clamp01(elapsedSec / 0.14f)
-    val jumpYNorm = if (act1T < 0.42f) {
-        val u = act1T / 0.42f
-        (1f - easeOutCubic(u)) * 0.45f
-    } else if (act1T < 0.72f) {
-        val u = (act1T - 0.42f) / 0.30f
-        -sin(u * PI).toFloat() * 0.09f
-    } else {
-        val u = (act1T - 0.72f) / 0.28f
-        sin(u * PI).toFloat() * 0.025f * (1f - u)
-    }
-
-    val impactSquash = if (act1T in 0.40f..0.75f) {
-        val u = (act1T - 0.40f) / 0.35f
-        sin(u * PI).toFloat() * 0.10f
-    } else {
-        0f
-    }
-    val bodyScale = easeOutBack(clamp01(act1T / 0.45f), 1.35f).let { s ->
-        if (act1T < 0.05f) 0.01f else s
-    }
-
-    // Antenna follow-through & zap micro-tremor
-    val antBounceDeg = if (act1T in 0.38f..1.0f) {
-        val u = (act1T - 0.38f) / 0.62f
-        sin(u * PI * 3.0).toFloat() * 8.5f * (1f - u)
-    } else if (act1T < 0.38f) {
-        -10f * (1f - act1T / 0.38f)
-    } else {
-        0f
-    }
-    val highSpeedZapJitter = if (zapState.zapCount >= 4 && zapState.zoomStartSec < 0f) {
-        sin(elapsedSec * 48.0).toFloat() * 1.4f
-    } else {
-        0f
-    }
-
-    // Act IV: Zoom into CRT screen center
-    val zoomRawT = if (zapState.zoomStartSec >= 0f) {
-        clamp01((elapsedSec - zapState.zoomStartSec) / ACT4_ZOOM_DURATION_SEC)
-    } else {
-        0f
-    }
-    val zoomFactor = when {
-        zoomRawT <= 0f -> 1f
-        zoomRawT < 0.11f -> {
-            val backT = zoomRawT / 0.11f
-            1f - 0.045f * sin(backT * PI).toFloat()
-        }
-        else -> {
-            val zt = clamp01((zoomRawT - 0.11f) / 0.89f)
-            1f + 15.5f * zt.pow(2.6f)
-        }
-    }
-    val zoomCenterT = clamp01((zoomRawT - 0.11f) / 0.89f)
-    val overlayAlpha = if (zoomRawT > 0.62f) {
-        1f - clamp01((zoomRawT - 0.62f) / 0.38f)
-    } else {
-        1f
-    }
-    val wordmarkAlpha = when {
-        zoomRawT > 0f -> (1f - zoomRawT * 4f).coerceAtLeast(0f)
-        elapsedSec < ACT2_END_SEC -> clamp01((elapsedSec - 1.15f) / 0.45f)
-        else -> 1f
-    }
-
     Box(
         modifier = modifier
             .fillMaxSize()
-            .graphicsLayer { alpha = overlayAlpha }
+            .graphicsLayer {
+                alpha = computeOverlayAlpha(elapsedNsState.longValue, zapState.zoomStartSec)
+            }
             .background(Color.Black),
         contentAlignment = Alignment.Center,
     ) {
@@ -252,6 +265,16 @@ fun StartupSplashScreen(
                 modifier = Modifier
                     .size(280.dp)
                     .graphicsLayer {
+                        val elapsedSec = elapsedNsState.longValue / 1_000_000_000f
+                        val act1T = clamp01(elapsedSec / ACT1_END_SEC)
+                        val jumpAppearAlpha = clamp01(elapsedSec / 0.14f)
+                        val jumpYNorm = computeJumpYNorm(act1T)
+                        val impactSquash = computeImpactSquash(act1T)
+                        val bodyScale = computeBodyScale(act1T)
+                        val zoomRawT = computeZoomRawT(elapsedSec, zapState.zoomStartSec)
+                        val zoomFactor = computeZoomFactor(zoomRawT)
+                        val zoomCenterT = clamp01((zoomRawT - 0.11f) / 0.89f)
+
                         val tvPx = size.width
                         val unit = tvPx / 512f
                         // Vector logo CRT center relative to 512x512 canvas center (256, 256):
@@ -276,6 +299,16 @@ fun StartupSplashScreen(
                     },
             ) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
+                    val elapsedSec = elapsedNsState.longValue / 1_000_000_000f
+                    val act1T = clamp01(elapsedSec / ACT1_END_SEC)
+                    val antBounceDeg = computeAntBounceDeg(act1T)
+                    val highSpeedZapJitter = if (zapState.zapCount >= 4 && zapState.zoomStartSec < 0f) {
+                        sin(elapsedSec * 48.0).toFloat() * 1.4f
+                    } else {
+                        0f
+                    }
+                    val zoomRawT = computeZoomRawT(elapsedSec, zapState.zoomStartSec)
+
                     val u = size.minDimension / 512f
                     val ox = (size.width - 512f * u) / 2f
                     val oy = (size.height - 512f * u) / 2f
@@ -344,15 +377,19 @@ fun StartupSplashScreen(
                     val crtCorner = 26f * u
                     val crtCenter = Offset(crtLeft + crtW / 2f, crtTop + crtH / 2f)
 
-                    screenClipPath.reset()
-                    screenClipPath.addRoundRect(
-                        RoundRect(
-                            rect = Rect(crtLeft, crtTop, crtLeft + crtW, crtTop + crtH),
-                            cornerRadius = CornerRadius(crtCorner, crtCorner),
-                        ),
-                    )
+                    if (pathCache.clipW != size.width || pathCache.clipH != size.height) {
+                        pathCache.clipW = size.width
+                        pathCache.clipH = size.height
+                        pathCache.screenClip.reset()
+                        pathCache.screenClip.addRoundRect(
+                            RoundRect(
+                                rect = Rect(crtLeft, crtTop, crtLeft + crtW, crtTop + crtH),
+                                cornerRadius = CornerRadius(crtCorner, crtCorner),
+                            ),
+                        )
+                    }
 
-                    clipPath(screenClipPath) {
+                    clipPath(pathCache.screenClip) {
                         drawRect(Color(0xFF030303), Offset(crtLeft, crtTop), Size(crtW, crtH))
 
                         when {
@@ -382,7 +419,7 @@ fun StartupSplashScreen(
                                         height = crtH,
                                         u = u,
                                         elapsedSec = elapsedSec,
-                                        wavePath = wavePath,
+                                        wavePath = pathCache.wave,
                                         dashedStroke = dashedStroke,
                                         fade = openFrac,
                                     )
@@ -392,17 +429,20 @@ fun StartupSplashScreen(
                                         drawRect(Color.Black, Offset(crtLeft, crtTop), Size(crtW, maskH))
                                         drawRect(Color.Black, Offset(crtLeft, crtTop + crtH - maskH), Size(crtW, maskH))
                                     }
-                                    // Phosphor startup flash
+                                    // Phosphor startup flash (allocation-free concentric glow)
                                     val flashAlpha = (1f - (pT - 0.35f) / 0.65f) * 0.65f
-                                    drawCircle(
-                                        brush = Brush.radialGradient(
-                                            colors = listOf(Color.White.copy(alpha = flashAlpha), Color.Transparent),
+                                    if (flashAlpha > 0.01f) {
+                                        drawCircle(
+                                            color = Color.White.copy(alpha = flashAlpha * 0.28f),
+                                            radius = crtW * 0.72f,
                                             center = crtCenter,
-                                            radius = crtW * 0.75f,
-                                        ),
-                                        radius = crtW * 0.75f,
-                                        center = crtCenter,
-                                    )
+                                        )
+                                        drawCircle(
+                                            color = Color.White.copy(alpha = flashAlpha * 0.55f),
+                                            radius = crtW * 0.36f,
+                                            center = crtCenter,
+                                        )
+                                    }
                                 }
                             }
                             else -> {
@@ -425,7 +465,7 @@ fun StartupSplashScreen(
                                         height = crtH,
                                         u = u,
                                         elapsedSec = elapsedSec,
-                                        wavePath = wavePath,
+                                        wavePath = pathCache.wave,
                                         dashedStroke = dashedStroke,
                                         fade = 1f,
                                     )
@@ -440,9 +480,9 @@ fun StartupSplashScreen(
                             }
                         }
 
-                        // Subtle CRT scanlines (reduced density on low-RAM TVs)
-                        if (elapsedSec >= ACT1_END_SEC) {
-                            val lineStep = if (isLowRam) 14f * u else 7f * u
+                        // Subtle CRT scanlines (skipped once zoom starts, wider spacing for fewer draw calls)
+                        if (elapsedSec >= ACT1_END_SEC && zoomRawT <= 0.08f) {
+                            val lineStep = if (isLowRam) 16f * u else 10f * u
                             var sy = crtTop + lineStep
                             while (sy < crtTop + crtH) {
                                 drawLine(
@@ -519,11 +559,15 @@ fun StartupSplashScreen(
 
             Text(
                 text = "CasaTV",
-                color = Color.White.copy(alpha = wordmarkAlpha * 0.92f),
+                color = Color.White,
                 fontSize = 26.sp,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = 3.sp,
-                modifier = Modifier.padding(top = 4.dp),
+                modifier = Modifier
+                    .padding(top = 4.dp)
+                    .graphicsLayer {
+                        alpha = computeWordmarkAlpha(elapsedNsState.longValue, zapState.zoomStartSec) * 0.92f
+                    },
             )
         }
     }
@@ -599,22 +643,35 @@ private fun DrawScope.drawChannelScene(
             drawCircle(white, 6f * u, Offset(cx, cy))
         }
         1 -> {
-            // CH 02: Cinema letterbox + sweeping anamorphic flare
+            // CH 02: Cinema letterbox + sweeping anamorphic flare (allocation-free)
             drawRect(Color(0xFF0A0E16), Offset(left, top), Size(width, height))
             drawRect(Color.Black, Offset(left, top), Size(width, 28f * u))
             drawRect(Color.Black, Offset(left, top + height - 28f * u), Size(width, 28f * u))
             val sweepX = left + ((elapsedSec * 1.4f) % 1f) * width
-            drawLine(
-                brush = Brush.horizontalGradient(
-                    colors = listOf(Color.Transparent, white, Color.Transparent),
-                    startX = sweepX - 55f * u,
-                    endX = sweepX + 55f * u,
-                ),
-                start = Offset(left + 12f * u, cy),
-                end = Offset(left + width - 12f * u, cy),
-                strokeWidth = 6f * u,
-                cap = StrokeCap.Round,
-            )
+            val minX = left + 12f * u
+            val maxX = left + width - 12f * u
+            val glowStart = (sweepX - 42f * u).coerceIn(minX, maxX)
+            val glowEnd = (sweepX + 42f * u).coerceIn(minX, maxX)
+            val coreStart = (sweepX - 18f * u).coerceIn(minX, maxX)
+            val coreEnd = (sweepX + 18f * u).coerceIn(minX, maxX)
+            if (glowEnd > glowStart) {
+                drawLine(
+                    color = white.copy(alpha = 0.35f * fade),
+                    start = Offset(glowStart, cy),
+                    end = Offset(glowEnd, cy),
+                    strokeWidth = 7f * u,
+                    cap = StrokeCap.Round,
+                )
+            }
+            if (coreEnd > coreStart) {
+                drawLine(
+                    color = white,
+                    start = Offset(coreStart, cy),
+                    end = Offset(coreEnd, cy),
+                    strokeWidth = 4.5f * u,
+                    cap = StrokeCap.Round,
+                )
+            }
             // Minimal play triangle
             wavePath.reset()
             wavePath.moveTo(cx - 12f * u, cy - 18f * u)

@@ -78,6 +78,8 @@ fun CasaTvApp(vm: MainViewModel) {
     var inSettings by rememberSaveable { mutableStateOf(false) }
     var inRecordings by rememberSaveable { mutableStateOf(false) }
     var showStartupIntro by rememberSaveable { mutableStateOf(true) }
+    var revealUnderlying by rememberSaveable { mutableStateOf(false) }
+    if (!showStartupIntro && !revealUnderlying) revealUnderlying = true
     val startupPreloadReady by vm.startupPreloadReady.collectAsStateWithLifecycle()
     val activeSeries by vm.activeSeriesDetail.collectAsStateWithLifecycle()
     var message by remember { mutableStateOf<String?>(null) }
@@ -114,42 +116,44 @@ fun CasaTvApp(vm: MainViewModel) {
                 .fillMaxSize()
                 .background(CasaBackground),
         ) {
-            BackgroundGlow()
-            if (profileGate) {
-                ProfileGateScreen(vm, introActive = showStartupIntro)
-            } else if (playback != null) {
-                PlayerScreen(vm)
-            } else if (activeSeries != null) {
-                SeriesDetailScreen(
-                    detail = activeSeries!!,
-                    onDismiss = { vm.closeSeriesDetail() },
-                    onPlayEpisode = { ep, allEps ->
-                        vm.closeSeriesDetail()
-                        vm.startPlayback(ep, allEps, updateVodFocus = false)
-                    },
-                )
-            } else if (inRecordings) {
-                RecordingsScreen(
-                    vm = vm,
-                    onBack = { inRecordings = false },
-                )
-            } else if (inSettings) {
-                SettingsScreen(
-                    vm = vm,
-                    onBack = { inSettings = false },
-                )
-            } else {
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .padding(top = 10.dp, bottom = 10.dp),
-                ) {
-                    TvModeScreen(
-                        vm = vm,
-                        onOpenSettings = { inSettings = true },
-                        onOpenRecordings = { inRecordings = true },
-                        onOpenUpdate = { vm.checkForUpdates(silent = false) },
+            if (!showStartupIntro || revealUnderlying) {
+                BackgroundGlow()
+                if (profileGate) {
+                    ProfileGateScreen(vm, introActive = showStartupIntro)
+                } else if (playback != null) {
+                    PlayerScreen(vm)
+                } else if (activeSeries != null) {
+                    SeriesDetailScreen(
+                        detail = activeSeries!!,
+                        onDismiss = { vm.closeSeriesDetail() },
+                        onPlayEpisode = { ep, allEps ->
+                            vm.closeSeriesDetail()
+                            vm.startPlayback(ep, allEps, updateVodFocus = false)
+                        },
                     )
+                } else if (inRecordings) {
+                    RecordingsScreen(
+                        vm = vm,
+                        onBack = { inRecordings = false },
+                    )
+                } else if (inSettings) {
+                    SettingsScreen(
+                        vm = vm,
+                        onBack = { inSettings = false },
+                    )
+                } else {
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .padding(top = 10.dp, bottom = 10.dp),
+                    ) {
+                        TvModeScreen(
+                            vm = vm,
+                            onOpenSettings = { inSettings = true },
+                            onOpenRecordings = { inRecordings = true },
+                            onOpenUpdate = { vm.checkForUpdates(silent = false) },
+                        )
+                    }
                 }
             }
 
@@ -183,6 +187,7 @@ fun CasaTvApp(vm: MainViewModel) {
                 it.casatv.tv.ui.screens.StartupSplashScreen(
                     preloadReady = startupPreloadReady,
                     onFinished = { showStartupIntro = false },
+                    onRevealUnderlying = { revealUnderlying = true },
                     modifier = Modifier.fillMaxSize(),
                 )
             }
