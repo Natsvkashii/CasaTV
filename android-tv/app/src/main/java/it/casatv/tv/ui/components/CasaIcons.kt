@@ -190,6 +190,25 @@ object CasaIcons {
 
     val Language: ImageVector by lazy { Public }
 
+    val History: ImageVector by lazy {
+        icon("History") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2.0f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(12f, 3f)
+                arcTo(9f, 9f, 0f, isMoreThanHalf = true, isPositiveArc = false, 21f, 12f)
+                arcTo(9f, 9f, 0f, isMoreThanHalf = false, isPositiveArc = false, 12f, 3f)
+                close()
+                moveTo(12f, 7f)
+                verticalLineTo(12f)
+                lineTo(15.5f, 14f)
+            }
+        }
+    }
+
     private inline fun icon(
         name: String,
         block: ImageVector.Builder.() -> Unit,

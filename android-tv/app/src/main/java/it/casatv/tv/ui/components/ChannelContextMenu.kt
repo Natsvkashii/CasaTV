@@ -88,6 +88,10 @@ fun ChannelContextMenuDialog(
     var sources by remember(channel.id) { mutableStateOf<List<StreamSource>>(emptyList()) }
     var loadingSources by remember(channel.id) { mutableStateOf(!channel.isVodContent) }
     var showSourcesPicker by remember(channel.id) { mutableStateOf(false) }
+    var showSimilar by remember(channel.id) { mutableStateOf(false) }
+    var loadingSimilar by remember(channel.id) { mutableStateOf(false) }
+    var similarBrand by remember(channel.id) { mutableStateOf("") }
+    var similarChannels by remember(channel.id) { mutableStateOf<List<Channel>>(emptyList()) }
     var showDetails by remember(channel.id) { mutableStateOf(false) }
     val firstFocus = remember { FocusRequester() }
     val openedAtMs = remember(channel.id) { SystemClock.uptimeMillis() }
@@ -101,7 +105,17 @@ fun ChannelContextMenuDialog(
         }
     }
 
-    LaunchedEffect(showSourcesPicker, showDetails) {
+    LaunchedEffect(showSimilar) {
+        if (showSimilar && similarChannels.isEmpty() && !loadingSimilar) {
+            loadingSimilar = true
+            val res = vm.fetchSimilarChannels(channel.id)
+            similarBrand = res.brand
+            similarChannels = res.items
+            loadingSimilar = false
+        }
+    }
+
+    LaunchedEffect(showSourcesPicker, showSimilar, showDetails) {
         delay(90)
         runCatching { firstFocus.requestFocus() }
     }
@@ -109,6 +123,7 @@ fun ChannelContextMenuDialog(
     BackHandler {
         when {
             showSourcesPicker -> showSourcesPicker = false
+            showSimilar -> showSimilar = false
             showDetails -> showDetails = false
             else -> onDismiss()
         }
@@ -227,6 +242,53 @@ fun ChannelContextMenuDialog(
             )
 
             when {
+                showSimilar -> {
+                    ContextMenuActionRow(
+                        icon = Icons.AutoMirrored.Filled.ArrowBack,
+                        title = strings.t("Indietro al menù", "Back to menu", "Volver al menú"),
+                        subtitle = if (similarBrand.isNotBlank()) "$similarBrand · ${similarChannels.size} ${strings.t("canali", "channels", "canales")}" else null,
+                        onClick = { showSimilar = false },
+                        modifier = Modifier.focusRequester(firstFocus),
+                    )
+                    if (loadingSimilar) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 18.dp),
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            CircularProgressIndicator(color = CasaGreen, strokeWidth = 2.5.dp, modifier = Modifier.size(26.dp))
+                        }
+                    } else if (similarChannels.isEmpty()) {
+                        Text(
+                            text = strings.t("Nessun canale equivalente trovato in altri paesi.", "No equivalent channel found in other countries.", "No se encontraron canales equivalentes en otros países."),
+                            color = CasaMuted,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(12.dp),
+                        )
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            itemsIndexed(similarChannels) { _, sim ->
+                                val cName = sim.country?.takeIf { it.isNotBlank() }?.let { countryName(it, strings.language) }
+                                    ?: sim.countryName
+                                ContextMenuActionRow(
+                                    icon = Icons.Filled.PlayArrow,
+                                    title = sim.name,
+                                    subtitle = listOfNotNull(
+                                        cName.takeIf { it.isNotBlank() },
+                                        sim.quality.takeIf { it.isNotBlank() },
+                                    ).joinToString(" · "),
+                                    onClick = {
+                                        onDismiss()
+                                        vm.startPlayback(sim, similarChannels)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+
                 showSourcesPicker -> {
                     ContextMenuActionRow(
                         icon = Icons.AutoMirrored.Filled.ArrowBack,
@@ -393,6 +455,13 @@ fun ChannelContextMenuDialog(
                             },
                             accentColor = CasaText,
                             onClick = { showSourcesPicker = true },
+                        )
+                        ContextMenuActionRow(
+                            icon = CasaIcons.Public,
+                            title = strings.t("Canali simili (altri paesi)", "Similar channels (other countries)", "Canales similares (otros países)"),
+                            subtitle = strings.t("Cerca lo stesso canale in altri paesi", "Find the same channel in other countries", "Buscar el mismo canal en otros países"),
+                            accentColor = CasaText,
+                            onClick = { showSimilar = true },
                         )
                         val cc = channel.country?.trim()?.uppercase().orEmpty()
                         if (onStartMixCountry != null && cc.length == 2) {

@@ -46,6 +46,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.FiberManualRecord
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -233,12 +234,23 @@ fun MainMobileScreen(
     onDownloadRecording: (MobileRecordingDto) -> Unit = {},
     onStopRecording: suspend (String) -> Any? = { null },
     onDeleteRecording: (String) -> Unit = {},
+    onSetFavoritesFilter: (String) -> Unit = {},
+    onSetSubtitleColor: (String) -> Unit = {},
+    onSetSubtitleBgAlpha: (Float) -> Unit = {},
+    onSetSubtitleSizeScale: (Float) -> Unit = {},
+    onToggleVodWatched: (String, Boolean) -> Unit = { _, _ -> },
+    onFetchSimilarChannels: suspend (MobileChannel) -> Pair<String, List<MobileChannel>> = { "" to emptyList() },
+    onLoadWatchHistory: () -> Unit = {},
+    onClearWatchHistory: () -> Unit = {},
+    onOpenChannelById: (String) -> Unit = {},
 ) {
     val strings = LocalMobileStrings.current
     val scope = rememberCoroutineScope()
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var showCountryPicker by remember { mutableStateOf(false) }
     var showRecordingsDialog by remember { mutableStateOf(false) }
+    var showHistoryDialog by remember { mutableStateOf(false) }
+    var favTypeMenuOpen by remember { mutableStateOf(false) }
     var contextMenuChannel by remember { mutableStateOf<MobileChannel?>(null) }
 
     val selectedCountryFacet = remember(state.selectedCountry, state.countries) {
@@ -273,6 +285,17 @@ fun MainMobileScreen(
                             Icon(
                                 imageVector = Icons.Default.VideoLibrary,
                                 contentDescription = if (strings.lang == "it") "Registrazioni" else "Recordings",
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                showHistoryDialog = true
+                                onLoadWatchHistory()
+                            },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.History,
+                                contentDescription = if (strings.lang == "it") "Cronologia" else "History",
                             )
                         }
                     }
@@ -338,7 +361,7 @@ fun MainMobileScreen(
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
+                    onClick = { favTypeMenuOpen = true },
                     icon = { Icon(Icons.Default.Favorite, contentDescription = null) },
                     label = {
                         Text(
@@ -389,6 +412,7 @@ fun MainMobileScreen(
             when (selectedTab) {
                 1 -> FavoritesTab(
                     favorites = state.favoriteChannels,
+                    filterType = state.favoritesFilter,
                     onOpenChannel = onOpenChannel,
                     onToggleFavorite = onToggleFavorite,
                     onLongPressChannel = { contextMenuChannel = it },
@@ -418,6 +442,9 @@ fun MainMobileScreen(
                     onSetUpdateFrequency = onSetUpdateFrequency,
                     onCheckUpdatesNow = onCheckUpdatesNow,
                     onInstallUpdate = onInstallUpdate,
+                    onSetSubtitleColor = onSetSubtitleColor,
+                    onSetSubtitleBgAlpha = onSetSubtitleBgAlpha,
+                    onSetSubtitleSizeScale = onSetSubtitleSizeScale,
                 )
                 else -> ChannelsTab(
                     state = state,
@@ -441,6 +468,38 @@ fun MainMobileScreen(
         }
     }
 
+    if (favTypeMenuOpen) {
+        AlertDialog(
+            onDismissRequest = { favTypeMenuOpen = false },
+            title = { Text(strings.tabFavorites, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(
+                        "live" to "CANALI",
+                        "series" to "SERIE TV",
+                        "movie" to "FILM",
+                    ).forEach { (code, label) ->
+                        Button(
+                            onClick = {
+                                favTypeMenuOpen = false
+                                onSetFavoritesFilter(code)
+                                selectedTab = 1
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(label, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { favTypeMenuOpen = false }) {
+                    Text(if (strings.lang == "it") "Chiudi" else "Close")
+                }
+            },
+        )
+    }
+
     if (showCountryPicker) {
         CountryPickerDialog(
             countries = state.countries,
@@ -451,6 +510,316 @@ fun MainMobileScreen(
                 showCountryPicker = false
             },
             onDismiss = { showCountryPicker = false },
+        )
+    }
+
+    state.activeVodDetail?.let { vodDetail ->
+        val epsMap = state.activeVodEpisodesMap
+        val related = state.activeVodRelated
+        val itemDto = vodDetail.item
+        val meta = vodDetail.metadata
+        val isSeries = itemDto.contentType == "series"
+        val seasonNumbers = remember(vodDetail, epsMap) { epsMap.keys.sorted() }
+        val initialSeason = remember(vodDetail, epsMap) {
+            epsMap.entries.firstOrNull { (_, eps) ->
+                eps.any { it.id.removePrefix("srv_") == vodDetail.resumeEpisodeId }
+            }?.key ?: seasonNumbers.firstOrNull() ?: 1
+        }
+        var selectedSeason by remember(vodDetail) { mutableIntStateOf(initialSeason) }
+        var seasonDropdownOpen by remember { mutableStateOf(false) }
+        val episodes = epsMap[selectedSeason] ?: epsMap.values.firstOrNull().orEmpty()
+        val resumeEp = remember(vodDetail, epsMap) {
+            epsMap.values.flatten().firstOrNull { it.id.removePrefix("srv_") == vodDetail.resumeEpisodeId }
+                ?: epsMap.values.flatten().firstOrNull()
+        }
+        val playTarget = if (isSeries && resumeEp != null) resumeEp else MobileChannel(
+            id = "srv_${itemDto.id}",
+            number = itemDto.number,
+            name = itemDto.name,
+            streamUrl = itemDto.streamUrl,
+            logo = itemDto.logo,
+            country = itemDto.country,
+            countryName = itemDto.countryName,
+            flag = itemDto.flag,
+            category = itemDto.categoryNames.firstOrNull() ?: "Generale",
+            languageFlags = itemDto.languageFlags,
+            quality = itemDto.quality,
+            favorite = itemDto.favorite,
+            isFromServer = true,
+            contentType = itemDto.contentType,
+            isVod = itemDto.isVod,
+            vodStreamUrl = itemDto.vodStreamUrl,
+            positionMs = itemDto.positionMs,
+            durationMs = itemDto.durationMs,
+            upNext = itemDto.upNext,
+            watched = vodDetail.watched,
+            seriesTitle = itemDto.seriesTitle,
+            seasonNumber = itemDto.seasonNumber,
+            episodeNumber = itemDto.episodeNumber,
+            episodeTitle = itemDto.episodeTitle,
+        )
+        var favLocal by remember(playTarget.id, playTarget.favorite) { mutableStateOf(playTarget.favorite) }
+        val heroUrl = meta.backdropUrl.ifBlank { meta.posterUrl }.ifBlank { itemDto.logo.orEmpty() }
+        val titleText = vodDetail.showTitle.ifBlank { meta.title }.ifBlank { itemDto.seriesTitle ?: itemDto.name }
+
+        Dialog(
+            onDismissRequest = onDismissSeriesDetail,
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Surface(
+                modifier = Modifier.fillMaxSize(),
+                color = Color(0xFF0B0D12),
+            ) {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .navigationBarsPadding(),
+                    contentPadding = PaddingValues(bottom = 28.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    item {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(280.dp),
+                        ) {
+                            if (heroUrl.isNotBlank()) {
+                                AsyncImage(
+                                    model = heroUrl,
+                                    contentDescription = titleText,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(
+                                        androidx.compose.ui.graphics.Brush.verticalGradient(
+                                            listOf(Color(0x330B0D12), Color(0x990B0D12), Color(0xFF0B0D12)),
+                                        ),
+                                    ),
+                            )
+                            IconButton(
+                                onClick = onDismissSeriesDetail,
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .statusBarsPadding()
+                                    .padding(10.dp)
+                                    .background(Color(0xAA0F1219), androidx.compose.foundation.shape.CircleShape),
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = "Chiudi", tint = Color.White)
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .align(Alignment.BottomStart)
+                                    .padding(horizontal = 18.dp, vertical = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = if (isSeries) "SERIE TV" else "FILM",
+                                    color = Color(0xFF94A3B8),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 1.4.sp,
+                                )
+                                Text(
+                                    text = titleText,
+                                    color = Color.White,
+                                    fontSize = 26.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Button(
+                                onClick = {
+                                    onDismissSeriesDetail()
+                                    onOpenEpisodeDirectly(playTarget)
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                val lbl = if (isSeries && playTarget.seasonNumber != null && playTarget.episodeNumber != null) {
+                                    val code = "S${playTarget.seasonNumber.toString().padStart(2, '0')}E${playTarget.episodeNumber.toString().padStart(2, '0')}"
+                                    if (playTarget.positionMs > 15_000L) "Riprendi $code" else "Riproduci $code"
+                                } else if (playTarget.positionMs > 15_000L) "Riprendi" else "Riproduci"
+                                Text(lbl)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    favLocal = !favLocal
+                                    onToggleFavorite(playTarget)
+                                },
+                            ) {
+                                Icon(
+                                    if (favLocal) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { onToggleVodWatched(itemDto.id, !vodDetail.watched) },
+                            ) {
+                                Text(
+                                    text = if (vodDetail.watched) "✓ Visto" else "○ Non visto",
+                                    color = if (vodDetail.watched) Color(0xFF86EFAC) else Color(0xFFCBD5E1),
+                                )
+                            }
+                        }
+                    }
+                    item {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            val chips = buildList {
+                                if (meta.year.isNotBlank()) add(meta.year)
+                                if (meta.runtimeMinutes > 0) {
+                                    val h = meta.runtimeMinutes / 60
+                                    val m = meta.runtimeMinutes % 60
+                                    add(if (h > 0) "${h}h ${m}min" else "${m}min")
+                                }
+                                if (isSeries && seasonNumbers.isNotEmpty()) {
+                                    add("${seasonNumbers.size} stag. · ${vodDetail.totalEpisodes} ep.")
+                                }
+                                if (meta.rating.isNotBlank()) add("★ ${meta.rating}")
+                                if (itemDto.quality.isNotBlank()) add(itemDto.quality)
+                            }
+                            if (chips.isNotEmpty()) {
+                                Text(
+                                    text = chips.joinToString("  ·  "),
+                                    color = Color(0xFFCBD5E1),
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                            Text(
+                                text = meta.overview.ifBlank { "Nessuna sinossi aggiuntiva disponibile online." },
+                                color = Color(0xFFE2E8F0),
+                                fontSize = 14.sp,
+                                lineHeight = 20.sp,
+                            )
+                            if (meta.cast.isNotEmpty()) {
+                                Text(
+                                    text = "Cast: ${meta.cast.joinToString(", ")}",
+                                    color = Color(0xFF94A3B8),
+                                    fontSize = 12.sp,
+                                )
+                            }
+                            val gStr = if (meta.genres.isNotEmpty()) meta.genres.joinToString(", ") else itemDto.categoryNames.firstOrNull().orEmpty()
+                            if (gStr.isNotBlank()) {
+                                Text("Generi: $gStr", color = Color(0xFF94A3B8), fontSize = 12.sp)
+                            }
+                            if (meta.creatorOrDirector.isNotBlank()) {
+                                Text("${if (isSeries) "Rete" else "Regia"}: ${meta.creatorOrDirector}", color = Color(0xFF94A3B8), fontSize = 12.sp)
+                            }
+                        }
+                    }
+                    if (isSeries && seasonNumbers.isNotEmpty()) {
+                        item {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text("Episodi", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                                if (seasonNumbers.size > 1) {
+                                    Box {
+                                        OutlinedButton(onClick = { seasonDropdownOpen = true }) {
+                                            Text("Stagione $selectedSeason", color = Color.White)
+                                            Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = null, tint = Color.White)
+                                        }
+                                        DropdownMenu(expanded = seasonDropdownOpen, onDismissRequest = { seasonDropdownOpen = false }) {
+                                            seasonNumbers.forEach { s ->
+                                                DropdownMenuItem(
+                                                    text = { Text("Stagione $s") },
+                                                    onClick = { selectedSeason = s; seasonDropdownOpen = false },
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        items(episodes, key = { "mvod_ep_${it.id}" }) { ep ->
+                            val epNum = ep.episodeNumber ?: 1
+                            val epTitle = ep.episodeTitle?.takeIf { it.isNotBlank() } ?: "Episodio $epNum"
+                            Card(
+                                onClick = {
+                                    onDismissSeriesDetail()
+                                    onOpenEpisodeDirectly(ep)
+                                },
+                                colors = CardDefaults.cardColors(containerColor = Color(0xFF151923)),
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Text("$epNum", color = Color(0xFF94A3B8), fontWeight = FontWeight.Bold)
+                                    Column(Modifier.weight(1f)) {
+                                        Text(epTitle, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        if (ep.watched) Text("✓ Visto", color = Color(0xFF86EFAC), fontSize = 11.sp)
+                                    }
+                                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, tint = Color.White)
+                                }
+                            }
+                        }
+                    }
+                    if (related.isNotEmpty()) {
+                        item {
+                            Text(
+                                text = "Titoli simili",
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 16.sp,
+                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 4.dp),
+                            )
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 18.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                items(related, key = { "mrel_${it.id}" }) { rel ->
+                                    Box(modifier = Modifier.width(116.dp)) {
+                                        ChannelTileCard(
+                                            channel = rel,
+                                            isVod = true,
+                                            onClick = { onOpenChannel(rel) },
+                                            onToggleFavorite = { onToggleFavorite(rel) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showHistoryDialog) {
+        MobileHistoryDialog(
+            entries = state.watchHistory,
+            loading = state.watchHistoryLoading,
+            lang = strings.lang,
+            onRefresh = onLoadWatchHistory,
+            onClear = onClearWatchHistory,
+            onOpenItem = { itemId ->
+                showHistoryDialog = false
+                onOpenChannelById(itemId)
+            },
+            onDismiss = { showHistoryDialog = false },
         )
     }
 
@@ -669,6 +1038,10 @@ fun MainMobileScreen(
             mutableStateOf(targetCh.isFromServer && !targetCh.isVodContent)
         }
         var showSourcesList by remember(targetCh.id) { mutableStateOf(false) }
+        var showSimilarList by remember(targetCh.id) { mutableStateOf(false) }
+        var loadingSimilar by remember(targetCh.id) { mutableStateOf(false) }
+        var similarBrand by remember(targetCh.id) { mutableStateOf("") }
+        var similarItems by remember(targetCh.id) { mutableStateOf<List<MobileChannel>>(emptyList()) }
         var showInfoBox by remember(targetCh.id) { mutableStateOf(false) }
 
         LaunchedEffect(targetCh.id) {
@@ -676,6 +1049,16 @@ fun MainMobileScreen(
                 loadingSources = true
                 menuSources = onFetchChannelSources(targetCh)
                 loadingSources = false
+            }
+        }
+
+        LaunchedEffect(showSimilarList) {
+            if (showSimilarList && similarItems.isEmpty() && !loadingSimilar) {
+                loadingSimilar = true
+                val (brand, items) = onFetchSimilarChannels(targetCh)
+                similarBrand = brand
+                similarItems = items
+                loadingSimilar = false
             }
         }
 
@@ -723,7 +1106,50 @@ fun MainMobileScreen(
                 }
                 HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
 
-                if (showSourcesList) {
+                if (showSimilarList) {
+                    Text(
+                        text = if (similarBrand.isNotBlank()) "$similarBrand · ${if (strings.lang == "it") "Tutti i paesi" else "All countries"}" else if (strings.lang == "it") "Canali simili" else "Similar channels",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    if (loadingSimilar) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Text(if (strings.lang == "it") "Ricerca in corso…" else "Searching…")
+                        }
+                    } else if (similarItems.isEmpty()) {
+                        Text(if (strings.lang == "it") "Nessun canale equivalente trovato." else "No equivalent channels found.")
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 280.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            items(similarItems, key = { "msim_${it.id}" }) { sim ->
+                                OutlinedButton(
+                                    onClick = {
+                                        contextMenuChannel = null
+                                        onOpenEpisodeDirectly(sim)
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    if (resolveMobileFlagAssetCode(sim.country) != null) {
+                                        CountryFlagIcon(countryCode = sim.country, width = 18.dp, height = 12.dp, cornerRadius = 2.dp)
+                                        Spacer(Modifier.width(8.dp))
+                                    }
+                                    Text(
+                                        text = "${sim.name}${if (sim.countryName.isNotBlank()) " · ${sim.countryName}" else ""}",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    OutlinedButton(onClick = { showSimilarList = false }, modifier = Modifier.fillMaxWidth()) {
+                        Text(if (strings.lang == "it") "Indietro" else "Back")
+                    }
+                } else if (showSourcesList) {
                     Text(
                         text = if (strings.lang == "it") "Scegli sorgente" else "Choose source",
                         style = MaterialTheme.typography.labelLarge,
@@ -857,6 +1283,14 @@ fun MainMobileScreen(
                             Spacer(Modifier.width(8.dp))
                             val srcCountSuffix = if (menuSources.size > 1) " (${menuSources.size})" else ""
                             Text((if (strings.lang == "it") "Scegli sorgente" else "Choose source") + srcCountSuffix)
+                        }
+                        OutlinedButton(
+                            onClick = { showSimilarList = true },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Rounded.Public, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(if (strings.lang == "it") "Canali simili (altri paesi)" else "Similar channels (other countries)")
                         }
                     }
                     if (targetCh.id in state.vodContinue.map { it.id }) {
@@ -1498,12 +1932,20 @@ private fun ChannelsTab(
 @Composable
 private fun FavoritesTab(
     favorites: List<MobileChannel>,
+    filterType: String,
     onOpenChannel: (MobileChannel) -> Unit,
     onToggleFavorite: (MobileChannel) -> Unit,
     onLongPressChannel: (MobileChannel) -> Unit = {},
 ) {
     val strings = LocalMobileStrings.current
-    if (favorites.isEmpty()) {
+    val filtered = remember(favorites, filterType) {
+        when (filterType) {
+            "series" -> favorites.filter { it.contentType == "series" }
+            "movie" -> favorites.filter { it.contentType == "movie" || (it.isVodContent && it.contentType != "series") }
+            else -> favorites.filter { !it.isVodContent }
+        }
+    }
+    if (filtered.isEmpty()) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -1532,11 +1974,7 @@ private fun FavoritesTab(
             }
         }
     } else {
-        val liveFavs = remember(favorites) { favorites.filter { !it.isVodContent } }
-        val movieFavs = remember(favorites) {
-            favorites.filter { it.contentType == "movie" || (it.isVodContent && it.contentType != "series") }
-        }
-        val seriesFavs = remember(favorites) { favorites.filter { it.contentType == "series" } }
+        val isVodFilter = filterType == "series" || filterType == "movie"
         LazyVerticalGrid(
             columns = GridCells.Adaptive(104.dp),
             contentPadding = PaddingValues(12.dp),
@@ -1544,65 +1982,14 @@ private fun FavoritesTab(
             verticalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
-            if (liveFavs.isNotEmpty()) {
-                item(key = "mob_fav_hdr_live", span = { GridItemSpan(maxLineSpan) }) {
-                    Text(
-                        text = (if (strings.lang == "it") "Canali TV" else "TV Channels") + " (${liveFavs.size})",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(top = 4.dp, bottom = 2.dp),
-                    )
-                }
-                gridItems(liveFavs, key = { "mob_fav_live_${it.id}" }) { channel ->
-                    ChannelTileCard(
-                        channel = channel,
-                        isVod = false,
-                        onClick = { onOpenChannel(channel) },
-                        onLongClick = { onLongPressChannel(channel) },
-                        onToggleFavorite = { onToggleFavorite(channel) },
-                    )
-                }
-            }
-            if (movieFavs.isNotEmpty()) {
-                item(key = "mob_fav_hdr_movie", span = { GridItemSpan(maxLineSpan) }) {
-                    Text(
-                        text = (if (strings.lang == "it") "Film" else "Movies") + " (${movieFavs.size})",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(top = if (liveFavs.isNotEmpty()) 10.dp else 4.dp, bottom = 2.dp),
-                    )
-                }
-                gridItems(movieFavs, key = { "mob_fav_movie_${it.id}" }) { channel ->
-                    ChannelTileCard(
-                        channel = channel,
-                        isVod = true,
-                        onClick = { onOpenChannel(channel) },
-                        onLongClick = { onLongPressChannel(channel) },
-                        onToggleFavorite = { onToggleFavorite(channel) },
-                    )
-                }
-            }
-            if (seriesFavs.isNotEmpty()) {
-                item(key = "mob_fav_hdr_series", span = { GridItemSpan(maxLineSpan) }) {
-                    Text(
-                        text = (if (strings.lang == "it") "Serie TV" else "TV Series") + " (${seriesFavs.size})",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(top = if (liveFavs.isNotEmpty() || movieFavs.isNotEmpty()) 10.dp else 4.dp, bottom = 2.dp),
-                    )
-                }
-                gridItems(seriesFavs, key = { "mob_fav_series_${it.id}" }) { channel ->
-                    ChannelTileCard(
-                        channel = channel,
-                        isVod = true,
-                        onClick = { onOpenChannel(channel) },
-                        onLongClick = { onLongPressChannel(channel) },
-                        onToggleFavorite = { onToggleFavorite(channel) },
-                    )
-                }
+            gridItems(filtered, key = { "mob_fav_${filterType}_${it.id}" }) { channel ->
+                ChannelTileCard(
+                    channel = channel,
+                    isVod = isVodFilter,
+                    onClick = { onOpenChannel(channel) },
+                    onLongClick = { onLongPressChannel(channel) },
+                    onToggleFavorite = { onToggleFavorite(channel) },
+                )
             }
         }
     }
@@ -1731,6 +2118,26 @@ private fun ChannelTileCard(
             } else {
                 val explicit = channel.languageFlags.mapNotNull(::resolveMobileFlagAssetCode).distinct().take(5)
                 if (explicit.isNotEmpty()) explicit else listOfNotNull(resolveMobileFlagAssetCode(channel.country))
+            }
+        }
+        val liveFlagCode = remember(channel.country, isVod) {
+            if (!isVod) resolveMobileFlagAssetCode(channel.country) else null
+        }
+        if (!isVod && liveFlagCode != null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(5.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(Color(0xC0000000))
+                    .padding(horizontal = 3.dp, vertical = 2.dp),
+            ) {
+                CountryFlagIcon(
+                    countryCode = liveFlagCode,
+                    width = 14.dp,
+                    height = 9.5.dp,
+                    cornerRadius = 1.5.dp,
+                )
             }
         }
         if (isVod && (vodFlags.isNotEmpty() || channel.contentType == "series")) {
@@ -1944,6 +2351,132 @@ private fun RecordingsFullscreenDialog(
                                         IconButton(onClick = { onDelete(rec.id) }) {
                                             Icon(Icons.Default.Delete, contentDescription = "Elimina")
                                         }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MobileHistoryDialog(
+    entries: List<it.casatv.mobile.data.MobileWatchHistoryEntry>,
+    loading: Boolean,
+    lang: String,
+    onRefresh: () -> Unit,
+    onClear: () -> Unit,
+    onOpenItem: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val dateFmt = remember { java.text.SimpleDateFormat("dd/MM/yyyy", java.util.Locale.getDefault()) }
+    val timeFmt = remember { java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()) }
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = MaterialTheme.colorScheme.background,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (lang == "it") "Cronologia" else "Watch History",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = if (lang == "it") "Canali e titoli guardati con orari e durata" else "Watched channels with time window and duration",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (entries.isNotEmpty()) {
+                        TextButton(onClick = onClear) {
+                            Text(if (lang == "it") "Cancella" else "Clear")
+                        }
+                    }
+                    TextButton(onClick = onRefresh) {
+                        Text(if (lang == "it") "Aggiorna" else "Refresh")
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "Chiudi")
+                    }
+                }
+                if (loading && entries.isEmpty()) {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator()
+                    }
+                } else if (entries.isEmpty()) {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text(
+                            text = if (lang == "it") "Nessuna cronologia salvata." else "No watch history yet.",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(entries, key = { "mhist_${it.id}" }) { entry ->
+                            val durSec = entry.durationSec.coerceAtLeast(0L)
+                            val durLabel = when {
+                                durSec < 60L -> "${durSec}s"
+                                durSec < 3600L -> "${durSec / 60}m"
+                                else -> "${durSec / 3600}h ${(durSec % 3600) / 60}m"
+                            }
+                            val dateLabel = if (entry.startedAt > 0L) dateFmt.format(java.util.Date(entry.startedAt * 1000L)) else ""
+                            val startClock = if (entry.startedAt > 0L) timeFmt.format(java.util.Date(entry.startedAt * 1000L)) else "--:--"
+                            val endClock = if (entry.endedAt > 0L) timeFmt.format(java.util.Date(entry.endedAt * 1000L)) else "--:--"
+                            Card(
+                                onClick = { onOpenItem(entry.itemId) },
+                                shape = RoundedCornerShape(8.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                modifier = Modifier.fillMaxWidth().border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(8.dp)),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    if (resolveMobileFlagAssetCode(entry.country) != null) {
+                                        CountryFlagIcon(countryCode = entry.country, width = 18.dp, height = 12.dp, cornerRadius = 2.dp)
+                                    }
+                                    Column(Modifier.weight(1f)) {
+                                        Text(entry.channelName, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(
+                                            text = "$dateLabel · $startClock – $endClock${if (entry.deviceName.isNotBlank()) " · ${entry.deviceName}" else ""}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(50),
+                                        color = MaterialTheme.colorScheme.primaryContainer,
+                                    ) {
+                                        Text(
+                                            text = durLabel,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold,
+                                        )
                                     }
                                 }
                             }

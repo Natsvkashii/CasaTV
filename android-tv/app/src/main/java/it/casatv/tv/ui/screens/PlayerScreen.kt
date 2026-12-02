@@ -92,6 +92,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
+import androidx.media3.common.text.CueGroup
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -281,6 +282,10 @@ fun PlayerScreen(vm: MainViewModel) {
     var osdRow by remember { mutableIntStateOf(0) }
     var osdCol by remember { mutableIntStateOf(0) }
     var tracksState by remember { mutableStateOf(Tracks.EMPTY) }
+    var activeSubtitleLines by remember { mutableStateOf<List<String>>(emptyList()) }
+    val subColorHex by vm.subColorHex.collectAsStateWithLifecycle()
+    val subBgAlpha by vm.subBgAlpha.collectAsStateWithLifecycle()
+    val subSizeScale by vm.subSizeScale.collectAsStateWithLifecycle()
     var videoSizeState by remember { mutableStateOf(VideoSize.UNKNOWN) }
     val multiTvSyncEnabled by vm.multiTvSync.collectAsStateWithLifecycle()
     val mixIncludeAudioOnly by vm.mixIncludeAudioOnly.collectAsStateWithLifecycle()
@@ -1455,6 +1460,28 @@ fun PlayerScreen(vm: MainViewModel) {
                 tracksState = tracks
             }
 
+            override fun onCues(cueGroup: CueGroup) {
+                val cleanLines = ArrayList<String>(4)
+                val seen = HashSet<String>(8)
+                val assTagRe = Regex("""\{\\[^}]*\}""")
+                val htmlTagRe = Regex("""</?(?:font|b|i|u|c|v)[^>]*>""", RegexOption.IGNORE_CASE)
+                for (cue in cueGroup.cues) {
+                    val raw = cue.text?.toString().orEmpty()
+                    val cleaned = raw.replace(assTagRe, "").replace(htmlTagRe, "").replace("\r", "")
+                    for (line in cleaned.split('\n')) {
+                        val t = line.replace(Regex("""\s+"""), " ").trim()
+                        if (t.isBlank()) continue
+                        val norm = t.lowercase()
+                        val isDup = seen.any { existing -> existing == norm || (existing.contains(norm) && existing.length > norm.length) }
+                        if (!isDup) {
+                            seen.add(norm)
+                            cleanLines.add(t)
+                        }
+                    }
+                }
+                activeSubtitleLines = cleanLines.takeLast(4)
+            }
+
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 videoSizeState = videoSize
                 if (videoSize.width > 0 && videoSize.height > 0) {
@@ -2047,6 +2074,21 @@ fun PlayerScreen(vm: MainViewModel) {
         }
     }
 
+    LaunchedEffect(channel.id) {
+        activeSubtitleLines = emptyList()
+        vm.startWatchHistoryAsync(channel.id)
+        while (isActive) {
+            delay(30_000L)
+            vm.heartbeatWatchHistoryAsync(channel.id)
+        }
+    }
+
+    DisposableEffect(channel.id) {
+        onDispose {
+            vm.stopWatchHistoryAsync(channel.id)
+        }
+    }
+
     LaunchedEffect(okHoldActive, okHoldStartedAtMs, channel.id) {
         if (!okHoldActive || okHoldCompleted) return@LaunchedEffect
         while (isActive && okHoldActive && !okHoldCompleted) {
@@ -2056,9 +2098,19 @@ fun PlayerScreen(vm: MainViewModel) {
                 okHoldCompleted = true
                 okHoldActive = false
                 val curRec = activeLiveRecording
-                if (curRec != null && curRec.channelId == channel.id && curRec.status == "recording") {
-                    vm.stopLiveRecording(curRec.id)
-                        .onSuccess {
+                val streamUrl = currentStreamUrlState ?: channel.streamUrl
+                vm.toggleLiveRecordingAsync(channel, streamUrl, curRec) { res ->
+                    res.onSuccess { (started, dto) ->
+                        if (started) {
+                            activeLiveRecording = dto
+                            vm.showMessage(
+                                strings.t(
+                                    "Registrazione avviata · Salvata per 7 giorni",
+                                    "Recording started · Saved for 7 days",
+                                    "Grabación iniciada · Guardada 7 días",
+                                ),
+                            )
+                        } else {
                             activeLiveRecording = null
                             vm.showMessage(
                                 strings.t(
@@ -2068,25 +2120,9 @@ fun PlayerScreen(vm: MainViewModel) {
                                 ),
                             )
                         }
-                        .onFailure {
-                            vm.showMessage(strings.t("Errore arresto registrazione", "Failed to stop recording"))
-                        }
-                } else {
-                    val streamUrl = currentStreamUrlState ?: channel.streamUrl
-                    vm.startLiveRecording(channel, streamUrl)
-                        .onSuccess { dto ->
-                            activeLiveRecording = dto
-                            vm.showMessage(
-                                strings.t(
-                                    "Registrazione avviata · Salvata per 7 giorni",
-                                    "Recording started · Saved for 7 days",
-                                    "Grabación iniciada · Guardada 7 días",
-                                ),
-                            )
-                        }
-                        .onFailure { err ->
-                            vm.showMessage(err.message ?: strings.t("Impossibile avviare la registrazione", "Could not start recording"))
-                        }
+                    }.onFailure { err ->
+                        vm.showMessage(err.message ?: strings.t("Errore registrazione", "Recording error"))
+                    }
                 }
                 break
             }
@@ -2823,15 +2859,42 @@ fun PlayerScreen(vm: MainViewModel) {
                     isFocusable = false
                     descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
                     this.resizeMode = aspectMode
+                    subtitleView?.visibility = android.view.View.GONE
                 }
             },
             update = { view ->
                 view.player = player
                 view.resizeMode = aspectMode
                 view.keepScreenOn = keepTvAwake
+                view.subtitleView?.visibility = android.view.View.GONE
             },
             modifier = Modifier.fillMaxSize(),
         )
+
+        if (activeSubtitleLines.isNotEmpty() && errorMessage == null) {
+            val subTextColor = remember(subColorHex) {
+                runCatching { Color(android.graphics.Color.parseColor(subColorHex)) }.getOrDefault(Color.White)
+            }
+            val subBgColor = if (subBgAlpha <= 0.02f) Color.Transparent else Color.Black.copy(alpha = subBgAlpha)
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 48.dp, vertical = if (controlsVisible) 118.dp else 44.dp),
+            ) {
+                Text(
+                    text = activeSubtitleLines.joinToString("\n"),
+                    color = subTextColor,
+                    fontSize = (20f * subSizeScale).sp,
+                    lineHeight = (26f * subSizeScale).sp,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(subBgColor)
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                )
+            }
+        }
 
         AnimatedVisibility(
             visible = confirmedAudioOnly && !buffering && !failingOver && !reconnecting && errorMessage == null,

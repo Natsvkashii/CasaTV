@@ -111,6 +111,7 @@ fun TvModeScreen(
     vm: MainViewModel,
     onOpenSettings: () -> Unit = {},
     onOpenRecordings: () -> Unit = {},
+    onOpenHistory: () -> Unit = {},
     onOpenUpdate: (() -> Unit)? = null,
 ) {
     val queue by vm.zapQueue.collectAsStateWithLifecycle()
@@ -144,6 +145,8 @@ fun TvModeScreen(
     )
     val firstFocus = remember { FocusRequester() }
     var pickerOpen by remember { mutableStateOf(false) }
+    var favTypeMenuOpen by remember { mutableStateOf(false) }
+    val favFilter by vm.favoritesFilter.collectAsStateWithLifecycle()
     var contextMenuChannel by remember { mutableStateOf<Channel?>(null) }
     var contextMenuQueue by remember { mutableStateOf<List<Channel>>(emptyList()) }
     var contextMenuIsContinue by remember { mutableStateOf(false) }
@@ -219,9 +222,13 @@ fun TvModeScreen(
             // 1. Barra Canali e Preferiti + pulsante separato Mix a destra di Preferiti
             TvSubTabSelector(
                 selected = subTab,
-                onSelect = {
+                onSelect = { tab ->
                     if (searchQuery.isNotBlank()) vm.clearSearch()
-                    vm.setSelectedTvSubTab(it)
+                    if (tab == TvSubTab.Favorites) {
+                        favTypeMenuOpen = true
+                    } else {
+                        vm.setSelectedTvSubTab(tab)
+                    }
                 },
             )
 
@@ -329,7 +336,14 @@ fun TvModeScreen(
                 onClick = onOpenRecordings,
             )
 
-            // 8. Icona Impostazioni in alto a destra
+            // 8. Cronologia (tra Registrazioni e Impostazioni)
+            TopBarIconButton(
+                icon = CasaIcons.History,
+                contentDescription = strings.t("Cronologia", "Watch History", "Historial"),
+                onClick = onOpenHistory,
+            )
+
+            // 9. Icona Impostazioni in alto a destra
             TopBarIconButton(
                 icon = Icons.Filled.Settings,
                 contentDescription = strings.t("Impostazioni", "Settings", "Ajustes"),
@@ -1058,6 +1072,42 @@ fun TvModeScreen(
             },
             onClose = { pickerOpen = false },
         )
+    }
+
+    if (favTypeMenuOpen) {
+        androidx.compose.ui.window.Dialog(onDismissRequest = { favTypeMenuOpen = false }) {
+            val menuFirstFocus = remember { FocusRequester() }
+            LaunchedEffect(Unit) {
+                delay(60)
+                runCatching { menuFirstFocus.requestFocus() }
+            }
+            Column(
+                modifier = Modifier
+                    .width(280.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (it.casatv.tv.ui.theme.CasaIsLight) Color.White else Color(0xFF0E121A))
+                    .border(1.dp, CasaBorder, RoundedCornerShape(10.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                listOf(
+                    "live" to "CANALI",
+                    "series" to "SERIE TV",
+                    "movie" to "FILM",
+                ).forEachIndexed { idx, (code, label) ->
+                    it.casatv.tv.ui.components.TvButton(
+                        text = label,
+                        primary = favFilter == code,
+                        onClick = {
+                            favTypeMenuOpen = false
+                            vm.setFavoritesFilter(code)
+                            vm.setSelectedTvSubTab(TvSubTab.Favorites)
+                        },
+                        modifier = (if (idx == 0) Modifier.focusRequester(menuFirstFocus) else Modifier).fillMaxWidth(),
+                    )
+                }
+            }
+        }
     }
 
     if (showMixRegionPicker) {

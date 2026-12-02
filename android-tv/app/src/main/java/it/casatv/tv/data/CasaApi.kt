@@ -423,6 +423,77 @@ class CasaApi {
     suspend fun vodSeriesDetail(id: String): SeriesDetailResponse =
         getJson(baseUrl, "/api/vod/series/$id")
 
+    suspend fun vodDetails(id: String): VodDetailResponse =
+        getJson(baseUrl, "/api/vod/details/$id")
+
+    suspend fun setVodWatched(id: String, watched: Boolean) {
+        val body = buildJsonObject {
+            put("channelId", id)
+            put("watched", watched)
+        }.toString().toRequestBody(JSON_MEDIA_TYPE)
+        request(
+            base = baseUrl,
+            path = "/api/vod/watched",
+            method = "POST",
+            body = body,
+            query = emptyMap(),
+        )
+    }
+
+    suspend fun similarChannels(id: String, limit: Int = 120): SimilarChannelsResponse =
+        getJson(baseUrl, "/api/channels/$id/similar", mapOf("limit" to limit.toString()))
+
+    suspend fun getWatchHistory(limit: Int = 120, offset: Int = 0): WatchHistoryResponse =
+        getJson(baseUrl, "/api/history", mapOf("limit" to limit.toString(), "offset" to offset.toString()))
+
+    suspend fun clearWatchHistory() {
+        request(
+            base = baseUrl,
+            path = "/api/history",
+            method = "DELETE",
+            body = EMPTY_BODY,
+            query = emptyMap(),
+        )
+    }
+
+    suspend fun startWatchHistory(channelId: String): Long? {
+        val body = buildJsonObject {
+            put("channelId", channelId)
+            put("deviceName", deviceName)
+        }.toString().toRequestBody(JSON_MEDIA_TYPE)
+        val raw = runCatching {
+            request(baseUrl, "/api/history/start", "POST", body, emptyMap())
+        }.getOrNull() ?: return null
+        return runCatching {
+            org.json.JSONObject(raw).optLong("historyId", 0L).takeIf { it > 0L }
+        }.getOrNull()
+    }
+
+    suspend fun heartbeatWatchHistory(historyId: Long?, channelId: String): Long? {
+        val body = buildJsonObject {
+            if (historyId != null && historyId > 0L) put("historyId", historyId)
+            put("channelId", channelId)
+            put("deviceName", deviceName)
+        }.toString().toRequestBody(JSON_MEDIA_TYPE)
+        val raw = runCatching {
+            request(baseUrl, "/api/history/heartbeat", "POST", body, emptyMap())
+        }.getOrNull() ?: return historyId
+        return runCatching {
+            org.json.JSONObject(raw).optLong("historyId", 0L).takeIf { it > 0L }
+        }.getOrNull() ?: historyId
+    }
+
+    suspend fun stopWatchHistory(historyId: Long?, channelId: String) {
+        val body = buildJsonObject {
+            if (historyId != null && historyId > 0L) put("historyId", historyId)
+            put("channelId", channelId)
+            put("deviceName", deviceName)
+        }.toString().toRequestBody(JSON_MEDIA_TYPE)
+        runCatching {
+            request(baseUrl, "/api/history/stop", "POST", body, emptyMap())
+        }
+    }
+
     suspend fun channel(id: String): Channel =
         getJson(baseUrl, "/api/channels/$id")
 

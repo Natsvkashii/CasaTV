@@ -173,3 +173,32 @@ data class StreamDedupeResult(
     val scannedRows: Int,
     val durationMs: Long,
 )
+
+data class WatchHistoryRow(
+    val id: Long,
+    val profileId: String,
+    val itemId: String,
+    val channelName: String,
+    val contentType: String,
+    val country: String,
+    val logo: String,
+    val startedAt: Long,
+    val endedAt: Long,
+    val durationSec: Long,
+    val deviceName: String,
+)
+
+data class VodMetadataInfo(
+    val title: String,
+    val originalTitle: String = "",
+    val year: String = "",
+    val runtimeMinutes: Int = 0,
+    val rating: String = "",
+    val overview: String = "",
+    val genres: List<String> = emptyList(),
+    val cast: List<String> = emptyList(),
+    val creatorOrDirector: String = "",
+    val backdropUrl: String = "",
+    val posterUrl: String = "",
+    val source: String = "",
+)

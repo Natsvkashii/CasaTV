@@ -482,6 +482,26 @@ private fun ChannelArtwork(
                     if (explicit.isNotEmpty()) explicit else listOfNotNull(resolveFlagAssetCode(channel.country))
                 }
             }
+            val liveFlagCode = remember(channel.country, isVod) {
+                if (!isVod) resolveFlagAssetCode(channel.country) else null
+            }
+            if (!isVod && liveFlagCode != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(6.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Color(0xC0000000))
+                        .padding(horizontal = 4.dp, vertical = 3.dp),
+                ) {
+                    CountryFlagIcon(
+                        countryCode = liveFlagCode,
+                        width = 16.dp,
+                        height = 11.dp,
+                        cornerRadius = 1.5.dp,
+                    )
+                }
+            }
             if (vodFlags.isNotEmpty() || channel.contentType == "series") {
                 Row(
                     modifier = Modifier

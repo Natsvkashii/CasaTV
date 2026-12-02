@@ -26,6 +26,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
@@ -531,6 +533,473 @@ private fun RecordingRowCard(
                 primary = false,
                 onClick = onDelete,
             )
+        }
+    }
+}
+
+@Composable
+fun VodDetailScreen(
+    detail: it.casatv.tv.data.VodDetailResponse,
+    vm: MainViewModel,
+    onDismiss: () -> Unit,
+    onPlay: (Channel, List<Channel>) -> Unit,
+) {
+    val strings = LocalAppStrings.current
+    val item = detail.item
+    val meta = detail.metadata
+    val isSeries = item.contentType == "series"
+    val seasons = detail.seasons
+    val allEpisodes = remember(detail) { seasons.flatMap { it.episodes } }
+    val resumeEp = remember(detail) {
+        if (isSeries) allEpisodes.firstOrNull { it.id == detail.resumeEpisodeId } ?: allEpisodes.firstOrNull() ?: item
+        else item
+    }
+    val initialSeason = remember(detail) {
+        seasons.firstOrNull { s -> s.episodes.any { it.id == detail.resumeEpisodeId } }?.season
+            ?: seasons.firstOrNull()?.season ?: 1
+    }
+    var selectedSeason by remember(detail) { mutableIntStateOf(initialSeason) }
+    val visibleEpisodes = remember(detail, selectedSeason) {
+        seasons.firstOrNull { it.season == selectedSeason }?.episodes ?: seasons.firstOrNull()?.episodes.orEmpty()
+    }
+    var favLocal by remember(item.id, item.favorite) { androidx.compose.runtime.mutableStateOf(item.favorite) }
+    val primaryFocus = remember { FocusRequester() }
+    val scrollState = rememberScrollState()
+
+    LaunchedEffect(item.id) {
+        delay(80)
+        runCatching { primaryFocus.requestFocus() }
+    }
+
+    BackHandler { onDismiss() }
+
+    val heroUrl = meta.backdropUrl.ifBlank { meta.posterUrl }.ifBlank { item.logo.orEmpty() }
+    val titleText = detail.showTitle.ifBlank { meta.title }.ifBlank { item.seriesTitle ?: item.name }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF0B0D12)),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(scrollState),
+        ) {
+            // Netflix-style Backdrop Hero
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(320.dp),
+            ) {
+                if (heroUrl.isNotBlank()) {
+                    AsyncImage(
+                        model = heroUrl,
+                        contentDescription = titleText,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            androidx.compose.ui.graphics.Brush.verticalGradient(
+                                listOf(Color(0x330B0D12), Color(0x880B0D12), Color(0xFF0B0D12)),
+                            ),
+                        ),
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            androidx.compose.ui.graphics.Brush.horizontalGradient(
+                                listOf(Color(0xE00B0D12), Color(0x660B0D12), Color.Transparent),
+                            ),
+                        ),
+                )
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(horizontal = 42.dp, vertical = 22.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(
+                        text = if (isSeries) strings.t("SERIE TV", "TV SERIES", "SERIE TV") else strings.t("FILM", "MOVIE", "PELÍCULA"),
+                        color = Color(0xFF94A3B8),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.6.sp,
+                    )
+                    Text(
+                        text = titleText,
+                        color = Color.White,
+                        fontSize = 34.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val playQueue = if (isSeries && allEpisodes.isNotEmpty()) allEpisodes else listOf(item)
+                        val playLabel = if (isSeries && resumeEp.seasonNumber != null && resumeEp.episodeNumber != null) {
+                            val code = "S${resumeEp.seasonNumber.toString().padStart(2, '0')}E${resumeEp.episodeNumber.toString().padStart(2, '0')}"
+                            if (resumeEp.positionMs > 15_000L) "${strings.t("Riprendi", "Resume")} $code" else "${strings.t("Riproduci", "Play")} $code"
+                        } else if (item.positionMs > 15_000L) {
+                            strings.t("Riprendi", "Resume", "Reanudar")
+                        } else {
+                            strings.t("Riproduci", "Play", "Reproducir")
+                        }
+                        TvButton(
+                            text = playLabel,
+                            icon = Icons.Filled.PlayArrow,
+                            primary = true,
+                            onClick = { onPlay(resumeEp, playQueue) },
+                            modifier = Modifier.focusRequester(primaryFocus),
+                        )
+                        TvButton(
+                            text = if (favLocal) strings.t("Nei Preferiti", "In Favorites") else strings.t("Preferiti", "Favorite"),
+                            primary = false,
+                            onClick = {
+                                favLocal = !favLocal
+                                vm.toggleFavorite(item)
+                            },
+                        )
+                        TvButton(
+                            text = if (detail.watched) "✓ ${strings.t("Visto", "Watched", "Visto")}" else "○ ${strings.t("Non visto", "Not watched", "No visto")}",
+                            primary = detail.watched,
+                            onClick = { vm.toggleVodWatchedAsync(item.id, !detail.watched) },
+                        )
+                        TvButton(
+                            text = strings.t("Indietro", "Back", "Volver"),
+                            icon = Icons.AutoMirrored.Filled.ArrowBack,
+                            primary = false,
+                            onClick = onDismiss,
+                        )
+                    }
+                }
+            }
+
+            // Metadata & Credits 2-column body
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 42.dp, vertical = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(28.dp),
+            ) {
+                Column(
+                    modifier = Modifier.weight(1.5f),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    val infoChips = buildList {
+                        if (meta.year.isNotBlank()) add(meta.year)
+                        if (meta.runtimeMinutes > 0) {
+                            val h = meta.runtimeMinutes / 60
+                            val m = meta.runtimeMinutes % 60
+                            add(if (h > 0) "${h}h ${m}min" else "${m}min")
+                        }
+                        if (isSeries && seasons.isNotEmpty()) {
+                            add("${seasons.size} ${if (seasons.size == 1) strings.t("Stagione", "Season") else strings.t("Stagioni", "Seasons")} · ${detail.totalEpisodes} ep.")
+                        }
+                        if (meta.rating.isNotBlank()) add("★ ${meta.rating}")
+                        if (item.quality.isNotBlank()) add(item.quality)
+                    }
+                    if (infoChips.isNotEmpty()) {
+                        Text(
+                            text = infoChips.joinToString("  ·  "),
+                            color = Color(0xFFCBD5E1),
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    Text(
+                        text = meta.overview.ifBlank {
+                            strings.t(
+                                "Nessuna sinossi aggiuntiva disponibile online per questo titolo.",
+                                "No additional synopsis found online for this title.",
+                                "No hay sinopsis adicional disponible.",
+                            )
+                        },
+                        color = Color(0xFFE2E8F0),
+                        fontSize = 15.sp,
+                        lineHeight = 22.sp,
+                    )
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (meta.cast.isNotEmpty()) {
+                        Text(
+                            text = "${strings.t("Cast", "Cast", "Reparto")}: ${meta.cast.joinToString(", ")}",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 13.sp,
+                        )
+                    }
+                    val genreText = if (meta.genres.isNotEmpty()) meta.genres.joinToString(", ") else item.categoryNames.firstOrNull().orEmpty()
+                    if (genreText.isNotBlank()) {
+                        Text(
+                            text = "${strings.t("Generi", "Genres", "Géneros")}: $genreText",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 13.sp,
+                        )
+                    }
+                    if (meta.creatorOrDirector.isNotBlank()) {
+                        val lbl = if (isSeries) strings.t("Rete / Studio", "Network") else strings.t("Regia / Studio", "Director")
+                        Text(
+                            text = "$lbl: ${meta.creatorOrDirector}",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 13.sp,
+                        )
+                    }
+                }
+            }
+
+            if (isSeries && seasons.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 42.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (seasons.size > 1) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(seasons) { sObj ->
+                                TvButton(
+                                    text = "${strings.t("Stagione", "Season")} ${sObj.season}",
+                                    primary = selectedSeason == sObj.season,
+                                    onClick = { selectedSeason = sObj.season },
+                                )
+                            }
+                        }
+                    }
+                    visibleEpisodes.forEachIndexed { idx, ep ->
+                        val epNum = ep.episodeNumber ?: (idx + 1)
+                        val epTitle = ep.episodeTitle?.takeIf { it.isNotBlank() } ?: "${strings.t("Episodio", "Episode", "Episodio")} $epNum"
+                        val isResume = ep.id == detail.resumeEpisodeId
+                        val epInt = remember { MutableInteractionSource() }
+                        val epFoc by epInt.collectIsFocusedAsState()
+                        val rBg = if (epFoc) Color.White else Color(0xFF151923)
+                        val rFg = if (epFoc) Color.Black else Color.White
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(rBg)
+                                .border(
+                                    width = if (epFoc || isResume) 1.5.dp else 1.dp,
+                                    color = if (epFoc) Color.White else if (isResume) Color(0xFFE2E8F0) else Color(0x33FFFFFF),
+                                    shape = RoundedCornerShape(6.dp),
+                                )
+                                .clickable(interactionSource = epInt, indication = null) { onPlay(ep, allEpisodes) }
+                                .padding(horizontal = 14.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Text(
+                                text = epNum.toString(),
+                                color = rFg,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                modifier = Modifier.width(30.dp),
+                            )
+                            Column(Modifier.weight(1f)) {
+                                Text(epTitle, color = rFg, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (ep.watched) {
+                                    Text("✓ ${strings.t("Visto", "Watched")}", color = if (epFoc) Color(0xFF15803D) else Color(0xFF86EFAC), fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                            Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = rFg, modifier = Modifier.size(20.dp))
+                        }
+                    }
+                }
+            }
+
+            if (detail.related.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 42.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = strings.t("Titoli simili", "More like this", "Títulos similares"),
+                        color = Color.White,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        items(detail.related, key = { "rel_${it.id}" }) { rel ->
+                            Box(modifier = Modifier.width(146.dp)) {
+                                it.casatv.tv.ui.components.GridChannelCard(
+                                    channel = rel,
+                                    onClick = { vm.openVodItem(rel, detail.related) },
+                                    onFavorite = { vm.toggleFavorite(rel) },
+                                    showCountryFlag = true,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(28.dp))
+        }
+    }
+}
+
+@Composable
+fun HistoryScreen(
+    vm: MainViewModel,
+    onBack: () -> Unit,
+) {
+    val strings = LocalAppStrings.current
+    val items by vm.watchHistory.collectAsStateWithLifecycle()
+    val loading by vm.watchHistoryLoading.collectAsStateWithLifecycle()
+    val backFocus = remember { FocusRequester() }
+    val dateFmt = remember { SimpleDateFormat("dd/MM/yyyy", Locale.getDefault()) }
+    val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+    val scope = rememberCoroutineScope()
+
+    LaunchedEffect(Unit) {
+        vm.loadWatchHistory()
+        delay(80)
+        runCatching { backFocus.requestFocus() }
+    }
+
+    BackHandler { onBack() }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(CasaBackground)
+            .padding(horizontal = 36.dp, vertical = 22.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            TvButton(
+                text = strings.t("Indietro", "Back", "Volver"),
+                icon = Icons.AutoMirrored.Filled.ArrowBack,
+                primary = false,
+                onClick = onBack,
+                modifier = Modifier.focusRequester(backFocus),
+            )
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = strings.t("Cronologia", "Watch History", "Historial"),
+                    color = CasaText,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                )
+                Text(
+                    text = strings.t("Canali e titoli guardati con fascia oraria e durata", "Watched items with time window and duration"),
+                    color = CasaMuted,
+                    fontSize = 12.sp,
+                )
+            }
+            if (items.isNotEmpty()) {
+                TvButton(
+                    text = strings.t("Cancella", "Clear", "Borrar"),
+                    icon = Icons.Filled.Delete,
+                    primary = false,
+                    onClick = { vm.clearWatchHistory() },
+                )
+            }
+            TvButton(
+                text = strings.t("Aggiorna", "Refresh", "Actualizar"),
+                icon = Icons.Filled.Refresh,
+                primary = false,
+                onClick = { vm.loadWatchHistory() },
+            )
+        }
+
+        if (loading && items.isEmpty()) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = CasaText)
+            }
+        } else if (items.isEmpty()) {
+            EmptyBox(
+                title = strings.t("Nessuna cronologia", "No history yet", "Sin historial"),
+                message = strings.t(
+                    "Quando guardi un canale o contenuto, apparirà qui con data, fascia oraria e durata.",
+                    "Watched items will appear here with date, time window and duration.",
+                ),
+                modifier = Modifier.weight(1f),
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(bottom = 24.dp),
+            ) {
+                items(items, key = { "hist_${it.id}" }) { entry ->
+                    val durSec = entry.durationSec.coerceAtLeast(0L)
+                    val durText = when {
+                        durSec < 60L -> "${durSec}s"
+                        durSec < 3600L -> "${durSec / 60} min"
+                        else -> "${durSec / 3600}h ${(durSec % 3600) / 60}m"
+                    }
+                    val dateLabel = if (entry.startedAt > 0L) dateFmt.format(Date(entry.startedAt * 1000L)) else ""
+                    val startClock = if (entry.startedAt > 0L) timeFmt.format(Date(entry.startedAt * 1000L)) else "--:--"
+                    val endClock = if (entry.endedAt > 0L) timeFmt.format(Date(entry.endedAt * 1000L)) else "--:--"
+                    val interaction = remember { MutableInteractionSource() }
+                    val focused by interaction.collectIsFocusedAsState()
+                    val shape = RoundedCornerShape(8.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(shape)
+                            .background(if (focused) CasaSurfaceHigh else CasaSurface)
+                            .border(if (focused) 2.dp else 1.dp, if (focused) CasaText else CasaBorder, shape)
+                            .clickable(interactionSource = interaction, indication = null) {
+                                vm.openChannelById(entry.itemId) { onBack() }
+                            }
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        if (entry.country.isNotBlank()) {
+                            CountryFlagIcon(countryCode = entry.country, width = 20.dp, height = 14.dp)
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = entry.channelName,
+                                color = CasaText,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = listOfNotNull(
+                                    dateLabel.takeIf { it.isNotBlank() },
+                                    "$startClock – $endClock",
+                                    entry.deviceName.takeIf { it.isNotBlank() },
+                                ).joinToString("  ·  "),
+                                color = CasaMuted,
+                                fontSize = 12.sp,
+                            )
+                        }
+                        Text(
+                            text = durText,
+                            color = CasaText,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(CasaSurfaceHigh)
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+            }
         }
     }
 }

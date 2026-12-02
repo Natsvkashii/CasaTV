@@ -86,6 +86,7 @@ import it.casatv.tv.ui.MainViewModel
 import it.casatv.tv.ui.buildCountryCatalog
 import it.casatv.tv.ui.countryFacet
 import it.casatv.tv.ui.components.ProfilePinDialog
+import it.casatv.tv.ui.components.ProfileAvatarBadge
 import it.casatv.tv.ui.components.TvButton
 import it.casatv.tv.ui.formatNumber
 import it.casatv.tv.ui.relativeTime
@@ -481,6 +482,7 @@ fun SettingsScreen(
                             currentTheme = themeMode,
                             onSelectTheme = { vm.setThemeMode(it) },
                         )
+                        SubtitleSettingsCard(vm = vm)
                         SettingsCard(
                             title = strings.t("Sincronizzazione Multi-TV", "Multi-TV Synchronization", "Sincronización Multi-TV"),
                             subtitle = strings.t(
@@ -1268,17 +1270,12 @@ private fun ProfileCard(
         ),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            val avatarShape = RoundedCornerShape((15 * s).dp)
-            Box(
-                modifier = Modifier
-                    .size((54 * s).dp)
-                    .clip(avatarShape)
-                    .background(CasaBackground.copy(alpha = 0.8f))
-                    .border(1.dp, CasaBorder, avatarShape),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(text = profile.avatar, fontSize = (28 * s).sp)
-            }
+            ProfileAvatarBadge(
+                avatar = profile.avatar,
+                name = profile.name,
+                size = (54 * s).dp,
+                isGuest = profile.isGuest,
+            )
             Spacer(Modifier.width((12 * s).dp))
             Column(Modifier.weight(1f)) {
                 Text(
@@ -1446,6 +1443,120 @@ private fun ThemeSettingsCard(
                 onClick = { onSelectTheme("dark") },
                 primary = !isLight,
             )
+        }
+    }
+}
+
+@Composable
+private fun SubtitleSettingsCard(vm: MainViewModel) {
+    val strings = LocalAppStrings.current
+    val s = LocalSettingsScale.current
+    val subColorHex by vm.subColorHex.collectAsStateWithLifecycle()
+    val subBgAlpha by vm.subBgAlpha.collectAsStateWithLifecycle()
+    val subSizeScale by vm.subSizeScale.collectAsStateWithLifecycle()
+
+    val colorChoices = remember {
+        listOf(
+            "#FFFFFF" to Triple("Bianco", "White", "Blanco"),
+            "#FACC15" to Triple("Giallo", "Yellow", "Amarillo"),
+            "#22D3EE" to Triple("Ciano", "Cyan", "Cian"),
+            "#4ADE80" to Triple("Verde", "Green", "Verde"),
+        )
+    }
+    val bgChoices = remember {
+        listOf(
+            0f to Triple("0%", "0%", "0%"),
+            0.4f to Triple("40%", "40%", "40%"),
+            0.7f to Triple("70%", "70%", "70%"),
+            0.9f to Triple("90%", "90%", "90%"),
+        )
+    }
+    val sizeChoices = remember {
+        listOf(
+            0.85f to Triple("Piccolo", "Small", "Pequeño"),
+            1.0f to Triple("Normale", "Normal", "Normal"),
+            1.25f to Triple("Grande", "Large", "Grande"),
+            1.5f to Triple("Molto grande", "XL", "Muy grande"),
+        )
+    }
+
+    SettingsCard(
+        title = strings.t("Sottotitoli", "Subtitles", "Subtítulos"),
+        subtitle = strings.t(
+            "Personalizza colore, trasparenza dello sfondo e dimensione del testo.",
+            "Customize subtitle color, background opacity and text size.",
+            "Personaliza el color, transparencia y tamaño de los subtítulos.",
+        ),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy((10 * s).dp)) {
+            Text(
+                text = strings.t("Colore testo", "Text color", "Color de texto"),
+                color = CasaMuted,
+                fontSize = (12 * s).sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy((10 * s).dp)) {
+                colorChoices.forEach { (hex, labels) ->
+                    TvButton(
+                        text = strings.t(labels.first, labels.second, labels.third),
+                        onClick = { vm.setSubtitleColor(hex) },
+                        primary = subColorHex.equals(hex, ignoreCase = true),
+                    )
+                }
+            }
+            Text(
+                text = strings.t("Trasparenza sfondo", "Background opacity", "Transparencia del fondo"),
+                color = CasaMuted,
+                fontSize = (12 * s).sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy((10 * s).dp)) {
+                bgChoices.forEach { (alpha, labels) ->
+                    TvButton(
+                        text = strings.t(labels.first, labels.second, labels.third),
+                        onClick = { vm.setSubtitleBgAlpha(alpha) },
+                        primary = kotlin.math.abs(subBgAlpha - alpha) < 0.05f,
+                    )
+                }
+            }
+            Text(
+                text = strings.t("Dimensione testo", "Text size", "Tamaño del texto"),
+                color = CasaMuted,
+                fontSize = (12 * s).sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy((10 * s).dp)) {
+                sizeChoices.forEach { (scale, labels) ->
+                    TvButton(
+                        text = strings.t(labels.first, labels.second, labels.third),
+                        onClick = { vm.setSubtitleSizeScale(scale) },
+                        primary = kotlin.math.abs(subSizeScale - scale) < 0.05f,
+                    )
+                }
+            }
+            val parsedColor = remember(subColorHex) {
+                runCatching { Color(android.graphics.Color.parseColor(subColorHex)) }.getOrDefault(Color.White)
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0xFF0E131D))
+                    .border(1.dp, CasaBorder, RoundedCornerShape(8.dp))
+                    .padding(vertical = 12.dp, horizontal = 14.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = strings.t("Esempio sottotitolo CasaTV", "CasaTV subtitle preview", "Ejemplo de subtítulo CasaTV"),
+                    color = parsedColor,
+                    fontSize = (16f * subSizeScale).sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(if (subBgAlpha <= 0.02f) Color.Transparent else Color.Black.copy(alpha = subBgAlpha))
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
         }
     }
 }

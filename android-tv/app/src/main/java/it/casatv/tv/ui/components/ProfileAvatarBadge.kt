@@ -19,7 +19,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.layout.ContentScale
+import coil.compose.AsyncImage
 import kotlin.math.abs
+
+object AvatarServerConfig {
+    @Volatile
+    var serverBaseUrl: String? = null
+}
 
 private val AVATAR_PALETTE: Map<String, Pair<Color, Color>> = mapOf(
     "blue" to (Color(0xFF1D4ED8) to Color(0xFF60A5FA)),
@@ -54,6 +61,20 @@ fun ProfileAvatarBadge(
     modifier: Modifier = Modifier,
     isGuest: Boolean = false,
 ) {
+    val norm = avatar.orEmpty().trim().lowercase()
+    val base = AvatarServerConfig.serverBaseUrl?.trimEnd('/')
+    if (norm.startsWith("avatar_") && !base.isNullOrBlank()) {
+        AsyncImage(
+            model = "$base/avatars/$norm.png",
+            contentDescription = name,
+            contentScale = ContentScale.Crop,
+            modifier = modifier
+                .size(size)
+                .clip(CircleShape)
+                .border(1.dp, Color(0x55FFFFFF), CircleShape),
+        )
+        return
+    }
     val (c1, c2) = avatarColors(avatar, name)
     val initial = name.trim().firstOrNull { it.isLetterOrDigit() }?.uppercaseChar()?.toString()
     Box(

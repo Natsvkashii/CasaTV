@@ -27,8 +27,10 @@ import java.util.Collections
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -99,6 +101,15 @@ data class MobileUiState(
     val vodLoading: Boolean = false,
     val activeSeriesDetail: it.casatv.mobile.data.MobileSeriesDetailDto? = null,
     val activeSeriesSeasons: Map<Int, List<MobileChannel>> = emptyMap(),
+    val activeVodDetail: it.casatv.mobile.data.MobileVodDetailResponse? = null,
+    val activeVodEpisodesMap: Map<Int, List<MobileChannel>> = emptyMap(),
+    val activeVodRelated: List<MobileChannel> = emptyList(),
+    val favoritesFilter: String = "live", // "live" | "series" | "movie"
+    val subColorHex: String = "#FFFFFF",
+    val subBgAlpha: Float = 0.7f,
+    val subSizeScale: Float = 1.0f,
+    val watchHistory: List<it.casatv.mobile.data.MobileWatchHistoryEntry> = emptyList(),
+    val watchHistoryLoading: Boolean = false,
     val nextEpisodeChannel: MobileChannel? = null,
     val recordings: List<it.casatv.mobile.data.MobileRecordingDto> = emptyList(),
     val recordingsLoading: Boolean = false,
@@ -123,6 +134,10 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
             backgroundPlayEnabled = prefs.getBoolean(KEY_BACKGROUND_PLAY, true),
             pipOnLeaveEnabled = prefs.getBoolean(KEY_PIP_ON_LEAVE, true),
             liveSafetyBufferEnabled = prefs.getBoolean(KEY_LIVE_SAFETY_BUFFER, true),
+            favoritesFilter = prefs.getString(KEY_FAVORITES_FILTER, "live") ?: "live",
+            subColorHex = prefs.getString(KEY_SUB_COLOR, "#FFFFFF") ?: "#FFFFFF",
+            subBgAlpha = prefs.getFloat(KEY_SUB_BG_ALPHA, 0.7f).coerceIn(0f, 1f),
+            subSizeScale = prefs.getFloat(KEY_SUB_SIZE_SCALE, 1f).coerceIn(0.75f, 1.75f),
             mixIncludeAudioOnly = prefs.getBoolean(KEY_MIX_INCLUDE_AUDIO_ONLY, false),
             updateFrequency = updater.getFrequency(),
         ),
@@ -984,18 +999,60 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private var activeHistoryId: Long? = null
+    private var activeHistoryChannelId: String? = null
+
+    fun setFavoritesFilter(filter: String) {
+        val norm = when (filter.lowercase()) {
+            "series", "movie" -> filter.lowercase()
+            else -> "live"
+        }
+        prefs.edit().putString(KEY_FAVORITES_FILTER, norm).apply()
+        _state.update { it.copy(favoritesFilter = norm) }
+    }
+
+    fun setSubtitleColor(hex: String) {
+        prefs.edit().putString(KEY_SUB_COLOR, hex).apply()
+        _state.update { it.copy(subColorHex = hex) }
+    }
+
+    fun setSubtitleBgAlpha(alpha: Float) {
+        val bounded = alpha.coerceIn(0f, 1f)
+        prefs.edit().putFloat(KEY_SUB_BG_ALPHA, bounded).apply()
+        _state.update { it.copy(subBgAlpha = bounded) }
+    }
+
+    fun setSubtitleSizeScale(scale: Float) {
+        val bounded = scale.coerceIn(0.75f, 1.75f)
+        prefs.edit().putFloat(KEY_SUB_SIZE_SCALE, bounded).apply()
+        _state.update { it.copy(subSizeScale = bounded) }
+    }
+
     fun openVodOrSeries(channel: MobileChannel) {
         val srvUrl = _state.value.connectedServerUrl
-        if (channel.contentType == "series" && !srvUrl.isNullOrBlank()) {
+        if (channel.isVodContent && !srvUrl.isNullOrBlank()) {
             viewModelScope.launch {
                 val favs = repo.getFavoriteUrls()
-                val res = serverClient.fetchVodSeriesDetail(srvUrl, channel.id, favs)
-                if (res != null && res.second.values.any { it.isNotEmpty() }) {
+                val res = serverClient.fetchVodDetails(srvUrl, channel.id, favs)
+                if (res != null) {
                     _state.update {
                         it.copy(
-                            activeSeriesDetail = res.first,
-                            activeSeriesSeasons = res.second,
+                            activeVodDetail = res.first,
+                            activeVodEpisodesMap = res.second,
+                            activeVodRelated = res.third,
                         )
+                    }
+                } else if (channel.contentType == "series") {
+                    val leg = serverClient.fetchVodSeriesDetail(srvUrl, channel.id, favs)
+                    if (leg != null && leg.second.values.any { it.isNotEmpty() }) {
+                        _state.update {
+                            it.copy(
+                                activeSeriesDetail = leg.first,
+                                activeSeriesSeasons = leg.second,
+                            )
+                        }
+                    } else {
+                        openChannel(channel)
                     }
                 } else {
                     openChannel(channel)
@@ -1007,7 +1064,120 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun closeSeriesDetail() {
-        _state.update { it.copy(activeSeriesDetail = null, activeSeriesSeasons = emptyMap()) }
+        _state.update {
+            it.copy(
+                activeSeriesDetail = null,
+                activeSeriesSeasons = emptyMap(),
+                activeVodDetail = null,
+                activeVodEpisodesMap = emptyMap(),
+                activeVodRelated = emptyList(),
+            )
+        }
+    }
+
+    fun toggleVodWatched(channelId: String, watched: Boolean) {
+        val srvUrl = _state.value.connectedServerUrl ?: return
+        viewModelScope.launch {
+            if (serverClient.setVodWatched(srvUrl, channelId, watched)) {
+                _state.update { st ->
+                    val upd = st.activeVodDetail?.let { cur ->
+                        val cleanTarget = channelId.removePrefix("srv_")
+                        val updItem = if (cur.item.id == cleanTarget) cur.item.copy(watched = watched) else cur.item
+                        val updSeasons = cur.seasons.map { s ->
+                            s.copy(episodes = s.episodes.map { ep -> if (ep.id == cleanTarget) ep.copy(watched = watched) else ep })
+                        }
+                        val overall = if (cur.item.id == cleanTarget) watched else cur.watched
+                        cur.copy(item = updItem, watched = overall, seasons = updSeasons)
+                    }
+                    val updEpsMap = st.activeVodEpisodesMap.mapValues { (_, list) ->
+                        list.map { if (it.id == channelId || it.id == "srv_$channelId") it.copy(watched = watched) else it }
+                    }
+                    st.copy(
+                        activeVodDetail = upd,
+                        activeVodEpisodesMap = updEpsMap,
+                        statusMessage = if (watched) "Segnato come visto" else "Segnato come non visto",
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun fetchSimilarChannelsForMenu(channel: MobileChannel): Pair<String, List<MobileChannel>> {
+        val srvUrl = _state.value.connectedServerUrl ?: return "" to emptyList()
+        val favs = repo.getFavoriteUrls()
+        return serverClient.fetchSimilarChannels(srvUrl, channel.id, favs)
+    }
+
+    fun loadWatchHistory() {
+        val srvUrl = _state.value.connectedServerUrl ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(watchHistoryLoading = true) }
+            val items = serverClient.fetchWatchHistory(srvUrl)
+            _state.update { it.copy(watchHistory = items, watchHistoryLoading = false) }
+        }
+    }
+
+    fun clearWatchHistory() {
+        val srvUrl = _state.value.connectedServerUrl ?: return
+        viewModelScope.launch {
+            if (serverClient.clearWatchHistory(srvUrl)) {
+                _state.update { it.copy(watchHistory = emptyList(), statusMessage = "Cronologia cancellata") }
+            }
+        }
+    }
+
+    fun startWatchHistory(channelId: String) {
+        val srvUrl = _state.value.connectedServerUrl ?: return
+        if (channelId.isBlank() || channelId.startsWith("rec_")) return
+        val devName = android.os.Build.MODEL ?: "Android Mobile"
+        val prevId = activeHistoryId
+        val prevCh = activeHistoryChannelId
+        viewModelScope.launch {
+            if (prevId != null && prevCh != null) {
+                serverClient.stopWatchHistory(srvUrl, prevId, prevCh, devName)
+            }
+            activeHistoryId = serverClient.startWatchHistory(srvUrl, channelId, devName)
+            activeHistoryChannelId = channelId
+        }
+    }
+
+    fun heartbeatWatchHistory(channelId: String) {
+        val srvUrl = _state.value.connectedServerUrl ?: return
+        if (channelId.isBlank() || channelId.startsWith("rec_")) return
+        val devName = android.os.Build.MODEL ?: "Android Mobile"
+        viewModelScope.launch {
+            activeHistoryId = serverClient.heartbeatWatchHistory(srvUrl, activeHistoryId, channelId, devName)
+            activeHistoryChannelId = channelId
+        }
+    }
+
+    fun stopWatchHistory(channelId: String? = null) {
+        val srvUrl = _state.value.connectedServerUrl ?: return
+        val hid = activeHistoryId
+        val cid = channelId ?: activeHistoryChannelId
+        activeHistoryId = null
+        activeHistoryChannelId = null
+        if (hid == null && cid.isNullOrBlank()) return
+        val devName = android.os.Build.MODEL ?: "Android Mobile"
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            serverClient.stopWatchHistory(srvUrl, hid, cid.orEmpty(), devName)
+        }
+    }
+
+    fun openChannelById(itemId: String) {
+        val srvUrl = _state.value.connectedServerUrl ?: return
+        viewModelScope.launch {
+            val existing = _state.value.allChannels.firstOrNull { it.id == "srv_$itemId" || it.id == itemId }
+            if (existing != null) {
+                openVodOrSeries(existing)
+                return@launch
+            }
+            val favs = repo.getFavoriteUrls()
+            val ch = serverClient.fetchChannelById(srvUrl, itemId, favs)
+            if (ch != null) {
+                openVodOrSeries(ch)
+            }
+        }
     }
 
     fun closePlayer() {
@@ -1854,6 +2024,10 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         private const val KEY_PIP_ON_LEAVE = "pip_on_leave_enabled"
         private const val KEY_LIVE_SAFETY_BUFFER = "live_safety_buffer_enabled"
         private const val KEY_MIX_INCLUDE_AUDIO_ONLY = "mix_include_audio_only"
+        private const val KEY_FAVORITES_FILTER = "favorites_filter"
+        private const val KEY_SUB_COLOR = "sub_color"
+        private const val KEY_SUB_BG_ALPHA = "sub_bg_alpha"
+        private const val KEY_SUB_SIZE_SCALE = "sub_size_scale"
         private const val EXO_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     }

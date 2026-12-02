@@ -72,6 +72,9 @@ fun SettingsScreen(
     onSetUpdateFrequency: (UpdateFrequency) -> Unit,
     onCheckUpdatesNow: () -> Unit,
     onInstallUpdate: () -> Unit,
+    onSetSubtitleColor: (String) -> Unit = {},
+    onSetSubtitleBgAlpha: (Float) -> Unit = {},
+    onSetSubtitleSizeScale: (Float) -> Unit = {},
 ) {
     val strings = LocalMobileStrings.current
     val lang = state.language.lowercase().take(2)
@@ -221,6 +224,81 @@ fun SettingsScreen(
                             label = { Text(option.nativeName) },
                         )
                     }
+                }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
+                Text(
+                    text = tr("Sottotitoli", "Subtitles", "Subtítulos"),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(Modifier.height(6.dp))
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val colors = listOf(
+                        "#FFFFFF" to tr("Bianco", "White", "Blanco"),
+                        "#FACC15" to tr("Giallo", "Yellow", "Amarillo"),
+                        "#22D3EE" to tr("Ciano", "Cyan", "Cian"),
+                        "#4ADE80" to tr("Verde", "Green", "Verde"),
+                    )
+                    items(colors, key = { it.first }) { (hex, label) ->
+                        FilterChip(
+                            selected = state.subColorHex.equals(hex, ignoreCase = true),
+                            onClick = { onSetSubtitleColor(hex) },
+                            label = { Text(label) },
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val bgs = listOf(0f to "0%", 0.4f to "40%", 0.7f to "70%", 0.9f to "90%")
+                    items(bgs, key = { it.second }) { (alpha, label) ->
+                        FilterChip(
+                            selected = kotlin.math.abs(state.subBgAlpha - alpha) < 0.05f,
+                            onClick = { onSetSubtitleBgAlpha(alpha) },
+                            label = { Text("${tr("Sfondo", "Bg", "Fondo")} $label") },
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val sizes = listOf(
+                        0.85f to tr("Piccolo", "Small", "Pequeño"),
+                        1.0f to tr("Normale", "Normal", "Normal"),
+                        1.25f to tr("Grande", "Large", "Grande"),
+                        1.5f to tr("Molto grande", "XL", "Muy grande"),
+                    )
+                    items(sizes, key = { it.second }) { (scale, label) ->
+                        FilterChip(
+                            selected = kotlin.math.abs(state.subSizeScale - scale) < 0.05f,
+                            onClick = { onSetSubtitleSizeScale(scale) },
+                            label = { Text(label) },
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                val previewCol = androidx.compose.runtime.remember(state.subColorHex) {
+                    runCatching { androidx.compose.ui.graphics.Color(android.graphics.Color.parseColor(state.subColorHex)) }
+                        .getOrDefault(androidx.compose.ui.graphics.Color.White)
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(androidx.compose.ui.graphics.Color(0xFF0F172A))
+                        .padding(12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = tr("Esempio sottotitolo CasaTV", "CasaTV subtitle preview", "Ejemplo subtítulo CasaTV"),
+                        color = previewCol,
+                        fontSize = (15f * state.subSizeScale).sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(if (state.subBgAlpha <= 0.02f) androidx.compose.ui.graphics.Color.Transparent else androidx.compose.ui.graphics.Color.Black.copy(alpha = state.subBgAlpha))
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
                 }
             }
         }

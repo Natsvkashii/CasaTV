@@ -34,11 +34,7 @@ val PROFILE_LANGUAGES = listOf(
     ProfileLanguageOption("es", "Español"),
 )
 
-val PROFILE_AVATARS = listOf(
-    "blue", "emerald", "cyan", "amber", "violet",
-    "rose", "indigo", "slate", "teal", "orange",
-    "sky", "lime",
-)
+val PROFILE_AVATARS = (1..30).map { "avatar_%02d".format(it) }
 
 private val COUNTRIES = mapOf(
     "IT" to Triple("Italia", "Italy", "Italia"),

@@ -118,6 +118,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
+import androidx.media3.common.text.CueGroup
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
@@ -189,6 +190,12 @@ fun PlayerScreen(
     onStartRecording: (suspend () -> MobileRecordingDto?)? = null,
     onStopRecording: (suspend (String) -> MobileRecordingDto?)? = null,
     onReportSourceEvent: (String, String) -> Unit = { _, _ -> },
+    subColorHex: String = "#FFFFFF",
+    subBgAlpha: Float = 0.7f,
+    subSizeScale: Float = 1.0f,
+    onStartHistory: (String) -> Unit = {},
+    onHeartbeatHistory: (String) -> Unit = {},
+    onStopHistory: (String) -> Unit = {},
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -207,7 +214,23 @@ fun PlayerScreen(
     var reconnectAttempt by remember { mutableIntStateOf(0) }
     var bgRetryCycle by remember { mutableIntStateOf(0) }
     var reconnectJob by remember { mutableStateOf<Job?>(null) }
+    var activeSubtitleLines by remember { mutableStateOf<List<String>>(emptyList()) }
     val softResyncTimes = remember { kotlin.collections.ArrayDeque<Long>() }
+
+    LaunchedEffect(channel.id) {
+        activeSubtitleLines = emptyList()
+        onStartHistory(channel.id)
+        while (isActive) {
+            delay(30_000L)
+            onHeartbeatHistory(channel.id)
+        }
+    }
+
+    DisposableEffect(channel.id) {
+        onDispose {
+            onStopHistory(channel.id)
+        }
+    }
     var pausedByLifecycle by remember { mutableStateOf(false) }
     val tr: (String, String, String) -> String = { itText, enText, esText ->
         when (strings.lang.lowercase()) {
@@ -748,6 +771,28 @@ fun PlayerScreen(
                 tracksState = tracks
             }
 
+            override fun onCues(cueGroup: CueGroup) {
+                val cleanLines = ArrayList<String>(4)
+                val seen = HashSet<String>(8)
+                val assTagRe = Regex("""\{\\[^}]*\}""")
+                val htmlTagRe = Regex("""</?(?:font|b|i|u|c|v)[^>]*>""", RegexOption.IGNORE_CASE)
+                for (cue in cueGroup.cues) {
+                    val raw = cue.text?.toString().orEmpty()
+                    val cleaned = raw.replace(assTagRe, "").replace(htmlTagRe, "").replace("\r", "")
+                    for (line in cleaned.split('\n')) {
+                        val t = line.replace(Regex("""\s+"""), " ").trim()
+                        if (t.isBlank()) continue
+                        val norm = t.lowercase()
+                        val isDup = seen.any { existing -> existing == norm || (existing.contains(norm) && existing.length > norm.length) }
+                        if (!isDup) {
+                            seen.add(norm)
+                            cleanLines.add(t)
+                        }
+                    }
+                }
+                activeSubtitleLines = cleanLines.takeLast(4)
+            }
+
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 videoSizeState = videoSize
                 if (videoSize.width > 0 && videoSize.height > 0) {
@@ -903,6 +948,7 @@ fun PlayerScreen(
                     setKeepContentOnPlayerReset(true)
                     player = exoPlayer
                     this.resizeMode = resizeMode
+                    subtitleView?.visibility = android.view.View.GONE
                     layoutParams = ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -912,9 +958,35 @@ fun PlayerScreen(
             update = { view ->
                 view.player = exoPlayer
                 view.resizeMode = resizeMode
+                view.subtitleView?.visibility = android.view.View.GONE
             },
             modifier = Modifier.fillMaxSize(),
         )
+
+        if (activeSubtitleLines.isNotEmpty() && errorText == null) {
+            val subTextColor = remember(subColorHex) {
+                runCatching { Color(android.graphics.Color.parseColor(subColorHex)) }.getOrDefault(Color.White)
+            }
+            val subBgColor = if (subBgAlpha <= 0.02f) Color.Transparent else Color.Black.copy(alpha = subBgAlpha)
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 24.dp, vertical = if (showControls) 96.dp else 28.dp),
+            ) {
+                Text(
+                    text = activeSubtitleLines.joinToString("\n"),
+                    color = subTextColor,
+                    fontSize = (16f * subSizeScale).sp,
+                    lineHeight = (22f * subSizeScale).sp,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(subBgColor)
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
+        }
 
         AnimatedVisibility(
             visible = confirmedAudioOnly && !isBuffering && errorText == null && castDeviceName == null,

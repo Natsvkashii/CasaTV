@@ -1,19 +1,16 @@
 /* CasaTV Web App — Unified PC, Tablet & Smartphone Client matching Android TV & Mobile */
 
 import { WORLD_MAP_GRATICULE, WORLD_MAP_REGIONS } from './world-map-data.js?v=26.11.025';
-import { startWebLoadersDriver, createZappingLoaderHtml, runWebStartupSplash } from './tv-animations.js?v=26.12.008';
+import { startWebLoadersDriver, createZappingLoaderHtml, runWebStartupSplash } from './tv-animations.js?v=26.12.009';
 
 const GITHUB_REPO = 'Natsvkashii/CasaTV';
-const WEB_APP_VERSION = '26.12.008';
+const WEB_APP_VERSION = '26.12.009';
 const LOW_RAM_WEB =
   typeof navigator !== 'undefined' &&
   Number(navigator.deviceMemory || 0) > 0 &&
   Number(navigator.deviceMemory) <= 4;
 const CHANNEL_PAGE_SIZE = LOW_RAM_WEB ? 36 : 48;
-const PROFILE_AVATARS = [
-  'blue', 'emerald', 'violet', 'amber', 'rose', 'cyan',
-  'indigo', 'teal', 'orange', 'pink', 'slate', 'lime',
-];
+const PROFILE_AVATARS = Array.from({ length: 30 }, (_, i) => `avatar_${String(i + 1).padStart(2, '0')}`);
 const AVATAR_COLORS = {
   blue: '#2563EB', emerald: '#059669', violet: '#7C3AED', amber: '#D97706',
   rose: '#E11D48', cyan: '#0891B2', indigo: '#4F46E5', teal: '#0D9488',
@@ -97,6 +94,10 @@ function countryFlag() {
 
 function renderProfileAvatar(avatar, name, sizePx = null) {
   const key = String(avatar || '').trim().toLowerCase();
+  if (/^avatar_\d{2}$/.test(key)) {
+    const dim = sizePx ? `width:${sizePx}px;height:${sizePx}px;` : '';
+    return `<span class="profile-avatar-badge" style="${dim}"><img class="profile-avatar-img" src="/avatars/${esc(key)}.png" alt="${esc(name || key)}" loading="lazy" /></span>`;
+  }
   const bg = AVATAR_COLORS[key] || AVATAR_COLORS.blue;
   const ini = initials(name || 'TV');
   const style = sizePx ? `background:${bg};font-size:${Math.round(sizePx * 0.42)}px;` : `background:${bg};`;
@@ -305,6 +306,24 @@ const state = {
   serverPlaylists: [],
   favorites: [],
   favoritesLoading: false,
+  favoritesFilter: localStorage.getItem('casatv_fav_filter') || 'live', // 'live' | 'series' | 'movie'
+  historyItems: [],
+  historyTotal: 0,
+  historyLoading: false,
+  activeHistoryId: null,
+  historyHeartbeatTimer: null,
+  subColor: localStorage.getItem('casatv_sub_color') || '#FFFFFF',
+  subBgAlpha: (() => {
+    const v = Number(localStorage.getItem('casatv_sub_bg_alpha'));
+    return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0.7;
+  })(),
+  subSizeScale: (() => {
+    const v = Number(localStorage.getItem('casatv_sub_size'));
+    return Number.isFinite(v) && v >= 0.7 ? v : 1;
+  })(),
+  selectedSubMode: 'auto', // 'off' | 'auto' | 'hls:<i>' | 'native:<i>'
+  vodDetailData: null,
+  vodDetailChannel: null,
   localOverrideChannels: null,
   localSourceLabel: '',
   localSourceError: '',
@@ -1208,6 +1227,7 @@ function updateShellChrome() {
   $$('.bottom-nav-item[data-nav]').forEach((btn) => {
     btn.classList.toggle('is-active', btn.dataset.nav === activeNav);
   });
+  $('#topbar-history-btn')?.classList.toggle('is-active', state.page === 'history');
   $('#topbar-settings-btn')?.classList.toggle('is-active', state.page === 'settings');
 
   // Country button (only shown on Live Channels tab, NOT on global Film & Serie)
@@ -2077,7 +2097,11 @@ function renderChannelItemHtml(ch, idx, { showFlag = false, eager = false, group
     if (cc) langFlags = [cc];
   }
   langFlags = [...new Set(langFlags)].slice(0, 5);
+  const liveFlagCc = !isVod ? normalizeFlagCode(ch.country) : '';
   const hasVodCorner = isVod && (langFlags.length > 0 || ch.contentType === 'series');
+  const watchedPill = isVod && ch.watched && !upNextBadgeText
+    ? `<span class="upnext-pill" style="background:rgba(34,197,94,0.88);color:#fff">${t('Visto', 'Watched', 'Visto')}</span>`
+    : '';
 
   return `
     <article class="grid-channel-card ${isVod ? 'is-vod' : ''}" data-idx="${idx}" data-id="${esc(ch.id)}" tabindex="0" role="button" title="${esc(displayName)}" aria-label="${esc(displayName)}">
@@ -2085,12 +2109,13 @@ function renderChannelItemHtml(ch, idx, { showFlag = false, eager = false, group
         ${renderLogoOrFallback(ch, false, eager, displayName)}
         ${ch.favorite ? `<div class="card-top-right"><button type="button" class="card-fav-btn is-fav" data-fav-idx="${idx}" title="${t('Preferito', 'Favorite', 'Favorito')}">${SVG_ICONS.starFilled}</button></div>` : ''}
         ${!isVod ? '<span class="card-live-tag"><i></i>LIVE</span>' : ''}
+        ${liveFlagCc ? `<div class="card-live-flag-corner"><img class="vod-lang-flag" src="/flags/${liveFlagCc}.svg" alt="${liveFlagCc.toUpperCase()}" loading="lazy" decoding="async" /></div>` : ''}
         ${hasVodCorner ? `
           <div class="card-vod-corner">
             ${langFlags.length ? `<div class="card-lang-flags">${langFlags.map((cc) => `<img class="vod-lang-flag" src="/flags/${cc}.svg" alt="${cc.toUpperCase()}" loading="lazy" decoding="async" />`).join('')}</div>` : ''}
             ${ch.contentType === 'series' ? '<span class="card-tv-tag">TV</span>' : ''}
           </div>` : ''}
-        ${upNextBadgeText ? `<span class="upnext-pill">${esc(upNextBadgeText)}</span>` : ''}
+        ${upNextBadgeText ? `<span class="upnext-pill">${esc(upNextBadgeText)}</span>` : watchedPill}
         ${resumePct > 0 ? `<div class="card-resume-track"><div class="card-resume-fill" style="width:${resumePct}%"></div></div>` : ''}
       </div>
     </article>
@@ -2140,6 +2165,7 @@ function openCardContextMenu(ch, curList, clientX = 120, clientY = 120) {
       <button type="button" class="ctx-item" data-ctx="fav">${ch.favorite ? SVG_ICONS.starFilled : SVG_ICONS.star} <span>${ch.favorite ? t('Rimuovi da Preferiti', 'Remove from Favorites', 'Quitar de Favoritos') : t('Aggiungi a Preferiti', 'Add to Favorites', 'Añadir a Favoritos')}</span></button>
       ${isContinue ? `<button type="button" class="ctx-item" data-ctx="remove-continue">${SVG_ICONS.close} <span>${t('Rimuovi da Continua a guardare', 'Remove from Continue Watching', 'Quitar de Seguir viendo')}</span></button>` : ''}
       ${!isVod && ch.id && !state.localOverrideChannels ? `<button type="button" class="ctx-item" data-ctx="sources">${SVG_ICONS.layers} <span id="ctx-sources-label">${t('Scegli sorgente', 'Choose source', 'Elegir fuente')}</span></button>` : ''}
+      ${!isVod && ch.id && !state.localOverrideChannels ? `<button type="button" class="ctx-item" data-ctx="similar">${SVG_ICONS.globe} <span>${t('Canali simili (altri paesi)', 'Similar channels (other countries)', 'Canales similares (otros países)')}</span></button>` : ''}
       <button type="button" class="ctx-item" data-ctx="details">${SVG_ICONS.info} <span>${t('Dettagli', 'Details', 'Detalles')}</span></button>
     </div>
     <div id="ctx-sources-view" hidden></div>
@@ -2172,14 +2198,20 @@ function openCardContextMenu(ch, curList, clientX = 120, clientY = 120) {
     const act = e.target.closest('[data-ctx]')?.dataset.ctx;
     if (act === 'play') {
       closeCardContextMenu();
-      if (ch.contentType === 'series' && !state.localOverrideChannels) openSeriesModal(ch);
-      else openPlayer(ch, curList, { isMix: false });
+      if ((ch.isVod || ch.contentType === 'movie' || ch.contentType === 'series') && !state.localOverrideChannels) {
+        openVodDetail(ch);
+      } else {
+        openPlayer(ch, curList, { isMix: false });
+      }
     } else if (act === 'fav') {
       toggleFavorite(ch);
       closeCardContextMenu();
     } else if (act === 'remove-continue') {
       closeCardContextMenu();
       removeFromVodContinue(ch);
+    } else if (act === 'similar') {
+      closeCardContextMenu();
+      openSimilarChannelsModal(ch);
     } else if (act === 'sources') {
       const mainView = $('#ctx-main-view', menu);
       const srcView = $('#ctx-sources-view', menu);
@@ -2245,8 +2277,8 @@ function bindChannelListEvents(container, list, { openSeriesOnTap = true } = {})
   const cardSel = '.grid-channel-card';
 
   const launchChannelOrSeries = (ch, curList) => {
-    if (openSeriesOnTap && ch.contentType === 'series' && !state.localOverrideChannels) {
-      openSeriesModal(ch);
+    if (openSeriesOnTap && (ch.isVod || ch.contentType === 'movie' || ch.contentType === 'series') && !state.localOverrideChannels) {
+      openVodDetail(ch);
     } else {
       openPlayer(ch, curList, { isMix: false });
     }
@@ -2482,6 +2514,11 @@ function renderCurrentScreen() {
     return;
   }
 
+  if (state.page === 'history') {
+    renderHistoryScreen(root);
+    return;
+  }
+
   if (state.page === 'settings') {
     renderSettingsScreen(root);
     return;
@@ -2492,75 +2529,33 @@ function renderCurrentScreen() {
       root.innerHTML = createZappingLoaderHtml(t('Carico i preferiti…', 'Loading favorites…'));
       return;
     }
-    if (!state.favorites.length) {
+    const filter = state.favoritesFilter || 'live';
+    const filteredFavs = state.favorites.filter((ch) => {
+      if (filter === 'series') return ch.contentType === 'series';
+      if (filter === 'movie') return ch.contentType === 'movie' || (ch.isVod && ch.contentType !== 'series');
+      return !ch.isVod && ch.contentType !== 'movie' && ch.contentType !== 'series';
+    });
+    if (!filteredFavs.length) {
+      const browseTarget = filter === 'live' ? 'channels' : 'vod';
       root.innerHTML = `
         <div class="empty-box">
           <h3>${t('Nessun preferito', 'No favorites yet', 'Sin favoritos')}</h3>
           <p>${t(
-            'Sfoglia i canali e clicca la stellina su un canale o premi M sul player per salvarlo qui.',
-            'Browse channels and click the star on a channel or press M in the player to save it here.',
+            'Sfoglia i contenuti e clicca la stellina per salvarli qui.',
+            'Browse items and click the star to save them here.',
+            'Explora el contenido y haz clic en la estrella para guardarlo aquí.',
           )}</p>
-          <button type="button" class="casa-btn primary" id="btn-fav-browse">${t('Vai ai canali', 'Go to channels', 'Ir a canales')}</button>
+          <button type="button" class="casa-btn primary" id="btn-fav-browse">${filter === 'live' ? t('Vai ai canali', 'Go to channels', 'Ir a canales') : t('Vai a Film & Serie', 'Go to Movies & Series', 'Ir a Cine y Series')}</button>
         </div>
       `;
-      $('#btn-fav-browse')?.addEventListener('click', () => navigate('channels'));
+      $('#btn-fav-browse')?.addEventListener('click', () => navigate(browseTarget));
       return;
     }
-    const liveFavs = state.favorites.filter(
-      (ch) => !ch.isVod && ch.contentType !== 'movie' && ch.contentType !== 'series',
-    );
-    const movieFavs = state.favorites.filter(
-      (ch) => ch.contentType === 'movie' || (ch.isVod && ch.contentType !== 'series'),
-    );
-    const seriesFavs = state.favorites.filter((ch) => ch.contentType === 'series');
-    const sections = [];
-    if (liveFavs.length) {
-      sections.push({
-        id: 'fav-sec-live',
-        title: `${t('Canali TV', 'TV Channels', 'Canales TV')} (${fmtNum(liveFavs.length)})`,
-        items: liveFavs,
-        groupSeriesTitle: false,
-      });
-    }
-    if (movieFavs.length) {
-      sections.push({
-        id: 'fav-sec-movies',
-        title: `${t('Film', 'Movies', 'Películas')} (${fmtNum(movieFavs.length)})`,
-        items: movieFavs,
-        groupSeriesTitle: false,
-      });
-    }
-    if (seriesFavs.length) {
-      sections.push({
-        id: 'fav-sec-series',
-        title: `${t('Serie TV', 'TV Series', 'Series TV')} (${fmtNum(seriesFavs.length)})`,
-        items: seriesFavs,
-        groupSeriesTitle: true,
-      });
-    }
-    root.innerHTML = `
-      <div class="favorites-head">
-        <div>
-          <h2 style="display:inline">${t('Preferiti', 'Favorites', 'Favoritos')}</h2>
-          <span>· ${state.favorites.length} ${state.favorites.length === 1 ? t('preferito', 'favorite', 'favorito') : t('preferiti', 'favorites', 'favoritos')}</span>
-        </div>
-        <button type="button" class="casa-btn ghost sm" id="btn-fav-to-channels">${t('Sfoglia i canali', 'Browse channels', 'Explorar canales')}</button>
-      </div>
-      ${sections
-        .map(
-          (sec) => `
-        <section class="search-section" id="${sec.id}">
-          <h3 class="search-section-title">${esc(sec.title)}</h3>
-          ${renderChannelGridCards(sec.items, { showFlag: true, groupSeriesTitle: sec.groupSeriesTitle })}
-        </section>`,
-        )
-        .join('')}
-    `;
-    $('#btn-fav-to-channels')?.addEventListener('click', () => navigate('channels'));
-    for (const sec of sections) {
-      const secEl = $(`#${sec.id}`, root);
-      if (secEl) bindChannelListEvents(secEl, sec.items);
-    }
+    root.innerHTML = renderChannelGridCards(filteredFavs, {
+      showFlag: true,
+      groupSeriesTitle: filter === 'series',
+    });
+    bindChannelListEvents(root, filteredFavs);
     return;
   }
 
@@ -2738,6 +2733,7 @@ function navigate(page) {
     history.replaceState(null, '', `#/${page}`);
   }
   if (page === 'favorites') loadFavorites();
+  if (page === 'history') loadWatchHistory();
   if (page === 'vod') {
     loadVodContinue().then(() => { if (state.page === 'vod') renderCurrentScreen(); });
     loadVodCategories().then(() => { if (state.page === 'vod') renderCurrentScreen(); });
@@ -4174,38 +4170,401 @@ function toggleRightDrawer(forceOpen) {
   }
 }
 
-async function openSeriesModal(channel) {
-  const modal = $('#series-modal');
-  if (!modal) {
+async function openSimilarChannelsModal(ch) {
+  const modal = $('#similar-channels-modal');
+  if (!modal || !ch?.id) return;
+  const titleEl = $('#similar-modal-title');
+  const subEl = $('#similar-modal-sub');
+  const listEl = $('#similar-channels-list');
+  if (titleEl) titleEl.textContent = `${ch.name}`;
+  if (subEl) subEl.textContent = t('Ricerca canali equivalenti negli altri paesi…', 'Searching matching channels across countries…');
+  if (listEl) listEl.innerHTML = createZappingLoaderHtml();
+  modal.hidden = false;
+  try {
+    const res = await api(`/api/channels/${encodeURIComponent(ch.id)}/similar?limit=120`);
+    const items = res?.items || [];
+    const brand = res?.brand || ch.name;
+    if (titleEl) titleEl.textContent = `${brand} · ${t('Tutti i paesi', 'All countries', 'Todos los países')}`;
+    if (subEl) subEl.textContent = `${items.length} ${items.length === 1 ? t('canale trovato', 'channel found') : t('canali trovati', 'channels found')}`;
+    if (!items.length) {
+      listEl.innerHTML = `<div class="empty-box" style="grid-column:1/-1"><p>${t('Nessun canale equivalente trovato in altri paesi.', 'No matching channels found in other countries.')}</p></div>`;
+      return;
+    }
+    listEl._items = items;
+    listEl.innerHTML = items
+      .map(
+        (item, idx) => `
+      <button type="button" class="similar-ch-row" data-sim-idx="${idx}">
+        <div class="similar-ch-logo">
+          ${item.logo ? `<img src="${esc(item.logo)}" alt="" loading="lazy" />` : `<span style="font-size:11px;font-weight:800">${esc(initials(item.name))}</span>`}
+        </div>
+        <div class="similar-ch-meta">
+          <strong>${esc(item.name)}</strong>
+          <small>${flagHtml(item.country, 'sm')} ${esc(item.countryName || item.country || t('Internazionale', 'International'))}</small>
+        </div>
+      </button>`,
+      )
+      .join('');
+    if (listEl.dataset.bound !== '1') {
+      listEl.dataset.bound = '1';
+      listEl.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-sim-idx]');
+        if (!btn) return;
+        const picked = (listEl._items || [])[Number(btn.dataset.simIdx)];
+        if (!picked) return;
+        modal.hidden = true;
+        openPlayer(picked, listEl._items || [picked], { isMix: false });
+      });
+    }
+  } catch (err) {
+    listEl.innerHTML = `<div class="empty-box" style="grid-column:1/-1"><p>${esc(err.message)}</p></div>`;
+  }
+}
+
+async function openVodDetail(channel) {
+  const page = $('#vod-detail-page');
+  if (!page || !channel?.id) {
     openPlayer(channel, [channel], { isMix: false });
     return;
   }
+  state.vodDetailChannel = channel;
+  state.vodDetailData = null;
   state.seriesDetail = null;
-  $('#series-modal-title').textContent = channel.seriesTitle || channel.name;
-  $('#series-modal-sub').textContent = t('Caricamento episodi…', 'Loading episodes…', 'Cargando episodios…');
-  $('#series-episodes-list').innerHTML = createZappingLoaderHtml();
-  $('#series-season-select').innerHTML = '';
-  $('#series-hero-poster').innerHTML = channel.logo
-    ? `<img src="${esc(channel.logo)}" alt="" />`
-    : `<span style="font-size:22px;font-weight:800;color:var(--accent)">${esc(initials(channel.seriesTitle || channel.name))}</span>`;
-  modal.hidden = false;
+  $('#vod-detail-title').textContent = (channel.contentType === 'series' && channel.seriesTitle) ? channel.seriesTitle : channel.name;
+  $('#vod-detail-eyebrow').textContent = channel.contentType === 'series' ? 'SERIE TV' : 'FILM';
+  $('#vod-detail-overview').textContent = t('Caricamento informazioni…', 'Loading details…', 'Cargando detalles…');
+  $('#vod-detail-credits').innerHTML = '';
+  $('#vod-detail-badges-row').innerHTML = '';
+  $('#vod-detail-seasons-wrap').hidden = true;
+  $('#vod-detail-related-wrap').hidden = true;
+  const bgUrl = channel.logo || '';
+  $('#vod-detail-backdrop').style.backgroundImage = bgUrl ? `url("${bgUrl.replace(/"/g, '\\"')}")` : 'none';
+  page.hidden = false;
+  $('#vod-detail-scroll').scrollTop = 0;
+
   try {
-    const detail = await api(`/api/vod/series/${encodeURIComponent(channel.id)}`);
-    state.seriesDetail = detail;
-    const seasons = detail.seasons || [];
-    const resumeId = detail.resumeEpisodeId || null;
+    const data = await api(`/api/vod/details/${encodeURIComponent(channel.id)}`);
+    if (page.hidden || state.vodDetailChannel?.id !== channel.id) return;
+    state.vodDetailData = data;
+    state.seriesDetail = data;
+    const seasons = data.seasons || [];
+    const resumeId = data.resumeEpisodeId || null;
     const resumeSeason = seasons.find((s) => (s.episodes || []).some((e) => e.id === resumeId));
     state.seriesSeason = resumeSeason ? resumeSeason.season : (seasons[0]?.season || 1);
-    renderSeriesModal();
+    renderVodDetail();
   } catch (_) {
-    modal.hidden = true;
+    page.hidden = true;
     openPlayer(channel, [channel], { isMix: false });
   }
 }
 
+function closeVodDetail() {
+  const page = $('#vod-detail-page');
+  if (page) page.hidden = true;
+}
+
+function renderVodDetail() {
+  const data = state.vodDetailData;
+  if (!data) return;
+  const item = data.item || state.vodDetailChannel || {};
+  const meta = data.metadata || {};
+  const isSeries = item.contentType === 'series';
+  const displayTitle = data.showTitle || meta.title || item.seriesTitle || item.name || 'VOD';
+
+  $('#vod-detail-eyebrow').textContent = isSeries ? t('SERIE TV', 'TV SERIES', 'SERIE TV') : t('FILM', 'MOVIE', 'PELÍCULA');
+  $('#vod-detail-title').textContent = displayTitle;
+  const heroImg = meta.backdropUrl || meta.posterUrl || item.logo || '';
+  $('#vod-detail-backdrop').style.backgroundImage = heroImg ? `url("${heroImg.replace(/"/g, '\\"')}")` : 'none';
+
+  const seasons = data.seasons || [];
+  const allEpisodes = seasons.flatMap((s) => s.episodes || []);
+  const activeSeasonObj = seasons.find((s) => Number(s.season) === Number(state.seriesSeason)) || seasons[0];
+  const eps = activeSeasonObj?.episodes || [];
+  const playTarget = isSeries
+    ? (allEpisodes.find((e) => e.id === data.resumeEpisodeId) || eps[0] || allEpisodes[0] || item)
+    : item;
+  const playQueue = isSeries && allEpisodes.length ? allEpisodes : [item];
+
+  const playBtn = $('#vod-detail-play-btn');
+  if (playBtn) {
+    let label = t('Riproduci', 'Play', 'Reproducir');
+    if (isSeries && playTarget?.seasonNumber && playTarget?.episodeNumber) {
+      const tag = `S${String(playTarget.seasonNumber).padStart(2, '0')}E${String(playTarget.episodeNumber).padStart(2, '0')}`;
+      label = playTarget.positionMs > 15000 ? `${t('Riprendi', 'Resume', 'Reanudar')} ${tag}` : `${t('Riproduci', 'Play', 'Reproducir')} ${tag}`;
+    } else if (item.positionMs > 15000) {
+      label = `${t('Riprendi da', 'Resume')} ${formatDurationSec(Math.round(item.positionMs / 1000))}`;
+    }
+    playBtn.innerHTML = `${SVG_ICONS.play} <span>${esc(label)}</span>`;
+    playBtn.onclick = () => {
+      closeVodDetail();
+      openPlayer(playTarget, playQueue, { isMix: false });
+    };
+  }
+
+  const favBtn = $('#vod-detail-fav-btn');
+  if (favBtn) {
+    const isFav = Boolean(item.favorite);
+    favBtn.classList.toggle('is-active', isFav);
+    favBtn.innerHTML = isFav ? SVG_ICONS.starFilled : SVG_ICONS.star;
+    favBtn.onclick = async () => {
+      await toggleFavorite(item);
+      favBtn.classList.toggle('is-active', Boolean(item.favorite));
+      favBtn.innerHTML = item.favorite ? SVG_ICONS.starFilled : SVG_ICONS.star;
+    };
+  }
+
+  const watchedBtn = $('#vod-detail-watched-btn');
+  if (watchedBtn) {
+    const syncWatchedBtn = (w) => {
+      watchedBtn.classList.toggle('is-watched', Boolean(w));
+      watchedBtn.innerHTML = w
+        ? `${SVG_ICONS.check} <span>${t('Visto', 'Watched', 'Visto')}</span>`
+        : `<span>○ ${t('Non visto', 'Not watched', 'No visto')}</span>`;
+    };
+    syncWatchedBtn(Boolean(data.watched));
+    watchedBtn.onclick = async () => {
+      const next = !data.watched;
+      try {
+        await api('/api/vod/watched', { method: 'POST', body: { channelId: item.id, watched: next } });
+        data.watched = next;
+        item.watched = next;
+        syncWatchedBtn(next);
+        [state.vodItems, state.favorites, state.searchResults].forEach((arr) => {
+          (arr || []).forEach((x) => { if (x && x.id === item.id) x.watched = next; });
+        });
+        toast(next ? t('Segnato come visto', 'Marked as watched') : t('Segnato come non visto', 'Marked as not watched'));
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    };
+  }
+
+  const badges = [];
+  if (meta.year) badges.push(`<span>${esc(meta.year)}</span>`);
+  if (meta.runtimeMinutes > 0) {
+    const h = Math.floor(meta.runtimeMinutes / 60);
+    const m = meta.runtimeMinutes % 60;
+    badges.push(`<span>${h > 0 ? `${h}h ${m}min` : `${m}min`}</span>`);
+  }
+  if (isSeries && seasons.length > 0) {
+    badges.push(`<span>${seasons.length} ${seasons.length === 1 ? t('stagione', 'season', 'temporada') : t('stagioni', 'seasons', 'temporadas')} · ${data.totalEpisodes || allEpisodes.length} ${t('ep.', 'ep.')}</span>`);
+  }
+  if (meta.rating) badges.push(`<span class="vod-meta-chip">★ ${esc(meta.rating)}</span>`);
+  if (item.quality) badges.push(`<span class="vod-meta-chip">${esc(item.quality)}</span>`);
+  const lFlags = (Array.isArray(item.languageFlags) ? item.languageFlags : []).map(normalizeFlagCode).filter(Boolean);
+  if (lFlags.length) badges.push(`<span style="display:inline-flex;gap:4px;align-items:center">${lFlags.slice(0, 4).map((cc) => flagHtml(cc, 'sm')).join('')}</span>`);
+  $('#vod-detail-badges-row').innerHTML = badges.join('');
+
+  $('#vod-detail-overview').textContent = meta.overview || t(
+    'Nessuna sinossi aggiuntiva disponibile online per questo titolo.',
+    'No additional synopsis found online for this title.',
+    'No hay sinopsis adicional disponible en línea.',
+  );
+
+  const credits = [];
+  if (Array.isArray(meta.cast) && meta.cast.length) {
+    credits.push(`<div>${t('Cast', 'Cast', 'Reparto')}: <strong>${esc(meta.cast.join(', '))}</strong></div>`);
+  }
+  if (Array.isArray(meta.genres) && meta.genres.length) {
+    credits.push(`<div>${t('Generi', 'Genres', 'Géneros')}: <strong>${esc(meta.genres.join(', '))}</strong></div>`);
+  } else if (Array.isArray(item.categoryNames) && item.categoryNames[0]) {
+    credits.push(`<div>${t('Categoria', 'Category', 'Categoría')}: <strong>${esc(item.categoryNames[0])}</strong></div>`);
+  }
+  if (meta.creatorOrDirector) {
+    credits.push(`<div>${isSeries ? t('Rete / Studio', 'Network', 'Cadena') : t('Regia / Studio', 'Director / Studio', 'Dirección')}: <strong>${esc(meta.creatorOrDirector)}</strong></div>`);
+  }
+  $('#vod-detail-credits').innerHTML = credits.join('');
+
+  const seasonsWrap = $('#vod-detail-seasons-wrap');
+  if (isSeries && seasons.length > 0) {
+    seasonsWrap.hidden = false;
+    const selectEl = $('#vod-detail-season-select');
+    selectEl.hidden = seasons.length <= 1;
+    selectEl.innerHTML = seasons
+      .map((s) => `<option value="${s.season}" ${Number(s.season) === Number(state.seriesSeason) ? 'selected' : ''}>${t('Stagione', 'Season', 'Temporada')} ${s.season}</option>`)
+      .join('');
+    selectEl.onchange = () => {
+      state.seriesSeason = Number(selectEl.value) || 1;
+      renderVodDetail();
+    };
+    const listEl = $('#vod-detail-episodes-list');
+    listEl._episodes = eps;
+    listEl._allEpisodes = allEpisodes;
+    listEl.innerHTML = eps
+      .map((ep, idx) => {
+        const epNum = ep.episodeNumber || idx + 1;
+        const pct = ep.durationMs > 0 && ep.positionMs > 15000
+          ? Math.min(98, Math.max(4, Math.round((ep.positionMs / ep.durationMs) * 100)))
+          : 0;
+        const epTitle = ep.episodeTitle || `${t('Episodio', 'Episode', 'Episodio')} ${epNum}`;
+        const statusText = ep.upNext
+          ? t('Prossimo episodio', 'Up next')
+          : (pct > 0 ? `${t('Riprendi da', 'Resume at')} ${formatDurationSec(Math.round(ep.positionMs / 1000))}` : ep.name);
+        return `
+          <button type="button" class="series-ep-row ${ep.id === data.resumeEpisodeId ? 'is-resume' : ''}" data-ep-idx="${idx}">
+            <span class="series-ep-num">${epNum}</span>
+            <div class="series-ep-thumb">
+              ${ep.logo ? `<img src="${esc(ep.logo)}" alt="" loading="lazy" />` : `<span style="font-size:12px;font-weight:800;color:var(--text)">E${epNum}</span>`}
+              ${pct > 0 ? `<div class="series-ep-progress"><i style="width:${pct}%"></i></div>` : ''}
+            </div>
+            <div class="series-ep-info">
+              <strong>${esc(epTitle)}</strong>
+              <small>${esc(statusText)}</small>
+            </div>
+            ${ep.watched ? `<span class="vod-ep-watched-tag">✓ ${t('Visto', 'Watched', 'Visto')}</span>` : ''}
+          </button>`;
+      })
+      .join('');
+    if (listEl.dataset.bound !== '1') {
+      listEl.dataset.bound = '1';
+      listEl.addEventListener('click', (e) => {
+        const row = e.target.closest('[data-ep-idx]');
+        if (!row) return;
+        const ep = (listEl._episodes || [])[Number(row.dataset.epIdx)];
+        if (!ep) return;
+        closeVodDetail();
+        openPlayer(ep, listEl._allEpisodes || listEl._episodes || [ep], { isMix: false });
+      });
+    }
+  } else {
+    seasonsWrap.hidden = true;
+  }
+
+  const relWrap = $('#vod-detail-related-wrap');
+  const related = data.related || [];
+  if (related.length > 0) {
+    relWrap.hidden = false;
+    $('#vod-detail-related-heading').textContent = t('Titoli simili', 'More like this', 'Títulos similares');
+    const relGrid = $('#vod-detail-related-grid');
+    relGrid.innerHTML = renderChannelGridCards(related, { showFlag: true, groupSeriesTitle: false });
+    bindChannelListEvents(relGrid, related);
+  } else {
+    relWrap.hidden = true;
+  }
+}
+
+async function openSeriesModal(channel) {
+  return openVodDetail(channel);
+}
+
 function closeSeriesModal() {
+  closeVodDetail();
   const modal = $('#series-modal');
   if (modal) modal.hidden = true;
+}
+
+async function loadWatchHistory() {
+  state.historyLoading = true;
+  if (state.page === 'history') renderCurrentScreen();
+  try {
+    const res = await api('/api/history?limit=120');
+    state.historyItems = res?.items || [];
+    state.historyTotal = res?.total || state.historyItems.length;
+  } catch (err) {
+    toast(err.message, 'err');
+  } finally {
+    state.historyLoading = false;
+    if (state.page === 'history') renderCurrentScreen();
+  }
+}
+
+function fmtClockTime(sec) {
+  const s = Number(sec) || 0;
+  if (s <= 0) return '--:--';
+  const d = new Date(s * 1000);
+  const pad = (v) => String(v).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function fmtDateDay(sec) {
+  const s = Number(sec) || 0;
+  if (s <= 0) return '';
+  const d = new Date(s * 1000);
+  const pad = (v) => String(v).padStart(2, '0');
+  return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()}`;
+}
+
+function fmtHistoryDuration(sec) {
+  const total = Math.max(0, Math.round(Number(sec) || 0));
+  if (total < 60) return `${total}s`;
+  const m = Math.floor(total / 60);
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  return h > 0 ? `${h}h ${remM}m` : `${m} min`;
+}
+
+function renderHistoryScreen(root) {
+  if (state.historyLoading && !state.historyItems.length) {
+    root.innerHTML = createZappingLoaderHtml(t('Carico cronologia…', 'Loading history…'));
+    return;
+  }
+  const items = state.historyItems || [];
+  root.innerHTML = `
+    <div class="history-head">
+      <div>
+        <h2>${t('Cronologia', 'Watch History', 'Historial')}</h2>
+        <p>${t('Canali e titoli guardati con orario di inizio/fine e durata.', 'Watched channels and titles with time window and duration.')}</p>
+      </div>
+      <div class="btn-row">
+        <button type="button" class="casa-btn ghost sm" id="btn-history-refresh">${t('Aggiorna', 'Refresh', 'Actualizar')}</button>
+        ${items.length ? `<button type="button" class="casa-btn ghost sm" id="btn-history-clear">${t('Cancella cronologia', 'Clear history', 'Borrar historial')}</button>` : ''}
+      </div>
+    </div>
+    ${items.length
+      ? `<div class="history-list" id="history-list">
+          ${items
+            .map(
+              (h, idx) => `
+            <div class="history-row" data-hist-idx="${idx}" tabindex="0" role="button">
+              <div class="history-thumb">
+                ${h.logo ? `<img src="${esc(h.logo)}" alt="" loading="lazy" />` : `<span style="font-size:11px;font-weight:800">${esc(initials(h.channelName))}</span>`}
+              </div>
+              <div class="history-main">
+                <div class="history-title-line">
+                  ${normalizeFlagCode(h.country) ? flagHtml(h.country, 'sm') : ''}
+                  <span>${esc(h.channelName)}</span>
+                </div>
+                <div class="history-meta-line">
+                  <span>${esc(fmtDateDay(h.startedAt))}</span>
+                  <span>${esc(fmtClockTime(h.startedAt))} – ${esc(fmtClockTime(h.endedAt))}</span>
+                  ${h.deviceName ? `<span>· ${esc(h.deviceName)}</span>` : ''}
+                </div>
+              </div>
+              <span class="history-dur-pill">${esc(fmtHistoryDuration(h.durationSec))}</span>
+            </div>`,
+            )
+            .join('')}
+        </div>`
+      : `<div class="empty-box">
+          <h3>${t('Nessuna cronologia', 'No history yet', 'Sin historial')}</h3>
+          <p>${t('Quando guardi un canale o un contenuto, apparirà qui con data, fascia oraria e durata.', 'Watched items will appear here with date, time range and duration.')}</p>
+        </div>`}
+  `;
+  $('#btn-history-refresh', root)?.addEventListener('click', loadWatchHistory);
+  $('#btn-history-clear', root)?.addEventListener('click', async () => {
+    try {
+      await api('/api/history', { method: 'DELETE' });
+      state.historyItems = [];
+      state.historyTotal = 0;
+      renderCurrentScreen();
+      toast(t('Cronologia cancellata', 'History cleared'));
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+  $('#history-list', root)?.addEventListener('click', async (e) => {
+    const row = e.target.closest('[data-hist-idx]');
+    if (!row) return;
+    const h = items[Number(row.dataset.histIdx)];
+    if (!h?.itemId) return;
+    try {
+      const ch = await api(`/api/channels/${encodeURIComponent(h.itemId)}`);
+      if (ch.isVod || ch.contentType === 'movie' || ch.contentType === 'series') openVodDetail(ch);
+      else openPlayer(ch, [ch], { isMix: false });
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
 }
 
 function openVodFiltersModal() {
@@ -4649,7 +5008,151 @@ function openPlayer(channel, queue, { isMix = false, sources = null, sourceIdx =
   showTemporaryHintsBanner();
 }
 
+function stopWatchHistory() {
+  clearInterval(state.historyHeartbeatTimer);
+  state.historyHeartbeatTimer = null;
+  const hid = state.activeHistoryId;
+  state.activeHistoryId = null;
+  if (!hid || !state.serverUrl) return;
+  const headers = { 'Content-Type': 'application/json' };
+  if (state.activeProfile?.id) headers['x-profile-id'] = state.activeProfile.id;
+  if (state.deviceId) headers['x-device-id'] = state.deviceId;
+  fetch(`${state.serverUrl}/api/history/stop`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ historyId: hid, deviceName: deviceShortBadge() }),
+    keepalive: true,
+  }).catch(() => {});
+}
+
+function startWatchHistory(ch) {
+  stopWatchHistory();
+  if (!ch?.id || state.localOverrideChannels || String(ch.id).startsWith('rec_')) return;
+  const chId = ch.id;
+  api('/api/history/start', {
+    method: 'POST',
+    body: { channelId: chId, deviceName: deviceShortBadge() },
+  })
+    .then((res) => {
+      if (!state.playerOpen || state.playerChannel?.id !== chId) return;
+      state.activeHistoryId = res?.historyId || null;
+      if (state.activeHistoryId) {
+        clearInterval(state.historyHeartbeatTimer);
+        state.historyHeartbeatTimer = setInterval(() => {
+          if (!state.playerOpen || !state.activeHistoryId) return;
+          api('/api/history/heartbeat', {
+            method: 'POST',
+            body: { historyId: state.activeHistoryId, channelId: chId, deviceName: deviceShortBadge() },
+          }).catch(() => {});
+        }, 30000);
+      }
+    })
+    .catch(() => {});
+}
+
+function sanitizeSubCueText(raw) {
+  let s = String(raw || '');
+  // Strip ASS/SSA inline override tags {\...} and HTML/VTT cue tags
+  s = s.replace(/\{\\[^}]*\}/g, '');
+  s = s.replace(/<\/?(?:c|v|b|i|u|ruby|rt|lang|font|span)[^>]*>/gi, '');
+  s = s.replace(/\r/g, '');
+  return s
+    .split('\n')
+    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+    .join('\n');
+}
+
+function renderActiveSubtitlesOverlay() {
+  const overlay = $('#player-subtitles-overlay');
+  const video = $('#preview-video');
+  if (!overlay) return;
+  if (!video || !state.playerOpen || state.selectedSubMode === 'off') {
+    overlay.innerHTML = '';
+    overlay.hidden = true;
+    return;
+  }
+  const tracks = Array.from(video.textTracks || []);
+  const hls = state.hls;
+  const lines = [];
+  const seen = new Set();
+
+  tracks.forEach((tr, idx) => {
+    const isHlsEnabled = hls && hls.subtitleTrack >= 0;
+    const wanted = state.selectedSubMode === `native:${idx}` ||
+      (state.selectedSubMode === 'auto' && tr.mode !== 'disabled') ||
+      isHlsEnabled;
+    if (!wanted && tr.mode === 'disabled') return;
+    // Always suppress browser native caption drawing so cues never double-render or collide
+    if (tr.mode === 'showing') tr.mode = 'hidden';
+    if (tr.mode !== 'hidden' && tr.mode !== 'showing') return;
+    const cues = Array.from(tr.activeCues || []);
+    for (const cue of cues) {
+      const cleaned = sanitizeSubCueText(cue.text || '');
+      if (!cleaned) continue;
+      for (const part of cleaned.split('\n')) {
+        const norm = part.toLowerCase();
+        if (!norm || seen.has(norm)) continue;
+        // Drop substring duplicates when both ASS/VTT duplicate lines overlap
+        let isSub = false;
+        for (const existing of seen) {
+          if (existing.includes(norm) && existing.length > norm.length) {
+            isSub = true;
+            break;
+          }
+        }
+        if (!isSub) {
+          seen.add(norm);
+          lines.push(part);
+        }
+      }
+    }
+  });
+
+  if (!lines.length) {
+    overlay.innerHTML = '';
+    overlay.hidden = true;
+    return;
+  }
+  const color = state.subColor || '#FFFFFF';
+  const bgAlpha = Number.isFinite(state.subBgAlpha) ? state.subBgAlpha : 0.7;
+  const scale = Number.isFinite(state.subSizeScale) ? state.subSizeScale : 1;
+  const fontPx = Math.round(18 * scale);
+  const bgCss = bgAlpha <= 0.02 ? 'transparent' : `rgba(8, 10, 14, ${bgAlpha.toFixed(2)})`;
+  overlay.innerHTML = `<div class="sub-cue-box" style="color:${esc(color)};background:${bgCss};font-size:${fontPx}px">${esc(lines.slice(-4).join('\n'))}</div>`;
+  overlay.hidden = false;
+}
+
+function bindVideoSubtitleTracks(video, hls = null) {
+  if (!video) return;
+  if (hls) {
+    hls.subtitleDisplay = false;
+  }
+  const attachTrackListeners = () => {
+    const tracks = Array.from(video.textTracks || []);
+    tracks.forEach((tr) => {
+      if (tr.mode === 'showing') tr.mode = 'hidden';
+      if (!tr._casaBound) {
+        tr._casaBound = true;
+        tr.addEventListener('cuechange', renderActiveSubtitlesOverlay);
+      }
+    });
+    renderActiveSubtitlesOverlay();
+  };
+  if (video.textTracks && !video.textTracks._casaBound) {
+    video.textTracks._casaBound = true;
+    video.textTracks.addEventListener('addtrack', attachTrackListeners);
+    video.textTracks.addEventListener('change', attachTrackListeners);
+  }
+  if (!video._casaSubTimeBound) {
+    video._casaSubTimeBound = true;
+    video.addEventListener('timeupdate', renderActiveSubtitlesOverlay);
+  }
+  attachTrackListeners();
+}
+
 function closePlayer() {
+  stopWatchHistory();
   flushCurrentVodProgress(true);
   state.playerOpen = false;
   state.tuneSeq += 1;
@@ -4811,6 +5314,11 @@ function stopPlayerStream({ keepFrame = false } = {}) {
     } catch (_) {}
     state.mpegtsPlayer = null;
   }
+  const subOv = $('#player-subtitles-overlay');
+  if (subOv) {
+    subOv.innerHTML = '';
+    subOv.hidden = true;
+  }
   if (video) {
     video.onplaying = null;
     video.oncanplay = null;
@@ -4886,7 +5394,9 @@ function tunePlayerChannel(ch, { isMix = state.playerIsMix, skipMarkPlayed = isM
   }
   state.playbackState = 'playing';
   state.playbackChannel = ch.name;
+  state.selectedSubMode = 'auto';
   renderAudioOnlyStage(ch, false);
+  startWatchHistory(ch);
 
   // Update Liquid Glass + LG Channels HUD
   const mixBadge = $('#strip-mix-badge');
@@ -5385,10 +5895,16 @@ function tunePlayerChannel(ch, { isMix = state.playerIsMix, skipMarkPlayed = isM
       });
       let fatalCount = 0;
       state.hls = hls;
+      hls.subtitleDisplay = false;
       hls.loadSource(streamUrl);
       hls.attachMedia(video);
+      bindVideoSubtitleTracks(video, hls);
       hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+        bindVideoSubtitleTracks(video, hls);
         safePlayVideo().then(onReady);
+      });
+      hls.on(window.Hls.Events.SUBTITLE_TRACKS_UPDATED, () => {
+        bindVideoSubtitleTracks(video, hls);
       });
       hls.on(window.Hls.Events.FRAG_BUFFERED, () => {
         fatalCount = 0;
@@ -6486,6 +7002,55 @@ function renderSettingsProfile(detail, p) {
 
     <section class="settings-card">
       <div class="settings-card-head">
+        <h3>${t('Sottotitoli', 'Subtitles', 'Subtítulos')}</h3>
+        <p>${t('Personalizza colore, trasparenza dello sfondo e dimensione del testo durante la riproduzione.', 'Customize subtitle text color, background opacity and font size.', 'Personaliza el color, la transparencia del fondo y el tamaño de los subtítulos.')}</p>
+      </div>
+      <div class="setting-row">
+        <span class="setting-label">${t('COLORE TESTO', 'TEXT COLOR', 'COLOR DE TEXTO')}</span>
+        <div class="btn-row">
+          ${[
+            { val: '#FFFFFF', label: t('Bianco', 'White') },
+            { val: '#FACC15', label: t('Giallo', 'Yellow') },
+            { val: '#22D3EE', label: t('Ciano', 'Cyan') },
+            { val: '#4ADE80', label: t('Verde', 'Green') },
+          ]
+            .map((c) => `<button type="button" class="sub-color-swatch ${state.subColor === c.val ? 'is-active' : ''}" data-sub-color="${c.val}" title="${esc(c.label)}" style="background:${c.val}"></button>`)
+            .join('')}
+        </div>
+      </div>
+      <div class="setting-row">
+        <span class="setting-label">${t('TRASPARENZA SFONDO', 'BACKGROUND OPACITY', 'TRANSPARENCIA DEL FONDO')}</span>
+        <div class="btn-row">
+          ${[
+            { val: 0, label: t('Trasparente (0%)', 'Transparent (0%)') },
+            { val: 0.4, label: '40%' },
+            { val: 0.7, label: '70%' },
+            { val: 0.9, label: '90%' },
+          ]
+            .map((b) => `<button type="button" class="casa-btn sm ${Math.abs(state.subBgAlpha - b.val) < 0.05 ? 'primary is-solid' : 'ghost'}" data-sub-bg="${b.val}">${esc(b.label)}</button>`)
+            .join('')}
+        </div>
+      </div>
+      <div class="setting-row">
+        <span class="setting-label">${t('DIMENSIONE TESTO', 'FONT SIZE', 'TAMAÑO DEL TEXTO')}</span>
+        <div class="btn-row">
+          ${[
+            { val: 0.85, label: t('Piccolo', 'Small') },
+            { val: 1, label: t('Normale', 'Normal') },
+            { val: 1.25, label: t('Grande', 'Large') },
+            { val: 1.5, label: t('Molto grande', 'Extra Large') },
+          ]
+            .map((s) => `<button type="button" class="casa-btn sm ${Math.abs(state.subSizeScale - s.val) < 0.05 ? 'primary is-solid' : 'ghost'}" data-sub-size="${s.val}">${esc(s.label)}</button>`)
+            .join('')}
+        </div>
+      </div>
+      <div class="sub-preview-box">
+        <span class="sub-cue-box" style="color:${esc(state.subColor)};background:${state.subBgAlpha <= 0.02 ? 'transparent' : `rgba(8, 10, 14, ${state.subBgAlpha.toFixed(2)})`};font-size:${Math.round(18 * state.subSizeScale)}px">${t('Esempio sottotitolo CasaTV', 'CasaTV subtitle preview', 'Ejemplo de subtítulo CasaTV')}</span>
+      </div>
+    </section>
+
+    <section class="settings-card">
+      <div class="settings-card-head">
         <h3>${t('Sincronizzazione Multi-TV', 'Multi-TV Synchronization', 'Sincronización Multi-TV')}</h3>
         <p>${t('Allinea automaticamente la riproduzione quando più dispositivi in casa guardano lo stesso canale.', 'Automatically aligns playback when multiple devices watch the same channel.')}</p>
       </div>
@@ -6623,6 +7188,27 @@ function renderSettingsProfile(detail, p) {
     applyTheme('dark');
     renderCurrentScreen();
   });
+  $$('[data-sub-color]', detail).forEach((btn) =>
+    btn.addEventListener('click', () => {
+      state.subColor = btn.dataset.subColor || '#FFFFFF';
+      localStorage.setItem('casatv_sub_color', state.subColor);
+      renderCurrentScreen();
+    }),
+  );
+  $$('[data-sub-bg]', detail).forEach((btn) =>
+    btn.addEventListener('click', () => {
+      state.subBgAlpha = Number(btn.dataset.subBg);
+      localStorage.setItem('casatv_sub_bg_alpha', String(state.subBgAlpha));
+      renderCurrentScreen();
+    }),
+  );
+  $$('[data-sub-size]', detail).forEach((btn) =>
+    btn.addEventListener('click', () => {
+      state.subSizeScale = Number(btn.dataset.subSize) || 1;
+      localStorage.setItem('casatv_sub_size', String(state.subSizeScale));
+      renderCurrentScreen();
+    }),
+  );
   $('#btn-toggle-sync')?.addEventListener('click', () => {
     state.multiTvSync = !state.multiTvSync;
     localStorage.setItem('casatv_multi_tv_sync', String(state.multiTvSync));
@@ -8209,11 +8795,61 @@ function renderSettingsGuide(detail) {
   `;
 }
 
+function openFavTypeMenu(anchorEl) {
+  const menu = $('#fav-type-menu');
+  if (!menu) {
+    navigate('favorites');
+    return;
+  }
+  if (!menu.hidden) {
+    menu.hidden = true;
+    return;
+  }
+  $$('.fav-type-opt', menu).forEach((opt) => {
+    opt.classList.toggle('is-active', opt.dataset.favType === state.favoritesFilter);
+  });
+  menu.hidden = false;
+  const r = anchorEl?.getBoundingClientRect();
+  if (r) {
+    const mw = menu.offsetWidth || 180;
+    const mh = menu.offsetHeight || 130;
+    const left = Math.max(10, Math.min(window.innerWidth - mw - 10, r.left));
+    const preferTop = r.bottom + 8 + mh > window.innerHeight ? r.top - mh - 8 : r.bottom + 8;
+    menu.style.left = `${left}px`;
+    menu.style.top = `${Math.max(10, preferTop)}px`;
+  }
+}
+
 /* ---------------- Global Event Bindings ---------------- */
 function bindGlobalEvents() {
-  $$('.subtab-btn[data-nav], .bottom-nav-item[data-nav], #topbar-settings-btn').forEach((btn) => {
-    btn.addEventListener('click', () => navigate(btn.dataset.nav));
+  $$('.subtab-btn[data-nav], .bottom-nav-item[data-nav], #topbar-history-btn, #topbar-settings-btn').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      if (btn.dataset.nav === 'favorites') {
+        e.stopPropagation();
+        openFavTypeMenu(btn);
+        return;
+      }
+      navigate(btn.dataset.nav);
+    });
   });
+
+  $$('[data-fav-type]').forEach((opt) => {
+    opt.addEventListener('click', (e) => {
+      e.stopPropagation();
+      state.favoritesFilter = opt.dataset.favType || 'live';
+      localStorage.setItem('casatv_fav_filter', state.favoritesFilter);
+      const menu = $('#fav-type-menu');
+      if (menu) menu.hidden = true;
+      navigate('favorites');
+    });
+  });
+
+  $('#vod-detail-close-btn')?.addEventListener('click', closeVodDetail);
+  $$('[data-close-similar-modal]').forEach((el) =>
+    el.addEventListener('click', () => {
+      $('#similar-channels-modal').hidden = true;
+    }),
+  );
 
   $('#btn-open-mix')?.addEventListener('click', () => openMixRegionPicker({ resetSession: true }));
   $('#bottom-nav-mix')?.addEventListener('click', () => openMixRegionPicker({ resetSession: true }));
@@ -8435,10 +9071,13 @@ function bindGlobalEvents() {
         .map((tr, i) => `<button type="button" class="tracks-opt ${hls.subtitleTrack === i ? 'is-active' : ''}" data-sub-idx="${i}">${hls.subtitleTrack === i ? `${SVG_ICONS.check} ` : ''}${esc(tr.name || tr.lang || `Sub ${i + 1}`)}</button>`)
         .join('');
     } else if (nativeSubs.length) {
-      const anyShowing = nativeSubs.some((tr) => tr.mode === 'showing');
-      const offBtn = `<button type="button" class="tracks-opt ${!anyShowing ? 'is-active' : ''}" data-nsub-idx="-1">${!anyShowing ? `${SVG_ICONS.check} ` : ''}${t('Disattivati', 'Off', 'Desactivados')}</button>`;
+      const anyActive = state.selectedSubMode !== 'off' && nativeSubs.some((tr, i) => tr.mode !== 'disabled' || state.selectedSubMode === `native:${i}`);
+      const offBtn = `<button type="button" class="tracks-opt ${!anyActive ? 'is-active' : ''}" data-nsub-idx="-1">${!anyActive ? `${SVG_ICONS.check} ` : ''}${t('Disattivati', 'Off', 'Desactivados')}</button>`;
       subEl.innerHTML = offBtn + nativeSubs
-        .map((tr, i) => `<button type="button" class="tracks-opt ${tr.mode === 'showing' ? 'is-active' : ''}" data-nsub-idx="${i}">${tr.mode === 'showing' ? `${SVG_ICONS.check} ` : ''}${esc(tr.label || tr.language || `Sub ${i + 1}`)}</button>`)
+        .map((tr, i) => {
+          const isAct = state.selectedSubMode !== 'off' && (tr.mode !== 'disabled' || state.selectedSubMode === `native:${i}`);
+          return `<button type="button" class="tracks-opt ${isAct ? 'is-active' : ''}" data-nsub-idx="${i}">${isAct ? `${SVG_ICONS.check} ` : ''}${esc(tr.label || tr.language || `Sub ${i + 1}`)}</button>`;
+        })
         .join('');
     } else {
       subEl.innerHTML = `<button type="button" class="tracks-opt is-active">${SVG_ICONS.check} ${t('Disattivati', 'Off', 'Desactivados')}</button>`;
@@ -8466,16 +9105,20 @@ function bindGlobalEvents() {
     const sBtn = e.target.closest('[data-sub-idx]');
     if (sBtn && state.hls) {
       const idx = Number(sBtn.dataset.subIdx);
+      state.selectedSubMode = idx >= 0 ? `hls:${idx}` : 'off';
       state.hls.subtitleTrack = idx;
-      state.hls.subtitleDisplay = idx >= 0;
+      state.hls.subtitleDisplay = false;
+      renderActiveSubtitlesOverlay();
       renderTracksPopover();
       return;
     }
     const nBtn = e.target.closest('[data-nsub-idx]');
     if (nBtn) {
       const idx = Number(nBtn.dataset.nsubIdx);
+      state.selectedSubMode = idx >= 0 ? `native:${idx}` : 'off';
       const tracks = Array.from($('#preview-video')?.textTracks || []);
-      tracks.forEach((tr, i) => { tr.mode = i === idx ? 'showing' : 'disabled'; });
+      tracks.forEach((tr, i) => { tr.mode = i === idx ? 'hidden' : 'disabled'; });
+      renderActiveSubtitlesOverlay();
       renderTracksPopover();
     }
   });
@@ -8732,13 +9375,19 @@ function bindGlobalEvents() {
         return;
       }
       if (!$('#mix-filters-overlay')?.hidden) closeMixFiltersOverlay();
+      else if (!$('#similar-channels-modal')?.hidden) $('#similar-channels-modal').hidden = true;
+      else if (!$('#vod-detail-page')?.hidden) closeVodDetail();
       else if (!$('#series-modal')?.hidden) closeSeriesModal();
       else if (!$('#mix-modal').hidden) $('#mix-modal').hidden = true;
       else if (!$('#country-modal').hidden) $('#country-modal').hidden = true;
       else if (!$('#server-modal').hidden) $('#server-modal').hidden = true;
       else if (!$('#profile-modal').hidden && state.activeProfile) closeProfileGate();
+      const favMenu = $('#fav-type-menu');
+      if (favMenu && !favMenu.hidden) favMenu.hidden = true;
     }
   });
+
+  window.addEventListener('pagehide', () => stopWatchHistory());
 
   window.addEventListener('keyup', (e) => {
     if (e.key === 'Enter' || e.key === 'Escape') {
@@ -8750,6 +9399,10 @@ function bindGlobalEvents() {
     const ctxMenu = $('#card-context-menu');
     if (ctxMenu && !ctxMenu.contains(e.target)) {
       closeCardContextMenu();
+    }
+    const favMenu = $('#fav-type-menu');
+    if (favMenu && !favMenu.hidden && !favMenu.contains(e.target) && !e.target.closest('[data-nav="favorites"]')) {
+      favMenu.hidden = true;
     }
     const srcPop = $('#player-source-popover');
     if (srcPop && !srcPop.hidden && !e.target.closest('#player-sources-wrap') && !e.target.closest('#player-next-src-btn')) {
@@ -8772,20 +9425,20 @@ function bindGlobalEvents() {
 
   window.addEventListener('hashchange', () => {
     const h = window.location.hash.replace(/^#\/?/, '');
-    const target = h === 'favorites' || h === 'settings' || h === 'vod' ? h : 'channels';
+    const target = h === 'favorites' || h === 'settings' || h === 'vod' || h === 'history' ? h : 'channels';
     if (target !== state.page) navigate(target);
   });
 }
 
 function syncModalScrollLock() {
-  const hasOpenOverlay = $$('.modal, .player-overlay').some((el) => !el.hidden);
+  const hasOpenOverlay = $$('.modal, .player-overlay, .vod-detail-page').some((el) => !el.hidden);
   document.documentElement.classList.toggle('modal-scroll-lock', hasOpenOverlay);
   document.body.classList.toggle('modal-scroll-lock', hasOpenOverlay);
 }
 
 function setupModalScrollContainment() {
   const observer = new MutationObserver(() => syncModalScrollLock());
-  $$('.modal, .player-overlay').forEach((el) => {
+  $$('.modal, .player-overlay, .vod-detail-page').forEach((el) => {
     observer.observe(el, { attributes: true, attributeFilter: ['hidden'] });
   });
   syncModalScrollLock();

@@ -117,6 +117,7 @@ class CasaServerClient {
             positionMs = positionMs,
             durationMs = durationMs,
             upNext = upNext,
+            watched = watched,
             seriesTitle = seriesTitle,
             seasonNumber = seasonNumber,
             episodeNumber = episodeNumber,
@@ -145,6 +146,154 @@ class CasaServerClient {
                     parsed to seasonsMap
                 }
             }.getOrNull()
+        }
+
+    suspend fun fetchVodDetails(
+        baseUrl: String,
+        channelId: String,
+        favoriteUrls: Set<String>,
+    ): Triple<it.casatv.mobile.data.MobileVodDetailResponse, Map<Int, List<MobileChannel>>, List<MobileChannel>>? =
+        withContext(Dispatchers.IO) {
+            val cleanId = channelId.removePrefix("srv_").trim()
+            if (cleanId.isEmpty()) return@withContext null
+            runCatching {
+                val url = "${baseUrl.trimEnd('/')}/api/vod/details/${java.net.URLEncoder.encode(cleanId, "UTF-8")}"
+                val req = Request.Builder().url(url).build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@runCatching null
+                    val body = resp.body?.string() ?: return@runCatching null
+                    val parsed = json.decodeFromString<it.casatv.mobile.data.MobileVodDetailResponse>(body)
+                    val seasonsMap = parsed.seasons.associate { s ->
+                        s.season to s.episodes.filter { it.streamUrl.isNotBlank() }.map { it.toMobileChannel(favoriteUrls) }
+                    }
+                    val rel = parsed.related.filter { it.streamUrl.isNotBlank() }.map { it.toMobileChannel(favoriteUrls) }
+                    Triple(parsed, seasonsMap, rel)
+                }
+            }.getOrNull()
+        }
+
+    suspend fun setVodWatched(baseUrl: String, channelId: String, watched: Boolean): Boolean =
+        withContext(Dispatchers.IO) {
+            val cleanId = channelId.removePrefix("srv_").trim()
+            if (cleanId.isEmpty()) return@withContext false
+            runCatching {
+                val body = buildJsonObject {
+                    put("channelId", cleanId)
+                    put("watched", watched)
+                }.toString().toRequestBody(JSON_MEDIA_TYPE)
+                val req = Request.Builder()
+                    .url("${baseUrl.trimEnd('/')}/api/vod/watched")
+                    .post(body)
+                    .build()
+                executeCall(req) { it.isSuccessful }
+            }.getOrDefault(false)
+        }
+
+    suspend fun fetchSimilarChannels(
+        baseUrl: String,
+        channelId: String,
+        favoriteUrls: Set<String>,
+    ): Pair<String, List<MobileChannel>> =
+        withContext(Dispatchers.IO) {
+            val cleanId = channelId.removePrefix("srv_").trim()
+            if (cleanId.isEmpty()) return@withContext "" to emptyList()
+            runCatching {
+                val url = "${baseUrl.trimEnd('/')}/api/channels/${java.net.URLEncoder.encode(cleanId, "UTF-8")}/similar?limit=120"
+                val req = Request.Builder().url(url).build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@runCatching "" to emptyList()
+                    val body = resp.body?.string() ?: return@runCatching "" to emptyList()
+                    val parsed = json.decodeFromString<it.casatv.mobile.data.MobileSimilarChannelsResponse>(body)
+                    parsed.brand to parsed.items.filter { it.streamUrl.isNotBlank() }.map { it.toMobileChannel(favoriteUrls) }
+                }
+            }.getOrDefault("" to emptyList())
+        }
+
+    suspend fun fetchWatchHistory(baseUrl: String): List<it.casatv.mobile.data.MobileWatchHistoryEntry> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val req = Request.Builder().url("${baseUrl.trimEnd('/')}/api/history?limit=120").build()
+                executeCall(req) { resp ->
+                    if (!resp.isSuccessful) return@executeCall emptyList()
+                    val body = resp.body?.string() ?: return@executeCall emptyList()
+                    json.decodeFromString<it.casatv.mobile.data.MobileWatchHistoryResponse>(body).items
+                }
+            }.getOrDefault(emptyList())
+        }
+
+    suspend fun clearWatchHistory(baseUrl: String): Boolean =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val req = Request.Builder().url("${baseUrl.trimEnd('/')}/api/history").delete().build()
+                executeCall(req) { it.isSuccessful }
+            }.getOrDefault(false)
+        }
+
+    suspend fun fetchChannelById(
+        baseUrl: String,
+        channelId: String,
+        favoriteUrls: Set<String>,
+    ): MobileChannel? = withContext(Dispatchers.IO) {
+        val cleanId = channelId.removePrefix("srv_").trim()
+        if (cleanId.isEmpty()) return@withContext null
+        runCatching {
+            val enc = java.net.URLEncoder.encode(cleanId, "UTF-8").replace("+", "%20")
+            val req = Request.Builder().url("${baseUrl.trimEnd('/')}/api/channels/$enc").build()
+            executeCall(req) { resp ->
+                if (!resp.isSuccessful) return@executeCall null
+                val body = resp.body?.string() ?: return@executeCall null
+                json.decodeFromString<ServerChannelDto>(body).toMobileChannel(favoriteUrls)
+            }
+        }.getOrNull()
+    }
+
+    suspend fun startWatchHistory(baseUrl: String, channelId: String, deviceName: String): Long? =
+        withContext(Dispatchers.IO) {
+            val cleanId = channelId.removePrefix("srv_").trim()
+            if (cleanId.isEmpty()) return@withContext null
+            runCatching {
+                val body = buildJsonObject {
+                    put("channelId", cleanId)
+                    put("deviceName", deviceName)
+                }.toString().toRequestBody(JSON_MEDIA_TYPE)
+                val req = Request.Builder().url("${baseUrl.trimEnd('/')}/api/history/start").post(body).build()
+                executeCall(req) { resp ->
+                    val str = resp.body?.string() ?: return@executeCall null
+                    org.json.JSONObject(str).optLong("historyId", 0L).takeIf { it > 0L }
+                }
+            }.getOrNull()
+        }
+
+    suspend fun heartbeatWatchHistory(baseUrl: String, historyId: Long?, channelId: String, deviceName: String): Long? =
+        withContext(Dispatchers.IO) {
+            val cleanId = channelId.removePrefix("srv_").trim()
+            if (cleanId.isEmpty()) return@withContext historyId
+            runCatching {
+                val body = buildJsonObject {
+                    if (historyId != null && historyId > 0L) put("historyId", historyId)
+                    put("channelId", cleanId)
+                    put("deviceName", deviceName)
+                }.toString().toRequestBody(JSON_MEDIA_TYPE)
+                val req = Request.Builder().url("${baseUrl.trimEnd('/')}/api/history/heartbeat").post(body).build()
+                executeCall(req) { resp ->
+                    val str = resp.body?.string() ?: return@executeCall historyId
+                    org.json.JSONObject(str).optLong("historyId", 0L).takeIf { it > 0L } ?: historyId
+                }
+            }.getOrNull() ?: historyId
+        }
+
+    suspend fun stopWatchHistory(baseUrl: String, historyId: Long?, channelId: String, deviceName: String) =
+        withContext(Dispatchers.IO) {
+            val cleanId = channelId.removePrefix("srv_").trim()
+            runCatching {
+                val body = buildJsonObject {
+                    if (historyId != null && historyId > 0L) put("historyId", historyId)
+                    put("channelId", cleanId)
+                    put("deviceName", deviceName)
+                }.toString().toRequestBody(JSON_MEDIA_TYPE)
+                val req = Request.Builder().url("${baseUrl.trimEnd('/')}/api/history/stop").post(body).build()
+                executeCall(req) { }
+            }
         }
 
     suspend fun fetchVodRelatedNext(

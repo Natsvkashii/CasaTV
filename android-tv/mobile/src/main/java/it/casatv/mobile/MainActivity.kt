@@ -150,6 +150,15 @@ class MainActivity : ComponentActivity() {
                             onDownloadRecording = vm::downloadRecording,
                             onStopRecording = vm::stopLiveRecording,
                             onDeleteRecording = vm::deleteRecording,
+                            onSetFavoritesFilter = vm::setFavoritesFilter,
+                            onSetSubtitleColor = vm::setSubtitleColor,
+                            onSetSubtitleBgAlpha = vm::setSubtitleBgAlpha,
+                            onSetSubtitleSizeScale = vm::setSubtitleSizeScale,
+                            onToggleVodWatched = vm::toggleVodWatched,
+                            onFetchSimilarChannels = vm::fetchSimilarChannelsForMenu,
+                            onLoadWatchHistory = vm::loadWatchHistory,
+                            onClearWatchHistory = vm::clearWatchHistory,
+                            onOpenChannelById = vm::openChannelById,
                         )
                         val active = state.activeChannel
                         if (active != null) {
@@ -183,6 +192,12 @@ class MainActivity : ComponentActivity() {
                                 onReportSourceEvent = { event, url ->
                                     vm.reportChannelSource(active.id, url, event)
                                 },
+                                subColorHex = state.subColorHex,
+                                subBgAlpha = state.subBgAlpha,
+                                subSizeScale = state.subSizeScale,
+                                onStartHistory = vm::startWatchHistory,
+                                onHeartbeatHistory = vm::heartbeatWatchHistory,
+                                onStopHistory = vm::stopWatchHistory,
                                 onBack = { vm.closePlayer() },
                             )
                         }

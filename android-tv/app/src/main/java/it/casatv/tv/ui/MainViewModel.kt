@@ -280,6 +280,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _activeSeriesDetail = MutableStateFlow<it.casatv.tv.data.SeriesDetailResponse?>(null)
     val activeSeriesDetail: StateFlow<it.casatv.tv.data.SeriesDetailResponse?> = _activeSeriesDetail.asStateFlow()
 
+    private val _activeVodDetail = MutableStateFlow<it.casatv.tv.data.VodDetailResponse?>(null)
+    val activeVodDetail: StateFlow<it.casatv.tv.data.VodDetailResponse?> = _activeVodDetail.asStateFlow()
+
     private val _seriesDetailLoading = MutableStateFlow(false)
     val seriesDetailLoading: StateFlow<Boolean> = _seriesDetailLoading.asStateFlow()
 
@@ -289,6 +292,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setSelectedTvSubTab(tab: TvSubTab) {
         _selectedTvSubTab.value = tab
     }
+
+    private val _favoritesFilter = MutableStateFlow(prefs.getString(KEY_FAVORITES_FILTER, "live") ?: "live")
+    val favoritesFilter: StateFlow<String> = _favoritesFilter.asStateFlow()
+
+    fun setFavoritesFilter(filter: String) {
+        val norm = when (filter.lowercase()) {
+            "series", "movie" -> filter.lowercase()
+            else -> "live"
+        }
+        _favoritesFilter.value = norm
+        prefs.edit().putString(KEY_FAVORITES_FILTER, norm).apply()
+    }
+
+    private val _watchHistory = MutableStateFlow<List<it.casatv.tv.data.WatchHistoryEntry>>(emptyList())
+    val watchHistory: StateFlow<List<it.casatv.tv.data.WatchHistoryEntry>> = _watchHistory.asStateFlow()
+
+    private val _watchHistoryLoading = MutableStateFlow(false)
+    val watchHistoryLoading: StateFlow<Boolean> = _watchHistoryLoading.asStateFlow()
+
+    private var activeHistoryId: Long? = null
+    private var activeHistoryChannelId: String? = null
 
     private val _recordings = MutableStateFlow<List<RecordingDto>>(emptyList())
     val recordings: StateFlow<List<RecordingDto>> = _recordings.asStateFlow()
@@ -550,6 +574,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         prefs.edit().putString(KEY_THEME_MODE, normalized).apply()
     }
 
+    private val _subColorHex = MutableStateFlow(prefs.getString(KEY_SUB_COLOR, "#FFFFFF") ?: "#FFFFFF")
+    val subColorHex: StateFlow<String> = _subColorHex.asStateFlow()
+
+    private val _subBgAlpha = MutableStateFlow(prefs.getFloat(KEY_SUB_BG_ALPHA, 0.7f).coerceIn(0f, 1f))
+    val subBgAlpha: StateFlow<Float> = _subBgAlpha.asStateFlow()
+
+    private val _subSizeScale = MutableStateFlow(prefs.getFloat(KEY_SUB_SIZE_SCALE, 1f).coerceIn(0.75f, 1.75f))
+    val subSizeScale: StateFlow<Float> = _subSizeScale.asStateFlow()
+
+    fun setSubtitleColor(hex: String) {
+        _subColorHex.value = hex
+        prefs.edit().putString(KEY_SUB_COLOR, hex).apply()
+    }
+
+    fun setSubtitleBgAlpha(alpha: Float) {
+        val bounded = alpha.coerceIn(0f, 1f)
+        _subBgAlpha.value = bounded
+        prefs.edit().putFloat(KEY_SUB_BG_ALPHA, bounded).apply()
+    }
+
+    fun setSubtitleSizeScale(scale: Float) {
+        val bounded = scale.coerceIn(0.75f, 1.75f)
+        _subSizeScale.value = bounded
+        prefs.edit().putFloat(KEY_SUB_SIZE_SCALE, bounded).apply()
+    }
+
     private val _timeshiftMaxHours = MutableStateFlow(
         prefs.getInt(KEY_TIMESHIFT_MAX_HOURS, 2).coerceIn(1, 12),
     )
@@ -770,6 +820,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val serverConfig = api.config(normalized)
                 applyServerConfig(serverConfig)
                 _serverUrl.value = normalized
+                it.casatv.tv.ui.components.AvatarServerConfig.serverBaseUrl = normalized
                 _isServerDisconnected.value = false
                 serverConnectedLive = true
                 prefs.edit().putString(KEY_SERVER_URL, normalized).apply()
@@ -821,6 +872,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val country = selected?.let { preferredTvCountry(it) }.orEmpty()
                     _tvCountry.value = country
                     _serverUrl.value = normalized
+                it.casatv.tv.ui.components.AvatarServerConfig.serverBaseUrl = normalized
                     _isServerDisconnected.value = true
                     serverConnectedLive = false
                     api.useProfile(selected?.id ?: previousProfileId)
@@ -893,6 +945,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         ?: offlineCache.cachedData.activeProfileId
                     api.useProfile(targetProfileId)
                     _serverUrl.value = reconnectedUrl
+                    it.casatv.tv.ui.components.AvatarServerConfig.serverBaseUrl = reconnectedUrl
                     prefs.edit().putString(KEY_SERVER_URL, reconnectedUrl).apply()
                     serverConnectedLive = true
                     _isServerDisconnected.value = false
@@ -1564,6 +1617,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun toggleLiveRecordingAsync(
+        channel: Channel,
+        streamUrl: String,
+        activeRec: RecordingDto?,
+        onComplete: (Result<Pair<Boolean, RecordingDto>>) -> Unit,
+    ) {
+        viewModelScope.launch {
+            if (activeRec != null && activeRec.channelId == channel.id && activeRec.status == "recording") {
+                val res = stopLiveRecording(activeRec.id).map { false to it }
+                onComplete(res)
+            } else {
+                val res = startLiveRecording(channel, streamUrl).map { true to it }
+                onComplete(res)
+            }
+        }
+    }
+
     suspend fun startLiveRecording(channel: Channel, streamUrl: String): Result<RecordingDto> {
         val srv = _serverUrl.value ?: return Result.failure(IllegalStateException("Server non connesso"))
         api.use(srv)
@@ -1648,13 +1718,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun openVodItem(channel: Channel, contextQueue: List<Channel> = emptyList()) {
         _lastPlayedChannelId.value = channel.id
         _lastVodFocusId.value = channel.id
-        if (channel.contentType == "series") {
+        val srv = _serverUrl.value
+        if (channel.isVodContent && !srv.isNullOrBlank()) {
+            api.use(srv)
             viewModelScope.launch {
                 _seriesDetailLoading.value = true
-                val detail = runCatching { api.vodSeriesDetail(channel.id) }.getOrNull()
+                val detail = runCatching { api.vodDetails(channel.id) }.getOrNull()
                 _seriesDetailLoading.value = false
-                if (detail != null && detail.seasons.any { it.episodes.isNotEmpty() }) {
-                    _activeSeriesDetail.value = detail
+                if (detail != null) {
+                    _activeVodDetail.value = detail
+                } else if (channel.contentType == "series") {
+                    val legacy = runCatching { api.vodSeriesDetail(channel.id) }.getOrNull()
+                    if (legacy != null && legacy.seasons.any { it.episodes.isNotEmpty() }) {
+                        _activeSeriesDetail.value = legacy
+                    } else {
+                        startPlayback(channel, contextQueue.ifEmpty { listOf(channel) })
+                    }
                 } else {
                     startPlayback(channel, contextQueue.ifEmpty { listOf(channel) })
                 }
@@ -1664,8 +1743,118 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun closeVodDetail() {
+        _activeVodDetail.value = null
+        _activeSeriesDetail.value = null
+    }
+
     fun closeSeriesDetail() {
         _activeSeriesDetail.value = null
+        _activeVodDetail.value = null
+    }
+
+    fun toggleVodWatchedAsync(channelId: String, watched: Boolean) {
+        val srv = _serverUrl.value ?: return
+        api.use(srv)
+        viewModelScope.launch {
+            runCatching { api.setVodWatched(channelId, watched) }
+                .onSuccess {
+                    _activeVodDetail.value = _activeVodDetail.value?.let { cur ->
+                        val updatedItem = if (cur.item.id == channelId) cur.item.copy(watched = watched) else cur.item
+                        val updatedSeasons = cur.seasons.map { s ->
+                            s.copy(episodes = s.episodes.map { ep -> if (ep.id == channelId) ep.copy(watched = watched) else ep })
+                        }
+                        val overallWatched = if (cur.item.id == channelId) watched else cur.watched
+                        cur.copy(item = updatedItem, watched = overallWatched, seasons = updatedSeasons)
+                    }
+                    _vodItems.value = _vodItems.value.map { if (it.id == channelId) it.copy(watched = watched) else it }
+                    _favorites.value = _favorites.value.map { if (it.id == channelId) it.copy(watched = watched) else it }
+                    showMessage(if (watched) "Segnato come visto" else "Segnato come non visto")
+                }
+                .onFailure { err -> showMessage(err.message ?: "Errore") }
+        }
+    }
+
+    suspend fun fetchSimilarChannels(channelId: String): it.casatv.tv.data.SimilarChannelsResponse {
+        val srv = _serverUrl.value ?: return it.casatv.tv.data.SimilarChannelsResponse()
+        api.use(srv)
+        return runCatching { api.similarChannels(channelId, 120) }
+            .getOrDefault(it.casatv.tv.data.SimilarChannelsResponse())
+    }
+
+    fun loadWatchHistory(showLoading: Boolean = true) {
+        val srv = _serverUrl.value ?: return
+        api.use(srv)
+        viewModelScope.launch {
+            if (showLoading) _watchHistoryLoading.value = true
+            runCatching { api.getWatchHistory(120) }
+                .onSuccess { _watchHistory.value = it.items }
+            _watchHistoryLoading.value = false
+        }
+    }
+
+    fun clearWatchHistory() {
+        val srv = _serverUrl.value ?: return
+        api.use(srv)
+        viewModelScope.launch {
+            runCatching { api.clearWatchHistory() }
+                .onSuccess {
+                    _watchHistory.value = emptyList()
+                    showMessage("Cronologia cancellata")
+                }
+        }
+    }
+
+    fun startWatchHistoryAsync(channelId: String) {
+        if (channelId.isBlank() || channelId.startsWith("rec_")) return
+        val srv = _serverUrl.value ?: return
+        api.use(srv)
+        val prevHid = activeHistoryId
+        val prevCid = activeHistoryChannelId
+        viewModelScope.launch {
+            if (prevHid != null && prevCid != null) {
+                runCatching { api.stopWatchHistory(prevHid, prevCid) }
+            }
+            activeHistoryId = runCatching { api.startWatchHistory(channelId) }.getOrNull()
+            activeHistoryChannelId = channelId
+        }
+    }
+
+    fun heartbeatWatchHistoryAsync(channelId: String) {
+        if (channelId.isBlank() || channelId.startsWith("rec_")) return
+        val srv = _serverUrl.value ?: return
+        api.use(srv)
+        viewModelScope.launch {
+            val hid = runCatching { api.heartbeatWatchHistory(activeHistoryId, channelId) }.getOrNull()
+            if (hid != null) activeHistoryId = hid
+            activeHistoryChannelId = channelId
+        }
+    }
+
+    fun stopWatchHistoryAsync(channelId: String? = null) {
+        val hid = activeHistoryId
+        val cid = channelId ?: activeHistoryChannelId
+        activeHistoryId = null
+        activeHistoryChannelId = null
+        if (hid == null && cid.isNullOrBlank()) return
+        val srv = _serverUrl.value ?: return
+        api.use(srv)
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            runCatching { api.stopWatchHistory(hid, cid.orEmpty()) }
+        }
+    }
+
+    fun openChannelById(itemId: String, onDone: () -> Unit = {}) {
+        val srv = _serverUrl.value ?: return
+        api.use(srv)
+        viewModelScope.launch {
+            val ch = runCatching { api.channel(itemId) }.getOrNull()
+            if (ch != null) {
+                onDone()
+                if (ch.isVodContent) openVodItem(ch, listOf(ch))
+                else startPlayback(ch, listOf(ch))
+            }
+        }
     }
 
     fun ensureTvLoaded() {
@@ -3606,12 +3795,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_TIMESHIFT_MAX_HOURS = "timeshift_max_hours"
         private const val KEY_SERVER_RELAY_ENABLED = "server_relay_enabled"
+        private const val KEY_FAVORITES_FILTER = "favorites_filter"
+        private const val KEY_SUB_COLOR = "sub_color"
+        private const val KEY_SUB_BG_ALPHA = "sub_bg_alpha"
+        private const val KEY_SUB_SIZE_SCALE = "sub_size_scale"
 
-        private val DEFAULT_AVATARS = listOf(
-            "blue", "emerald", "cyan", "amber", "violet",
-            "rose", "indigo", "slate", "teal", "orange",
-            "sky", "lime",
-        )
+        private val DEFAULT_AVATARS = (1..30).map { "avatar_%02d".format(it) }
         private val DEFAULT_LANGUAGES = listOf(
             ProfileLanguage("it", "Italiano"),
             ProfileLanguage("en", "English"),

@@ -927,6 +927,12 @@ class ServerDatabase private constructor(context: Context) :
         )
         ensureColumn(
             db,
+            "profile_library",
+            "watched",
+            "ALTER TABLE profile_library ADD COLUMN watched INTEGER NOT NULL DEFAULT 0",
+        )
+        ensureColumn(
+            db,
             "channels",
             "playlist_id",
             "ALTER TABLE channels ADD COLUMN playlist_id TEXT NOT NULL DEFAULT 'default'",
@@ -1207,6 +1213,33 @@ class ServerDatabase private constructor(context: Context) :
                 norm_title TEXT PRIMARY KEY,
                 poster_url TEXT NOT NULL,
                 checked_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS watch_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                profile_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                channel_name TEXT NOT NULL,
+                content_type TEXT NOT NULL DEFAULT 'live',
+                country TEXT NOT NULL DEFAULT '',
+                logo TEXT NOT NULL DEFAULT '',
+                started_at INTEGER NOT NULL,
+                ended_at INTEGER NOT NULL,
+                duration_sec INTEGER NOT NULL DEFAULT 0,
+                device_name TEXT NOT NULL DEFAULT ''
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_watch_history_prof_time ON watch_history(profile_id, started_at DESC, id DESC)")
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS vod_metadata_cache (
+                cache_key TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
             )
             """.trimIndent(),
         )
@@ -3521,14 +3554,15 @@ class ServerDatabase private constructor(context: Context) :
             try {
                 writableDatabase.execSQL(
                     """
-                    INSERT INTO profile_library(profile_id, item_id, favorite, last_played_at, watch_count, position_ms, duration_ms)
-                    VALUES (?, ?, 0, ?, 1, ?, ?)
+                    INSERT INTO profile_library(profile_id, item_id, favorite, last_played_at, watch_count, position_ms, duration_ms, watched)
+                    VALUES (?, ?, 0, ?, 1, ?, ?, ?)
                     ON CONFLICT(profile_id, item_id)
                     DO UPDATE SET last_played_at = excluded.last_played_at,
                                   position_ms = excluded.position_ms,
-                                  duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE profile_library.duration_ms END
+                                  duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE profile_library.duration_ms END,
+                                  watched = CASE WHEN excluded.watched = 1 THEN 1 ELSE COALESCE(profile_library.watched, 0) END
                     """.trimIndent(),
-                    arrayOf(profileId, itemId, nowSec, normalizedPos, normalizedDur),
+                    arrayOf(profileId, itemId, nowSec, normalizedPos, normalizedDur, if (isCompleted) 1 else 0),
                 )
                 if (staleSeriesEpisodeIds.isNotEmpty()) {
                     staleSeriesEpisodeIds.chunked(300).forEach { chunk ->
@@ -6589,6 +6623,315 @@ class ServerDatabase private constructor(context: Context) :
         )
     }
 
+    /* ------------------------------------------------------------------ */
+    /* Watch History, Watched State, Metadata Cache & Cross-Country Match  */
+    /* ------------------------------------------------------------------ */
+
+    fun setItemWatched(profileId: String, itemId: String, watched: Boolean) {
+        val nowSec = System.currentTimeMillis() / 1000
+        synchronized(writeLock) {
+            writableDatabase.execSQL(
+                """
+                INSERT INTO profile_library(profile_id, item_id, favorite, last_played_at, watch_count, position_ms, duration_ms, watched)
+                VALUES (?, ?, 0, ?, ?, 0, 0, ?)
+                ON CONFLICT(profile_id, item_id)
+                DO UPDATE SET watched = excluded.watched,
+                              position_ms = CASE WHEN excluded.watched = 1 AND profile_library.position_ms > 1 THEN 0 ELSE profile_library.position_ms END
+                """.trimIndent(),
+                arrayOf(profileId, itemId, if (watched) nowSec else 0L, if (watched) 1 else 0, if (watched) 1 else 0),
+            )
+        }
+    }
+
+    fun getWatchedIds(profileId: String, itemIds: Collection<String>): Set<String> {
+        if (itemIds.isEmpty()) return emptySet()
+        val result = HashSet<String>(itemIds.size)
+        val db = readableDatabase
+        itemIds.distinct().chunked(400).forEach { chunk ->
+            val ph = chunk.joinToString(",") { "?" }
+            val args = (listOf(profileId) + chunk).toTypedArray()
+            db.rawQuery(
+                """
+                SELECT item_id FROM profile_library
+                WHERE profile_id = ?
+                  AND (COALESCE(watched, 0) = 1 OR (duration_ms > 0 AND position_ms >= (duration_ms * 92) / 100))
+                  AND item_id IN ($ph)
+                """.trimIndent(),
+                args,
+            ).use { c ->
+                while (c.moveToNext()) result += c.getString(0)
+            }
+        }
+        return result
+    }
+
+    fun getVodMetadataCache(cacheKey: String): Pair<String, Long>? {
+        return runCatching {
+            readableDatabase.rawQuery(
+                "SELECT payload_json, updated_at FROM vod_metadata_cache WHERE cache_key = ? LIMIT 1",
+                arrayOf(cacheKey),
+            ).use { c ->
+                if (c.moveToFirst()) c.getString(0) to c.getLong(1) else null
+            }
+        }.getOrNull()
+    }
+
+    fun putVodMetadataCache(cacheKey: String, payloadJson: String, updatedAt: Long = System.currentTimeMillis()) {
+        synchronized(writeLock) {
+            runCatching {
+                writableDatabase.execSQL(
+                    "INSERT OR REPLACE INTO vod_metadata_cache(cache_key, payload_json, updated_at) VALUES (?, ?, ?)",
+                    arrayOf(cacheKey, payloadJson, updatedAt),
+                )
+            }
+        }
+    }
+
+    fun startOrUpdateWatchHistory(
+        profileId: String,
+        itemId: String,
+        historyId: Long?,
+        deviceName: String,
+        atSec: Long = System.currentTimeMillis() / 1000,
+    ): Long {
+        val cleanDevice = deviceName.trim().take(80)
+        synchronized(writeLock) {
+            val db = writableDatabase
+            if (historyId != null && historyId > 0L) {
+                var startedAt = -1L
+                db.rawQuery(
+                    "SELECT started_at FROM watch_history WHERE id = ? AND profile_id = ? LIMIT 1",
+                    arrayOf(historyId.toString(), profileId),
+                ).use { c ->
+                    if (c.moveToFirst()) startedAt = c.getLong(0)
+                }
+                if (startedAt > 0L) {
+                    val endSec = maxOf(startedAt, atSec)
+                    val dur = (endSec - startedAt).coerceAtLeast(0L)
+                    db.execSQL(
+                        "UPDATE watch_history SET ended_at = ?, duration_sec = ? WHERE id = ? AND profile_id = ?",
+                        arrayOf(endSec, dur, historyId, profileId),
+                    )
+                    return historyId
+                }
+            }
+            // Coalesce rapid reconnects on the same channel + device within 60 seconds
+            var recentId = -1L
+            var recentStart = 0L
+            db.rawQuery(
+                """
+                SELECT id, started_at, ended_at FROM watch_history
+                WHERE profile_id = ? AND item_id = ? AND device_name = ?
+                ORDER BY id DESC LIMIT 1
+                """.trimIndent(),
+                arrayOf(profileId, itemId, cleanDevice),
+            ).use { c ->
+                if (c.moveToFirst()) {
+                    val lastEnd = c.getLong(2)
+                    if (atSec - lastEnd <= 60L) {
+                        recentId = c.getLong(0)
+                        recentStart = c.getLong(1)
+                    }
+                }
+            }
+            if (recentId > 0L) {
+                val endSec = maxOf(recentStart, atSec)
+                val dur = (endSec - recentStart).coerceAtLeast(0L)
+                db.execSQL(
+                    "UPDATE watch_history SET ended_at = ?, duration_sec = ? WHERE id = ?",
+                    arrayOf(endSec, dur, recentId),
+                )
+                return recentId
+            }
+
+            val ch = getChannel(itemId)
+            val name = ch?.name ?: itemId
+            val contentType = ch?.contentType ?: "live"
+            val country = ch?.country ?: ""
+            val logo = ch?.logo.orEmpty()
+            val stmt = db.compileStatement(
+                """
+                INSERT INTO watch_history(profile_id, item_id, channel_name, content_type, country, logo, started_at, ended_at, duration_sec, device_name)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                """.trimIndent(),
+            )
+            stmt.bindString(1, profileId)
+            stmt.bindString(2, itemId)
+            stmt.bindString(3, name)
+            stmt.bindString(4, contentType)
+            stmt.bindString(5, country)
+            stmt.bindString(6, logo)
+            stmt.bindLong(7, atSec)
+            stmt.bindLong(8, atSec)
+            stmt.bindString(9, cleanDevice)
+            val rowId = stmt.executeInsert()
+            // Keep at most 1500 rows per profile
+            runCatching {
+                db.execSQL(
+                    """
+                    DELETE FROM watch_history
+                    WHERE profile_id = ? AND id NOT IN (
+                        SELECT id FROM watch_history WHERE profile_id = ? ORDER BY started_at DESC, id DESC LIMIT 1500
+                    )
+                    """.trimIndent(),
+                    arrayOf(profileId, profileId),
+                )
+            }
+            return rowId
+        }
+    }
+
+    fun finishWatchHistory(
+        profileId: String,
+        historyId: Long?,
+        itemId: String? = null,
+        deviceName: String = "",
+        atSec: Long = System.currentTimeMillis() / 1000,
+    ) {
+        synchronized(writeLock) {
+            val db = writableDatabase
+            val targetId = if (historyId != null && historyId > 0L) {
+                historyId
+            } else if (!itemId.isNullOrBlank()) {
+                db.rawQuery(
+                    "SELECT id FROM watch_history WHERE profile_id = ? AND item_id = ? AND (? = '' OR device_name = ?) ORDER BY id DESC LIMIT 1",
+                    arrayOf(profileId, itemId, deviceName.trim(), deviceName.trim()),
+                ).use { if (it.moveToFirst()) it.getLong(0) else -1L }
+            } else {
+                -1L
+            }
+            if (targetId <= 0L) return
+            var startedAt = -1L
+            db.rawQuery(
+                "SELECT started_at FROM watch_history WHERE id = ? AND profile_id = ? LIMIT 1",
+                arrayOf(targetId.toString(), profileId),
+            ).use { if (it.moveToFirst()) startedAt = it.getLong(0) }
+            if (startedAt > 0L) {
+                val endSec = maxOf(startedAt, atSec)
+                val dur = (endSec - startedAt).coerceAtLeast(0L)
+                db.execSQL(
+                    "UPDATE watch_history SET ended_at = ?, duration_sec = ? WHERE id = ? AND profile_id = ?",
+                    arrayOf(endSec, dur, targetId, profileId),
+                )
+            }
+        }
+    }
+
+    fun listWatchHistory(profileId: String, limit: Int = 100, offset: Int = 0): Pair<List<WatchHistoryRow>, Int> {
+        val db = readableDatabase
+        val total = db.rawQuery(
+            "SELECT COUNT(*) FROM watch_history WHERE profile_id = ?",
+            arrayOf(profileId),
+        ).use { if (it.moveToFirst()) it.getInt(0) else 0 }
+        val rows = db.rawQuery(
+            """
+            SELECT id, profile_id, item_id, channel_name, content_type, country, logo, started_at, ended_at, duration_sec, device_name
+            FROM watch_history
+            WHERE profile_id = ?
+            ORDER BY started_at DESC, id DESC
+            LIMIT ? OFFSET ?
+            """.trimIndent(),
+            arrayOf(profileId, limit.toString(), offset.toString()),
+        ).use { c ->
+            buildList {
+                while (c.moveToNext()) {
+                    add(
+                        WatchHistoryRow(
+                            id = c.getLong(0),
+                            profileId = c.getString(1).orEmpty(),
+                            itemId = c.getString(2).orEmpty(),
+                            channelName = c.getString(3).orEmpty(),
+                            contentType = c.getString(4).orEmpty().ifBlank { "live" },
+                            country = c.getString(5).orEmpty(),
+                            logo = c.getString(6).orEmpty(),
+                            startedAt = c.getLong(7),
+                            endedAt = c.getLong(8),
+                            durationSec = c.getLong(9),
+                            deviceName = c.getString(10).orEmpty(),
+                        ),
+                    )
+                }
+            }
+        }
+        return rows to total
+    }
+
+    fun clearWatchHistory(profileId: String) {
+        synchronized(writeLock) {
+            writableDatabase.delete("watch_history", "profile_id = ?", arrayOf(profileId))
+        }
+    }
+
+    fun extractCoreChannelBrand(rawName: String): String {
+        var s = rawName.trim()
+        for (i in 0 until 3) {
+            val stripped = SIMILAR_LEADING_TAG_RE.replaceFirst(s, "").trim()
+            if (stripped == s || stripped.isBlank()) break
+            s = stripped
+        }
+        s = LIVE_BRACKET_RE.replace(s, " ")
+        s = LIVE_SYMBOL_RE.replace(s, " ")
+        s = s.replace("Ⓖ", " ").replace("Ⓥ", " ")
+        s = LIVE_QUALITY_TOKEN_RE.replace(s, " ")
+        s = LIVE_PUNCT_RE.replace(s, " ")
+        s = LIVE_SPACE_RE.replace(s, " ").trim().trim('-', ':', '|', '/')
+        // Strip trailing country words/codes only when preceded by at least one brand word
+        val trailingCountryRe = Regex(
+            """^(.{2,}?)\s+(?:usa|us|uk|gb|ita|italy|italia|esp|es|spain|spagna|fra|fr|france|francia|de|ger|germany|germania|jp|jpn|japan|giappone|br|bra|brazil|brasile|pt|portugal|portogallo|mx|mexico|messico|ar|argentina|latam|pl|poland|polonia|tr|turkey|turchia|nl|netherlands|be|belgium|ch|swiss|at|austria|ca|canada|au|australia|ro|romania|gr|greece|ru|russia|ar|arabic|in|india|kr|korea)\s*$""",
+            RegexOption.IGNORE_CASE,
+        )
+        for (i in 0 until 2) {
+            val m = trailingCountryRe.matchEntire(s) ?: break
+            val candidate = m.groupValues[1].trim()
+            if (candidate.length >= 2) s = candidate
+        }
+        return LIVE_SPACE_RE.replace(s, " ").trim()
+    }
+
+    fun findSimilarChannelsAcrossCountries(channel: IptvChannel, limit: Int = 120): Pair<String, List<IptvChannel>> {
+        val brand = extractCoreChannelBrand(channel.name)
+        if (brand.length < 2) return brand to emptyList()
+        val db = readableDatabase
+        val enabledWhere = enabledChannelWhere()
+        val liveWhere = contentTypeClause("live") ?: "1 = 1"
+        val escaped = escapeSqlLikeLiteral(brand)
+        val rawMatches = db.rawQuery(
+            """
+            SELECT c.* FROM channels c
+            WHERE $liveWhere AND $enabledWhere
+              AND c.name LIKE ? ESCAPE '\'
+            LIMIT 600
+            """.trimIndent(),
+            arrayOf("%$escaped%"),
+        ).use { it.mapAll(::readChannel) }
+
+        val brandKey = brand.lowercase(Locale.ROOT).replace(Regex("[^\\p{L}\\p{N}]"), "")
+        val wholeWordRe = Regex("""(?:^|\b)${Regex.escape(brand)}(?:\b|$)""", RegexOption.IGNORE_CASE)
+        val filtered = rawMatches.filter { cand ->
+            val candBrand = extractCoreChannelBrand(cand.name)
+            val candKey = candBrand.lowercase(Locale.ROOT).replace(Regex("[^\\p{L}\\p{N}]"), "")
+            candKey == brandKey || (brand.length >= 3 && wholeWordRe.containsMatchIn(candBrand))
+        }
+        // Group best representative per (country, normalizedName)
+        val dedup = LinkedHashMap<String, IptvChannel>(filtered.size)
+        for (cand in filtered) {
+            val k = "${cand.country.uppercase(Locale.ROOT)}|${normalizeAlternativeName(cand.name)}"
+            val prev = dedup[k]
+            if (prev == null || alternativeReliabilityScore(cand, "") < alternativeReliabilityScore(prev, "")) {
+                dedup[k] = cand
+            }
+        }
+        val sorted = dedup.values
+            .sortedWith(
+                compareBy<IptvChannel> { it.id != channel.id }
+                    .thenBy { it.country.isBlank() }
+                    .thenBy { it.country.uppercase(Locale.ROOT) }
+                    .thenBy { it.name.lowercase(Locale.ROOT) },
+            )
+            .take(limit)
+        return brand to sorted
+    }
+
     companion object {
         val VALID_ISO_SET = Locale.getISOCountries().toHashSet()
         private val XTREAM_MIRROR_KEY_RE = Regex(
@@ -6597,6 +6940,7 @@ class ServerDatabase private constructor(context: Context) :
         )
         private const val LIVE_CANON_VERSION = "v1"
         private val LIVE_LEADING_TAG_RE = Regex("""^(?:\[([^\]]{2,10})]|\(([^)]{2,10})\)|([A-Za-z0-9]{2,8}(?:-[A-Za-z0-9]{2,4})?))\s*[:|/]\s*""")
+        private val SIMILAR_LEADING_TAG_RE = Regex("""^(?:\[[^\]]{1,12}\]|\([^)]{1,12}\)|[A-Za-z0-9]{2,6}\s*[:|\-]|\d{1,4}\s*[:|\-])\s*""")
         private val LIVE_BRACKET_RE = Regex("""\([^)]*\)|\[[^\]]*]""")
         private val LIVE_SYMBOL_RE = Regex("""[✦★☆◈◆●•]+""")
         private val LIVE_QUALITY_TOKEN_RE = Regex("""\b(?:uhd|4k|fhd|hd|sd|hevc|h265|h264|vip|raw|backup|bk|50fps|60fps|aac|mp4|opt|opc|alt)\b""", RegexOption.IGNORE_CASE)

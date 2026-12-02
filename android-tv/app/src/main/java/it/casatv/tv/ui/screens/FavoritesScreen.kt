@@ -52,43 +52,29 @@ fun FavoritesScreen(
     onBrowse: () -> Unit,
 ) {
     val favorites by vm.favorites.collectAsStateWithLifecycle()
+    val favFilter by vm.favoritesFilter.collectAsStateWithLifecycle()
     val loading by vm.favoritesLoading.collectAsStateWithLifecycle()
     val error by vm.favoritesError.collectAsStateWithLifecycle()
     val lastPlayedId by vm.lastPlayedChannelId.collectAsStateWithLifecycle()
     val lastVodFocusId by vm.lastVodFocusId.collectAsStateWithLifecycle()
     val strings = LocalAppStrings.current
     val focusTargetId = lastPlayedId ?: lastVodFocusId
-    val liveFavorites = remember(favorites) { favorites.filter { !it.isVodContent } }
-    val movieFavorites = remember(favorites) {
-        favorites.filter { it.contentType == "movie" || (it.isVodContent && it.contentType != "series") }
+    val filteredFavorites = remember(favorites, favFilter) {
+        when (favFilter) {
+            "series" -> favorites.filter { it.contentType == "series" }
+            "movie" -> favorites.filter { it.contentType == "movie" || (it.isVodContent && it.contentType != "series") }
+            else -> favorites.filter { !it.isVodContent }
+        }
     }
-    val seriesFavorites = remember(favorites) { favorites.filter { it.contentType == "series" } }
-    val firstSectionItemId = remember(liveFavorites, movieFavorites, seriesFavorites) {
-        liveFavorites.firstOrNull()?.id ?: movieFavorites.firstOrNull()?.id ?: seriesFavorites.firstOrNull()?.id
-    }
-    val effectiveFocusId = remember(favorites, focusTargetId, firstSectionItemId) {
-        if (!focusTargetId.isNullOrBlank() && favorites.any { it.id == focusTargetId }) {
+    val effectiveFocusId = remember(filteredFavorites, focusTargetId) {
+        if (!focusTargetId.isNullOrBlank() && filteredFavorites.any { it.id == focusTargetId }) {
             focusTargetId
         } else {
-            firstSectionItemId
+            filteredFavorites.firstOrNull()?.id
         }
     }
-    val targetIndex = remember(liveFavorites, movieFavorites, seriesFavorites, effectiveFocusId) {
-        if (effectiveFocusId.isNullOrBlank()) {
-            -1
-        } else {
-            val livePos = liveFavorites.indexOfFirst { it.id == effectiveFocusId }
-            val moviePos = movieFavorites.indexOfFirst { it.id == effectiveFocusId }
-            val seriesPos = seriesFavorites.indexOfFirst { it.id == effectiveFocusId }
-            val liveSectionItems = if (liveFavorites.isNotEmpty()) 1 + liveFavorites.size else 0
-            val movieSectionItems = if (movieFavorites.isNotEmpty()) 1 + movieFavorites.size else 0
-            when {
-                livePos >= 0 -> 1 + livePos
-                moviePos >= 0 -> liveSectionItems + 1 + moviePos
-                seriesPos >= 0 -> liveSectionItems + movieSectionItems + 1 + seriesPos
-                else -> -1
-            }
-        }
+    val targetIndex = remember(filteredFavorites, effectiveFocusId) {
+        if (effectiveFocusId.isNullOrBlank()) -1 else filteredFavorites.indexOfFirst { it.id == effectiveFocusId }
     }
     val gridState = rememberLazyGridState(
         initialFirstVisibleItemIndex = vm.favoritesScrollIndex,
@@ -110,9 +96,9 @@ fun FavoritesScreen(
             }
     }
 
-    LaunchedEffect(favorites.isNotEmpty(), targetIndex) {
-        if (favorites.isNotEmpty()) {
-            val focusIdx = if (targetIndex >= 0) targetIndex else 1
+    LaunchedEffect(filteredFavorites.isNotEmpty(), targetIndex, favFilter) {
+        if (filteredFavorites.isNotEmpty()) {
+            val focusIdx = if (targetIndex >= 0) targetIndex else 0
             delay(40)
             val isVisible = gridState.layoutInfo.visibleItemsInfo.any { it.index == focusIdx }
             if (!isVisible && targetIndex >= 0) runCatching { gridState.scrollToItem(focusIdx) }
@@ -130,56 +116,7 @@ fun FavoritesScreen(
             .fillMaxSize()
             .padding(horizontal = 32.dp),
     ) {
-        Spacer(Modifier.height(16.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = strings.t("Preferiti", "Favorites", "Favoritos"),
-                    color = CasaText,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-                if (favorites.isNotEmpty()) {
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        text = "·  ${favorites.size} ${if (favorites.size == 1) strings.t("preferito", "favorite", "favorito") else strings.t("preferiti", "favorites", "favoritos")}",
-                        color = CasaMuted,
-                        fontSize = 14.sp,
-                    )
-                }
-            }
-
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = strings.t("TIENI OK / MENU", "HOLD OK / MENU", "MANTÉN OK / MENU"),
-                    color = CasaGreen,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.sp,
-                )
-                Spacer(Modifier.width(7.dp))
-                Text(
-                    text = strings.t(
-                        "apre le opzioni del canale",
-                        "opens channel options",
-                        "abre las opciones del canal",
-                    ),
-                    color = CasaDim,
-                    fontSize = 11.sp,
-                )
-                Spacer(Modifier.width(14.dp))
-                TvButton(
-                    text = strings.t("Sfoglia i canali", "Browse channels", "Explorar canales"),
-                    onClick = onBrowse,
-                    primary = false,
-                )
-            }
-        }
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(8.dp))
 
         when {
             loading && favorites.isEmpty() -> LoadingBox(
@@ -193,13 +130,11 @@ fun FavoritesScreen(
                 modifier = Modifier.weight(1f),
             )
 
-            favorites.isEmpty() -> EmptyBox(
+            filteredFavorites.isEmpty() -> EmptyBox(
                 title = strings.t("Nessun preferito", "No favorites yet"),
                 message = strings.t(
-                    "Apri Canali o Home, evidenzia un canale e premi il tasto MENU del telecomando. " +
-                        "Lo ritroverai qui, sincronizzato con il server.",
-                    "Open Channels or Home, highlight a channel and press MENU on the remote. " +
-                        "You will find it here, synced with the server.",
+                    "Apri Canali o Film & Serie, evidenzia un elemento e tieni premuto OK per salvarlo nei Preferiti.",
+                    "Browse Channels or Movies & Series, highlight an item and hold OK to save it to Favorites.",
                 ),
                 modifier = Modifier.weight(1f),
                 actionLabel = strings.t("Vai ai canali", "Go to channels"),
@@ -214,109 +149,28 @@ fun FavoritesScreen(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                if (liveFavorites.isNotEmpty()) {
-                    item(key = "fav_hdr_live", span = { GridItemSpan(maxLineSpan) }) {
-                        Text(
-                            text = strings.t("CANALI TV (${liveFavorites.size})", "TV CHANNELS (${liveFavorites.size})", "CANALES TV (${liveFavorites.size})"),
-                            color = CasaMuted,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.2.sp,
-                        )
-                    }
-                    itemsIndexed(
-                        liveFavorites,
-                        key = { _, channel -> "fav_live_${channel.id}" },
-                        contentType = { _, _ -> "live_card" },
-                    ) { _, channel ->
-                        val onCardClick = remember(channel, liveFavorites) { { vm.openVodItem(channel, liveFavorites) } }
-                        val onCardFavorite = remember(channel) { { vm.toggleFavorite(channel) } }
-                        GridChannelCard(
-                            channel = channel,
-                            onClick = onCardClick,
-                            onFavorite = onCardFavorite,
-                            onLongClick = {
-                                contextMenuQueue = liveFavorites
-                                contextMenuChannel = channel
-                            },
-                            showCountryFlag = true,
-                            modifier = if (channel.id == effectiveFocusId) {
-                                Modifier.focusRequester(firstFocus)
-                            } else {
-                                Modifier
-                            },
-                        )
-                    }
-                }
-                if (movieFavorites.isNotEmpty()) {
-                    item(key = "fav_hdr_movie", span = { GridItemSpan(maxLineSpan) }) {
-                        Text(
-                            text = strings.t("FILM (${movieFavorites.size})", "MOVIES (${movieFavorites.size})", "PELÍCULAS (${movieFavorites.size})"),
-                            color = CasaMuted,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.2.sp,
-                            modifier = Modifier.padding(top = if (liveFavorites.isNotEmpty()) 6.dp else 0.dp),
-                        )
-                    }
-                    itemsIndexed(
-                        movieFavorites,
-                        key = { _, channel -> "fav_movie_${channel.id}" },
-                        contentType = { _, _ -> "vod_card" },
-                    ) { _, channel ->
-                        val onCardClick = remember(channel, movieFavorites) { { vm.openVodItem(channel, movieFavorites) } }
-                        val onCardFavorite = remember(channel) { { vm.toggleFavorite(channel) } }
-                        GridChannelCard(
-                            channel = channel,
-                            onClick = onCardClick,
-                            onFavorite = onCardFavorite,
-                            onLongClick = {
-                                contextMenuQueue = movieFavorites
-                                contextMenuChannel = channel
-                            },
-                            showCountryFlag = true,
-                            modifier = if (channel.id == effectiveFocusId) {
-                                Modifier.focusRequester(firstFocus)
-                            } else {
-                                Modifier
-                            },
-                        )
-                    }
-                }
-                if (seriesFavorites.isNotEmpty()) {
-                    item(key = "fav_hdr_series", span = { GridItemSpan(maxLineSpan) }) {
-                        Text(
-                            text = strings.t("SERIE TV (${seriesFavorites.size})", "TV SERIES (${seriesFavorites.size})", "SERIES TV (${seriesFavorites.size})"),
-                            color = CasaMuted,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.2.sp,
-                            modifier = Modifier.padding(top = if (liveFavorites.isNotEmpty() || movieFavorites.isNotEmpty()) 6.dp else 0.dp),
-                        )
-                    }
-                    itemsIndexed(
-                        seriesFavorites,
-                        key = { _, channel -> "fav_series_${channel.id}" },
-                        contentType = { _, _ -> "vod_card" },
-                    ) { _, channel ->
-                        val onCardClick = remember(channel, seriesFavorites) { { vm.openVodItem(channel, seriesFavorites) } }
-                        val onCardFavorite = remember(channel) { { vm.toggleFavorite(channel) } }
-                        GridChannelCard(
-                            channel = channel,
-                            onClick = onCardClick,
-                            onFavorite = onCardFavorite,
-                            onLongClick = {
-                                contextMenuQueue = seriesFavorites
-                                contextMenuChannel = channel
-                            },
-                            showCountryFlag = true,
-                            modifier = if (channel.id == effectiveFocusId) {
-                                Modifier.focusRequester(firstFocus)
-                            } else {
-                                Modifier
-                            },
-                        )
-                    }
+                itemsIndexed(
+                    filteredFavorites,
+                    key = { _, channel -> "fav_${favFilter}_${channel.id}" },
+                    contentType = { _, ch -> if (ch.isVodContent) "vod_card" else "live_card" },
+                ) { _, channel ->
+                    val onCardClick = remember(channel, filteredFavorites) { { vm.openVodItem(channel, filteredFavorites) } }
+                    val onCardFavorite = remember(channel) { { vm.toggleFavorite(channel) } }
+                    GridChannelCard(
+                        channel = channel,
+                        onClick = onCardClick,
+                        onFavorite = onCardFavorite,
+                        onLongClick = {
+                            contextMenuQueue = filteredFavorites
+                            contextMenuChannel = channel
+                        },
+                        showCountryFlag = true,
+                        modifier = if (channel.id == effectiveFocusId) {
+                            Modifier.focusRequester(firstFocus)
+                        } else {
+                            Modifier
+                        },
+                    )
                 }
             }
         }

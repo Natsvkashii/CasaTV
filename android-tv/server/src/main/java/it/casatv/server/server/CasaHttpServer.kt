@@ -97,6 +97,7 @@ class CasaHttpServer(
     private val vodResolvedUrlCache = ConcurrentHashMap<String, Pair<String, Long>>()
     private val vodRemuxer = it.casatv.server.core.VodHlsRemuxer()
     private val vodPosterResolver = it.casatv.server.core.VodPosterResolver()
+    private val vodMetadataResolver = it.casatv.server.core.VodMetadataResolver(vodPosterResolver)
     private val staticAssetCache = ConcurrentHashMap<String, ByteArray>()
     private val startedAtSeconds = System.currentTimeMillis() / 1000
     private var lastCpuTicks = -1L
@@ -302,7 +303,7 @@ class CasaHttpServer(
                 candidate.endsWith(".json") -> "application/json; charset=utf-8"
                 else -> "application/octet-stream"
             }
-            val cacheHeader = if (candidate.startsWith("vendor/") || candidate.startsWith("flags/")) {
+            val cacheHeader = if (candidate.startsWith("vendor/") || candidate.startsWith("flags/") || candidate.startsWith("avatars/")) {
                 "public, max-age=604800, immutable"
             } else {
                 "no-cache"
@@ -350,6 +351,7 @@ class CasaHttpServer(
             "mix" -> mixRoutes(session, parts)
             "timeshift" -> timeshiftRoutes(session, parts)
             "recordings" -> recordingsRoutes(session, parts)
+            "history" -> historyRoutes(session, parts)
             "diagnostics" -> diagnosticsRoutes(session, parts)
             "maintenance" -> maintenanceRoutes(session, parts)
             "refresh", "scan" -> maintenance(session, parts)
@@ -736,6 +738,21 @@ class CasaHttpServer(
             return when {
                 parts.getOrNull(2) == "streams" ->
                     jsonResponse(iptvSourcesJson(iptvChannel))
+                parts.getOrNull(2) == "similar" -> {
+                    val simLimit = session.parm("limit").toIntOrNull()?.coerceIn(1, 150) ?: 100
+                    val (brand, items) = db.findSimilarChannelsAcrossCountries(iptvChannel, simLimit)
+                    jsonResponse(
+                        buildJsonObject {
+                            put("brand", brand)
+                            put("total", items.size)
+                            putJsonArray("items") {
+                                items.forEach { sim ->
+                                    add(iptvChannelJson(sim, sim.number, lang, sim.id in favorites, base))
+                                }
+                            }
+                        },
+                    )
+                }
                 parts.getOrNull(2) == "source-report" && session.method == Method.POST -> {
                     val body = session.jsonBody()
                     val url = body.string("url").trim().ifBlank { iptvChannel.url.trim() }
@@ -891,6 +908,11 @@ class CasaHttpServer(
         } else {
             emptyMap()
         }
+        val watchedSet = if (contentType in setOf("vod", "movie", "series") || slice.any { it.isVod }) {
+            db.getWatchedIds(profile.id, slice.map { it.id })
+        } else {
+            emptySet()
+        }
         var hasMore = offset + slice.size < total
         if (!paginated && query == null) {
             if (ua.startsWith("CasaTV-Android/", ignoreCase = true)) {
@@ -926,6 +948,7 @@ class CasaHttpServer(
                                 baseUrl = base,
                                 positionMs = prog?.first ?: 0L,
                                 durationMs = prog?.second ?: 0L,
+                                watched = channel.id in watchedSet,
                             ),
                         )
                     }
@@ -2583,6 +2606,86 @@ class CasaHttpServer(
         return errorResponse(Response.Status.NOT_FOUND, "Endpoint timeshift non trovato")
     }
 
+    private fun historyRoutes(session: IHTTPSession, parts: List<String>): Response {
+        val profile = activeProfile(session)
+        val lang = profile.language
+        val base = baseUrl(session)
+        val sub = parts.getOrNull(1)
+        if (sub == null && session.method == Method.GET) {
+            val limit = session.parm("limit").toIntOrNull()?.coerceIn(1, 250) ?: 100
+            val offset = session.parm("offset").toIntOrNull()?.coerceAtLeast(0) ?: 0
+            val (rows, total) = db.listWatchHistory(profile.id, limit, offset)
+            return jsonResponse(
+                buildJsonObject {
+                    putJsonArray("items") {
+                        rows.forEach { row ->
+                            val encodedId = URLEncoder.encode(row.itemId, "UTF-8").replace("+", "%20")
+                            val logoUrl = row.logo.takeIf { it.isNotBlank() }?.let { "$base/logo/$encodedId" }
+                            add(
+                                buildJsonObject {
+                                    put("id", row.id)
+                                    put("itemId", row.itemId)
+                                    put("channelName", row.channelName)
+                                    put("contentType", row.contentType)
+                                    put("country", row.country)
+                                    put("flag", if (row.country.isNotBlank()) countryFlag(row.country) else "")
+                                    put("countryName", if (row.country.isNotBlank()) countryName(row.country, lang) else "")
+                                    putOrNull("logo", logoUrl)
+                                    put("startedAt", row.startedAt)
+                                    put("endedAt", row.endedAt)
+                                    put("durationSec", row.durationSec)
+                                    put("deviceName", row.deviceName)
+                                },
+                            )
+                        }
+                    }
+                    put("total", total)
+                    put("limit", limit)
+                    put("offset", offset)
+                    put("hasMore", offset + rows.size < total)
+                },
+            )
+        }
+        if (sub == null && session.method == Method.DELETE) {
+            db.clearWatchHistory(profile.id)
+            return jsonResponse(buildJsonObject { put("ok", true) })
+        }
+        if (sub == "start" && session.method == Method.POST) {
+            val body = session.jsonBody()
+            val channelId = body.string("channelId").ifBlank { body.string("itemId") }.trim()
+            if (channelId.isBlank()) return errorResponse(Response.Status.BAD_REQUEST, "channelId mancante")
+            val devName = body.string("deviceName").ifBlank { session.header("x-device-name") }
+            val hid = db.startOrUpdateWatchHistory(profile.id, channelId, null, devName)
+            return jsonResponse(buildJsonObject {
+                put("ok", true)
+                put("historyId", hid)
+            })
+        }
+        if (sub == "heartbeat" && session.method == Method.POST) {
+            val body = session.jsonBody()
+            val channelId = body.string("channelId").ifBlank { body.string("itemId") }.trim()
+            val historyId = body.long("historyId")
+            if (channelId.isBlank() && (historyId == null || historyId <= 0L)) {
+                return errorResponse(Response.Status.BAD_REQUEST, "channelId o historyId mancante")
+            }
+            val devName = body.string("deviceName").ifBlank { session.header("x-device-name") }
+            val hid = db.startOrUpdateWatchHistory(profile.id, channelId, historyId, devName)
+            return jsonResponse(buildJsonObject {
+                put("ok", true)
+                put("historyId", hid)
+            })
+        }
+        if (sub == "stop" && session.method == Method.POST) {
+            val body = session.jsonBody()
+            val historyId = body.long("historyId")
+            val channelId = body.string("channelId").ifBlank { body.string("itemId") }.trim()
+            val devName = body.string("deviceName").ifBlank { session.header("x-device-name") }
+            db.finishWatchHistory(profile.id, historyId, channelId, devName)
+            return jsonResponse(buildJsonObject { put("ok", true) })
+        }
+        return errorResponse(Response.Status.NOT_FOUND, "Endpoint cronologia non trovato")
+    }
+
     private fun recordingsRoutes(session: IHTTPSession, parts: List<String>): Response {
         val sub = parts.getOrNull(1)
         if (sub == null && session.method == Method.GET) {
@@ -3045,6 +3148,130 @@ class CasaHttpServer(
                     }
                 },
             )
+        }
+
+        if (sub == "details" && session.method == Method.GET) {
+            val id = decodeSegment(parts.getOrNull(2).orEmpty())
+            val ch = db.getChannel(id) ?: return errorResponse(Response.Status.NOT_FOUND, "Contenuto non trovato")
+            val seriesPair = if (ch.contentType == "series") db.getSeriesDetail(profile.id, id) else null
+            val rep = seriesPair?.first?.representative ?: ch
+            val showTitle = seriesPair?.first?.showTitle
+            val episodeIds = seriesPair?.first?.seasons?.values?.flatten()?.map { it.id }.orEmpty()
+            val allCheckIds = (listOf(ch.id, rep.id) + episodeIds).distinct()
+            val progMap = db.getVodProgressMap(profile.id, allCheckIds, includeUpNext = true)
+            val watchedSet = db.getWatchedIds(profile.id, allCheckIds)
+            val meta = vodMetadataResolver.resolveMetadata(db, rep, showTitle = showTitle, language = lang)
+            val isItemWatched = rep.id in watchedSet || ch.id in watchedSet ||
+                (episodeIds.isNotEmpty() && episodeIds.all { it in watchedSet })
+            val (_, relatedRaw) = db.listRelatedVodOrChannels(rep, limit = 16)
+            val relatedItems = relatedRaw.filter { it.id != ch.id && it.id != rep.id }.take(12)
+            val relWatchedSet = db.getWatchedIds(profile.id, relatedItems.map { it.id })
+            val relProgMap = db.getVodProgressMap(profile.id, relatedItems.map { it.id })
+            val repProg = progMap[rep.id]
+            return jsonResponse(
+                buildJsonObject {
+                    put(
+                        "item",
+                        iptvChannelJson(
+                            channel = rep,
+                            number = rep.number,
+                            language = lang,
+                            favorite = rep.id in favorites,
+                            baseUrl = base,
+                            positionMs = repProg?.first ?: 0L,
+                            durationMs = repProg?.second ?: 0L,
+                            watched = isItemWatched,
+                        ),
+                    )
+                    put("watched", isItemWatched)
+                    put(
+                        "metadata",
+                        buildJsonObject {
+                            put("title", meta.title)
+                            put("originalTitle", meta.originalTitle)
+                            put("year", meta.year)
+                            put("runtimeMinutes", meta.runtimeMinutes)
+                            put("rating", meta.rating)
+                            put("overview", meta.overview)
+                            putJsonArray("genres") { meta.genres.forEach { add(it) } }
+                            putJsonArray("cast") { meta.cast.forEach { add(it) } }
+                            put("creatorOrDirector", meta.creatorOrDirector)
+                            put("backdropUrl", meta.backdropUrl)
+                            put("posterUrl", meta.posterUrl)
+                            put("source", meta.source)
+                        },
+                    )
+                    if (seriesPair != null) {
+                        val (detail, _) = seriesPair
+                        put("showTitle", detail.showTitle)
+                        put("totalSeasons", detail.seasons.size)
+                        put("totalEpisodes", detail.totalEpisodes)
+                        putOrNull("resumeEpisodeId", detail.resumeEpisodeId)
+                        putJsonArray("seasons") {
+                            detail.seasons.forEach { (seasonNum, eps) ->
+                                add(
+                                    buildJsonObject {
+                                        put("season", seasonNum)
+                                        putJsonArray("episodes") {
+                                            eps.forEach { ep ->
+                                                val epProg = progMap[ep.id]
+                                                add(
+                                                    iptvChannelJson(
+                                                        channel = ep,
+                                                        number = ep.number,
+                                                        language = lang,
+                                                        favorite = ep.id in favorites,
+                                                        baseUrl = base,
+                                                        positionMs = epProg?.first ?: 0L,
+                                                        durationMs = epProg?.second ?: 0L,
+                                                        watched = ep.id in watchedSet,
+                                                    ),
+                                                )
+                                            }
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    } else {
+                        put("showTitle", ch.name)
+                        put("totalSeasons", 0)
+                        put("totalEpisodes", 0)
+                        put("resumeEpisodeId", JsonNull)
+                        putJsonArray("seasons") {}
+                    }
+                    putJsonArray("related") {
+                        relatedItems.forEach { rel ->
+                            val rProg = relProgMap[rel.id]
+                            add(
+                                iptvChannelJson(
+                                    channel = rel,
+                                    number = rel.number,
+                                    language = lang,
+                                    favorite = rel.id in favorites,
+                                    baseUrl = base,
+                                    positionMs = rProg?.first ?: 0L,
+                                    durationMs = rProg?.second ?: 0L,
+                                    watched = rel.id in relWatchedSet,
+                                ),
+                            )
+                        }
+                    }
+                },
+            )
+        }
+
+        if (sub == "watched" && session.method == Method.POST) {
+            val body = session.jsonBody()
+            val id = body.string("channelId").ifBlank { body.string("id") }.trim()
+            if (id.isBlank()) return errorResponse(Response.Status.BAD_REQUEST, "ID mancante")
+            val watched = body.bool("watched") ?: true
+            db.setItemWatched(profile.id, id, watched)
+            return jsonResponse(buildJsonObject {
+                put("ok", true)
+                put("channelId", id)
+                put("watched", watched)
+            })
         }
 
         if (sub == "series" && session.method == Method.GET) {
@@ -3945,6 +4172,7 @@ class CasaHttpServer(
         baseUrl: String,
         positionMs: Long = 0L,
         durationMs: Long = 0L,
+        watched: Boolean = false,
     ): JsonObject {
         val strings = textOf(language)
         val categoryName = categoryName(channel.category, language)
@@ -3976,6 +4204,7 @@ class CasaHttpServer(
             put("positionMs", effectivePosMs)
             put("durationMs", durationMs)
             put("upNext", upNext)
+            put("watched", watched)
             putOrNull("seriesTitle", fallbackSeriesTitle)
             seriesInfo?.let {
                 put("seasonNumber", it.season)

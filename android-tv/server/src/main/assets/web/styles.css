@@ -2640,8 +2640,11 @@ body.modal-scroll-lock {
 .editor-selects { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .avatar-picker-grid {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(6, 1fr);
   gap: 8px;
+  max-height: 290px;
+  overflow-y: auto;
+  padding: 2px;
 }
 .avatar-cell {
   height: 48px;
@@ -3800,6 +3803,13 @@ html.is-ios .player-bottom-strip {
   letter-spacing: 0.4px;
   text-transform: uppercase;
   user-select: none;
+  overflow: hidden;
+}
+.profile-avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
 }
 .nf-sources-wrap { position: relative; }
 .player-source-popover {
@@ -4108,4 +4118,453 @@ html.is-ios .player-bottom-strip {
   font-family: var(--mono);
   font-size: 11px;
   color: var(--muted);
+}
+
+/* ---------------- Live Card Country Flag Badge ---------------- */
+.card-live-flag-corner {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 4px;
+  border-radius: 6px;
+  background: rgba(6, 11, 14, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  pointer-events: none;
+  z-index: 2;
+}
+.card-live-flag-corner .vod-lang-flag {
+  width: 18px;
+  height: 13px;
+}
+
+/* ---------------- Favorites 3-Option Context Menu ---------------- */
+.fav-type-menu {
+  position: fixed;
+  z-index: 520;
+  min-width: 180px;
+  padding: 6px;
+  border-radius: 14px;
+  background: rgba(14, 18, 26, 0.96);
+  border: 1px solid var(--border);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.58);
+  backdrop-filter: blur(18px);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.fav-type-menu[hidden] { display: none; }
+[data-theme="light"] .fav-type-menu {
+  background: rgba(255, 255, 255, 0.97);
+  box-shadow: 0 18px 44px rgba(15, 23, 42, 0.16);
+}
+.fav-type-opt {
+  width: 100%;
+  text-align: left;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: transparent;
+  border: 0;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 800;
+  letter-spacing: 0.6px;
+  cursor: pointer;
+  transition: background .15s ease, color .15s ease;
+}
+.fav-type-opt:hover,
+.fav-type-opt.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* ---------------- Watch History Screen ---------------- */
+.history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 18px;
+  flex-wrap: wrap;
+}
+.history-head h2 { margin: 0 0 3px; font-size: 22px; font-weight: 800; }
+.history-head p { margin: 0; font-size: 12.5px; color: var(--muted); }
+.history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.history-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 16px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  transition: border-color .15s ease, transform .15s ease;
+}
+.history-row:hover {
+  border-color: var(--accent);
+  transform: translateY(-1px);
+}
+.history-thumb {
+  width: 56px;
+  height: 40px;
+  border-radius: 8px;
+  background: var(--card-stage);
+  border: 1px solid var(--border-soft);
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  flex: none;
+}
+.history-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.history-main {
+  flex: 1;
+  min-width: 0;
+}
+.history-title-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+}
+.history-title-line span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.history-meta-line {
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.history-dur-pill {
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 750;
+  white-space: nowrap;
+}
+
+/* ---------------- Similar Channels Modal ---------------- */
+.similar-dialog { max-width: 680px; padding: 22px 24px; }
+.similar-channels-list {
+  max-height: 62vh;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 10px;
+}
+.similar-ch-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--surface-high);
+  border: 1px solid var(--border);
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color .15s ease;
+}
+.similar-ch-row:hover { border-color: var(--accent); }
+.similar-ch-logo {
+  width: 42px;
+  height: 30px;
+  border-radius: 6px;
+  background: var(--card-stage);
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  flex: none;
+}
+.similar-ch-logo img { width: 100%; height: 100%; object-fit: contain; }
+.similar-ch-meta { flex: 1; min-width: 0; }
+.similar-ch-meta strong {
+  display: block;
+  font-size: 13px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.similar-ch-meta small {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+/* ---------------- Fullscreen Netflix-Style VOD Detail Page ---------------- */
+.vod-detail-page {
+  position: fixed;
+  inset: 0;
+  z-index: 440;
+  background: #0b0d12;
+  color: #ffffff;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.vod-detail-page[hidden] { display: none; }
+.vod-detail-scroll {
+  flex: 1;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.vod-detail-close-btn {
+  position: fixed;
+  top: 18px;
+  right: 22px;
+  z-index: 460;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(15, 18, 25, 0.78);
+  color: #ffffff;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  backdrop-filter: blur(12px);
+}
+.vod-detail-close-btn svg {
+  width: 18px;
+  height: 18px;
+  stroke: currentColor;
+  stroke-width: 2.2;
+  fill: none;
+}
+.vod-detail-close-btn:hover { background: rgba(255, 255, 255, 0.2); }
+.vod-detail-hero {
+  position: relative;
+  min-height: clamp(320px, 52vh, 540px);
+  display: flex;
+  align-items: flex-end;
+  padding: 36px clamp(20px, 5vw, 56px) 28px;
+  overflow: hidden;
+}
+.vod-detail-backdrop {
+  position: absolute;
+  inset: 0;
+  background-size: cover;
+  background-position: center 22%;
+  filter: saturate(1.06);
+}
+.vod-detail-hero-scrim {
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(180deg, rgba(11, 13, 18, 0.22) 0%, rgba(11, 13, 18, 0.48) 52%, #0b0d12 100%),
+    linear-gradient(90deg, rgba(11, 13, 18, 0.88) 0%, rgba(11, 13, 18, 0.42) 55%, rgba(11, 13, 18, 0.15) 100%);
+}
+.vod-detail-hero-content {
+  position: relative;
+  z-index: 2;
+  max-width: 780px;
+}
+.vod-detail-title {
+  margin: 6px 0 18px;
+  font-size: clamp(28px, 4.4vw, 52px);
+  font-weight: 900;
+  line-height: 1.04;
+  letter-spacing: -0.6px;
+  color: #ffffff;
+  text-shadow: 0 4px 20px rgba(0, 0, 0, 0.6);
+}
+.vod-detail-hero-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.vod-hero-play-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 24px;
+  border-radius: 6px;
+  border: 0;
+  background: #ffffff;
+  color: #0b0d12;
+  font-size: 16px;
+  font-weight: 800;
+  cursor: pointer;
+  transition: transform .14s ease, opacity .14s ease;
+}
+.vod-hero-play-btn:hover { opacity: 0.9; transform: scale(1.02); }
+.vod-hero-circle-btn {
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  border: 1.8px solid rgba(255, 255, 255, 0.55);
+  background: rgba(20, 24, 34, 0.65);
+  color: #ffffff;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.vod-hero-circle-btn.is-active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.vod-watched-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 15px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  background: rgba(20, 24, 34, 0.72);
+  color: #d1d5db;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.vod-watched-pill.is-watched {
+  border-color: #22c55e;
+  background: rgba(34, 197, 94, 0.2);
+  color: #86efac;
+}
+.vod-detail-body {
+  padding: 8px clamp(20px, 5vw, 56px) 52px;
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+}
+.vod-detail-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(240px, 0.9fr);
+  gap: 32px;
+  align-items: start;
+}
+@media (max-width: 780px) {
+  .vod-detail-columns { grid-template-columns: 1fr; gap: 18px; }
+}
+.vod-detail-badges-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+  font-size: 13.5px;
+  color: #cbd5e1;
+  font-weight: 600;
+}
+.vod-meta-chip {
+  padding: 2px 8px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  font-size: 11.5px;
+  font-weight: 750;
+  color: #ffffff;
+}
+.vod-detail-overview {
+  margin: 0;
+  font-size: 15.5px;
+  line-height: 1.58;
+  color: #e2e8f0;
+  max-width: 74ch;
+}
+.vod-detail-right {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: #94a3b8;
+}
+.vod-detail-right strong { color: #e2e8f0; font-weight: 650; }
+.vod-detail-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.vod-detail-seasons-wrap h3,
+.vod-detail-related-wrap h3 {
+  margin: 0 0 12px;
+  font-size: 18px;
+  font-weight: 800;
+  color: #ffffff;
+}
+.vod-detail-page .series-episodes-list {
+  padding: 0;
+  overflow: visible;
+}
+.vod-ep-watched-tag {
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 750;
+  background: rgba(34, 197, 94, 0.18);
+  color: #86efac;
+  border: 1px solid rgba(34, 197, 94, 0.45);
+  white-space: nowrap;
+}
+
+/* ---------------- Custom Non-Overlapping Subtitles ---------------- */
+.player-subtitles-overlay {
+  position: absolute;
+  left: 5%;
+  right: 5%;
+  bottom: 92px;
+  z-index: 25;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  pointer-events: none;
+  text-align: center;
+}
+.player-subtitles-overlay[hidden] { display: none; }
+.sub-cue-box {
+  display: inline-block;
+  max-width: min(86ch, 90vw);
+  padding: 5px 12px;
+  border-radius: 6px;
+  font-weight: 650;
+  line-height: 1.35;
+  text-shadow: 0 2px 5px rgba(0, 0, 0, 0.95), 0 0 2px rgba(0, 0, 0, 0.9);
+  white-space: pre-line;
+}
+.sub-preview-box {
+  margin-top: 8px;
+  padding: 18px 14px;
+  border-radius: 12px;
+  background: linear-gradient(135deg, #0f172a, #1e293b);
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border);
+}
+.sub-color-swatch {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  cursor: pointer;
+}
+.sub-color-swatch.is-active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--bg);
 }

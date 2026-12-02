@@ -26,6 +26,7 @@ data class MobileChannel(
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val upNext: Boolean = false,
+    val watched: Boolean = false,
     val seriesTitle: String? = null,
     val seasonNumber: Int? = null,
     val episodeNumber: Int? = null,
@@ -88,10 +89,70 @@ data class ServerChannelDto(
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val upNext: Boolean = false,
+    val watched: Boolean = false,
     val seriesTitle: String? = null,
     val seasonNumber: Int? = null,
     val episodeNumber: Int? = null,
     val episodeTitle: String? = null,
+)
+
+@Serializable
+data class MobileVodMetadataDto(
+    val title: String = "",
+    val originalTitle: String = "",
+    val year: String = "",
+    val runtimeMinutes: Int = 0,
+    val rating: String = "",
+    val overview: String = "",
+    val genres: List<String> = emptyList(),
+    val cast: List<String> = emptyList(),
+    val creatorOrDirector: String = "",
+    val backdropUrl: String = "",
+    val posterUrl: String = "",
+    val source: String = "",
+)
+
+@Serializable
+data class MobileVodDetailResponse(
+    val item: ServerChannelDto,
+    val watched: Boolean = false,
+    val metadata: MobileVodMetadataDto = MobileVodMetadataDto(),
+    val showTitle: String = "",
+    val totalSeasons: Int = 0,
+    val totalEpisodes: Int = 0,
+    val resumeEpisodeId: String? = null,
+    val seasons: List<MobileSeriesSeasonDto> = emptyList(),
+    val related: List<ServerChannelDto> = emptyList(),
+)
+
+@Serializable
+data class MobileWatchHistoryEntry(
+    val id: Long = 0L,
+    val itemId: String = "",
+    val channelName: String = "",
+    val contentType: String = "live",
+    val country: String = "",
+    val flag: String = "",
+    val countryName: String = "",
+    val logo: String? = null,
+    val startedAt: Long = 0L,
+    val endedAt: Long = 0L,
+    val durationSec: Long = 0L,
+    val deviceName: String = "",
+)
+
+@Serializable
+data class MobileWatchHistoryResponse(
+    val items: List<MobileWatchHistoryEntry> = emptyList(),
+    val total: Int = 0,
+    val hasMore: Boolean = false,
+)
+
+@Serializable
+data class MobileSimilarChannelsResponse(
+    val brand: String = "",
+    val total: Int = 0,
+    val items: List<ServerChannelDto> = emptyList(),
 )
 
 @Serializable

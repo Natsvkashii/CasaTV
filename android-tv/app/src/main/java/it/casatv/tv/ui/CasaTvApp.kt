@@ -52,11 +52,13 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import it.casatv.tv.data.SystemAlert
 import it.casatv.tv.ui.components.BackgroundGlow
 import it.casatv.tv.ui.screens.PlayerScreen
+import it.casatv.tv.ui.screens.HistoryScreen
 import it.casatv.tv.ui.screens.ProfileGateScreen
 import it.casatv.tv.ui.screens.RecordingsScreen
 import it.casatv.tv.ui.screens.SeriesDetailScreen
 import it.casatv.tv.ui.screens.SettingsScreen
 import it.casatv.tv.ui.screens.TvModeScreen
+import it.casatv.tv.ui.screens.VodDetailScreen
 import it.casatv.tv.ui.theme.CasaAmber
 import it.casatv.tv.ui.theme.CasaBackground
 import it.casatv.tv.ui.theme.CasaGreen
@@ -79,12 +81,14 @@ fun CasaTvApp(vm: MainViewModel) {
     val updateError by vm.updateError.collectAsStateWithLifecycle()
     var inSettings by rememberSaveable { mutableStateOf(false) }
     var inRecordings by rememberSaveable { mutableStateOf(false) }
+    var inHistory by rememberSaveable { mutableStateOf(false) }
     var showStartupIntro by rememberSaveable { mutableStateOf(true) }
     var underlyingMounted by rememberSaveable { mutableStateOf(!showStartupIntro) }
     val introZoomProgress = remember { mutableFloatStateOf(0f) }
     val startupPreloadReady by vm.startupPreloadReady.collectAsStateWithLifecycle()
     val profiles by vm.profiles.collectAsStateWithLifecycle()
     val activeSeries by vm.activeSeriesDetail.collectAsStateWithLifecycle()
+    val activeVodDetail by vm.activeVodDetail.collectAsStateWithLifecycle()
     var message by remember { mutableStateOf<String?>(null) }
 
     val deviceLanguage = remember {
@@ -111,6 +115,12 @@ fun CasaTvApp(vm: MainViewModel) {
 
     BackHandler(enabled = playback == null && inSettings && !profileGate) {
         inSettings = false
+    }
+    BackHandler(enabled = playback == null && inHistory && !profileGate) {
+        inHistory = false
+    }
+    BackHandler(enabled = playback == null && inRecordings && !profileGate) {
+        inRecordings = false
     }
 
     CompositionLocalProvider(LocalAppStrings provides strings) {
@@ -143,6 +153,16 @@ fun CasaTvApp(vm: MainViewModel) {
                         ProfileGateScreen(vm, introActive = showStartupIntro)
                     } else if (playback != null) {
                         PlayerScreen(vm)
+                    } else if (activeVodDetail != null) {
+                        VodDetailScreen(
+                            detail = activeVodDetail!!,
+                            vm = vm,
+                            onDismiss = { vm.closeVodDetail() },
+                            onPlay = { ch, queue ->
+                                vm.closeVodDetail()
+                                vm.startPlayback(ch, queue, updateVodFocus = false)
+                            },
+                        )
                     } else if (activeSeries != null) {
                         SeriesDetailScreen(
                             detail = activeSeries!!,
@@ -156,6 +176,11 @@ fun CasaTvApp(vm: MainViewModel) {
                         RecordingsScreen(
                             vm = vm,
                             onBack = { inRecordings = false },
+                        )
+                    } else if (inHistory) {
+                        HistoryScreen(
+                            vm = vm,
+                            onBack = { inHistory = false },
                         )
                     } else if (inSettings) {
                         SettingsScreen(
@@ -172,6 +197,7 @@ fun CasaTvApp(vm: MainViewModel) {
                                 vm = vm,
                                 onOpenSettings = { inSettings = true },
                                 onOpenRecordings = { inRecordings = true },
+                                onOpenHistory = { inHistory = true },
                                 onOpenUpdate = { vm.checkForUpdates(silent = false) },
                             )
                         }

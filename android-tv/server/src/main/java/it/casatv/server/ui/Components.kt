@@ -42,6 +42,9 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.decode.SvgDecoder
 import coil.request.ImageRequest
+import androidx.compose.foundation.Image
+import androidx.compose.ui.graphics.asImageBitmap
+import android.graphics.BitmapFactory
 import kotlin.math.abs
 import it.casatv.server.ui.theme.CasaBorder
 import it.casatv.server.ui.theme.CasaDim
@@ -246,6 +249,28 @@ fun ServerProfileAvatarBadge(
     isGuest: Boolean = false,
 ) {
     val norm = avatar.orEmpty().trim().lowercase()
+    val context = LocalContext.current
+    val avatarBitmap = remember(norm) {
+        if (norm.startsWith("avatar_")) {
+            runCatching {
+                context.assets.open("web/avatars/$norm.png").use { BitmapFactory.decodeStream(it)?.asImageBitmap() }
+            }.getOrNull()
+        } else {
+            null
+        }
+    }
+    if (avatarBitmap != null) {
+        Image(
+            bitmap = avatarBitmap,
+            contentDescription = name,
+            contentScale = ContentScale.Crop,
+            modifier = modifier
+                .size(size)
+                .clip(CircleShape)
+                .border(1.dp, Color(0x55FFFFFF), CircleShape),
+        )
+        return
+    }
     val keys = remember { SERVER_AVATAR_PALETTE.keys.toList() }
     val pair = SERVER_AVATAR_PALETTE[norm] ?: SERVER_AVATAR_PALETTE[keys[abs((norm.ifBlank { name }).hashCode()) % keys.size]]
         ?: (Color(0xFF1D4ED8) to Color(0xFF60A5FA))

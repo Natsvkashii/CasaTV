@@ -6,7 +6,7 @@
     <meta name="theme-color" content="#000000" id="meta-theme-color" />
     <title>CasaTV</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="/styles.css?v=26.12.008" />
+    <link rel="stylesheet" href="/styles.css?v=26.12.009" />
   </head>
   <body>
     <div class="app-shell">
@@ -78,6 +78,14 @@
           </svg>
         </button>
 
+        <!-- Watch History Circular Button (between Recordings and Settings) -->
+        <button type="button" class="circle-icon-btn" id="topbar-history-btn" data-nav="history" title="Cronologia" aria-label="Cronologia">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="9"></circle>
+            <polyline points="12 7 12 12 15.5 14"></polyline>
+          </svg>
+        </button>
+
         <!-- Settings Gear Circular Button -->
         <button type="button" class="circle-icon-btn" id="topbar-settings-btn" data-nav="settings" title="Impostazioni" aria-label="Impostazioni">
           <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -129,6 +137,7 @@
     <div class="player-overlay" id="player-modal" hidden>
       <div class="player-stage" id="player-stage" role="dialog" aria-modal="true" aria-labelledby="player-ch-name">
         <video id="preview-video" playsinline webkit-playsinline x-webkit-airplay="allow" autoplay></video>
+        <div class="player-subtitles-overlay" id="player-subtitles-overlay" hidden></div>
 
         <!-- Full-Stage Logo View for Audio-Only / Radio Channels -->
         <div class="player-audio-stage" id="player-audio-stage" hidden>
@@ -527,7 +536,71 @@
       </div>
     </div>
 
-    <!-- Series Episodes & Seasons Modal -->
+    <!-- Favorites Category Selector Popup -->
+    <div class="fav-type-menu" id="fav-type-menu" hidden role="menu" aria-label="Filtra preferiti">
+      <button type="button" class="fav-type-opt" data-fav-type="live" role="menuitem">CANALI</button>
+      <button type="button" class="fav-type-opt" data-fav-type="series" role="menuitem">SERIE TV</button>
+      <button type="button" class="fav-type-opt" data-fav-type="movie" role="menuitem">FILM</button>
+    </div>
+
+    <!-- Similar Channels Across Countries Modal -->
+    <div class="modal" id="similar-channels-modal" hidden>
+      <div class="modal-backdrop" data-close-similar-modal></div>
+      <div class="modal-card compact-dialog similar-dialog" role="dialog" aria-modal="true" aria-labelledby="similar-modal-title">
+        <div class="country-modal-head">
+          <div>
+            <h2 id="similar-modal-title">Canali simili</h2>
+            <p id="similar-modal-sub"></p>
+          </div>
+          <button type="button" class="casa-btn ghost" data-close-similar-modal>Chiudi</button>
+        </div>
+        <div class="similar-channels-list" id="similar-channels-list"></div>
+      </div>
+    </div>
+
+    <!-- Fullscreen Netflix-Style VOD Detail Page (Movies & Series) -->
+    <div class="vod-detail-page" id="vod-detail-page" hidden role="dialog" aria-modal="true" aria-labelledby="vod-detail-title">
+      <button type="button" class="vod-detail-close-btn" id="vod-detail-close-btn" aria-label="Chiudi">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+      <div class="vod-detail-scroll" id="vod-detail-scroll">
+        <div class="vod-detail-hero" id="vod-detail-hero">
+          <div class="vod-detail-backdrop" id="vod-detail-backdrop"></div>
+          <div class="vod-detail-hero-scrim"></div>
+          <div class="vod-detail-hero-content">
+            <span class="eyebrow" id="vod-detail-eyebrow">FILM</span>
+            <h1 class="vod-detail-title" id="vod-detail-title">Titolo</h1>
+            <div class="vod-detail-hero-actions">
+              <button type="button" class="vod-hero-play-btn" id="vod-detail-play-btn">Riproduci</button>
+              <button type="button" class="vod-hero-circle-btn" id="vod-detail-fav-btn" title="Preferiti"></button>
+              <button type="button" class="vod-watched-pill" id="vod-detail-watched-btn" title="Segna come visto"></button>
+            </div>
+          </div>
+        </div>
+        <div class="vod-detail-body">
+          <div class="vod-detail-columns">
+            <div class="vod-detail-left">
+              <div class="vod-detail-badges-row" id="vod-detail-badges-row"></div>
+              <p class="vod-detail-overview" id="vod-detail-overview"></p>
+            </div>
+            <div class="vod-detail-right" id="vod-detail-credits"></div>
+          </div>
+          <div class="vod-detail-seasons-wrap" id="vod-detail-seasons-wrap" hidden>
+            <div class="vod-detail-section-head">
+              <h3 id="vod-detail-seasons-heading">Episodi</h3>
+              <select class="series-season-select" id="vod-detail-season-select" aria-label="Seleziona stagione"></select>
+            </div>
+            <div class="series-episodes-list" id="vod-detail-episodes-list"></div>
+          </div>
+          <div class="vod-detail-related-wrap" id="vod-detail-related-wrap" hidden>
+            <h3 id="vod-detail-related-heading">Titoli simili</h3>
+            <div id="vod-detail-related-grid"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Series Episodes & Seasons Modal (legacy alias kept hidden) -->
     <div class="modal" id="series-modal" hidden>
       <div class="modal-backdrop" data-close-series-modal></div>
       <div class="modal-card series-dialog" role="dialog" aria-modal="true" aria-labelledby="series-modal-title">
@@ -637,6 +710,6 @@
     </div>
 
     <script src="/vendor/hls.min.js"></script>
-    <script type="module" src="/app.js?v=26.12.008"></script>
+    <script type="module" src="/app.js?v=26.12.009"></script>
   </body>
 </html>
