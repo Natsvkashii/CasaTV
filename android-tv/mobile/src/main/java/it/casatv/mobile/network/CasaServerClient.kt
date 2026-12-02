@@ -56,16 +56,21 @@ class CasaServerClient {
         }.getOrNull()
     }
 
-    suspend fun fetchChannels(baseUrl: String, favoriteUrls: Set<String>): List<MobileChannel> =
+    suspend fun fetchChannels(
+        baseUrl: String,
+        favoriteUrls: Set<String>,
+        limit: Int = 180,
+        offset: Int = 0,
+    ): List<MobileChannel> =
         withContext(Dispatchers.IO) {
             val cleanBase = baseUrl.trimEnd('/')
             val all = mutableListOf<MobileChannel>()
-            var offset = 0
-            val pageSize = 1000
-            val maxChannels = 4000
+            var curOffset = offset.coerceAtLeast(0)
+            val maxChannels = limit.coerceIn(20, 4000)
 
             while (all.size < maxChannels) {
-                val url = "$cleanBase/api/channels?type=live&limit=$pageSize&offset=$offset&sort=number&paginated=1"
+                val pageSize = (maxChannels - all.size).coerceIn(1, 500)
+                val url = "$cleanBase/api/channels?type=live&limit=$pageSize&offset=$curOffset&sort=number&paginated=1"
                 val req = Request.Builder().url(url).build()
                 val page = client.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) error("HTTP ${resp.code}")
@@ -79,7 +84,7 @@ class CasaServerClient {
                 }
 
                 if (!page.hasMore || page.items.isEmpty()) break
-                offset += page.items.size
+                curOffset += page.items.size
             }
 
             all

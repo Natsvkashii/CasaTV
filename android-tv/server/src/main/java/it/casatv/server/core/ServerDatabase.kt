@@ -169,7 +169,7 @@ class ServerDatabase private constructor(context: Context) :
     }
 
     private fun enabledChannelWhere(): String =
-        if (hasDisabledPlaylists()) ENABLED_CHANNEL_WHERE else "1 = 1"
+        if (hasDisabledPlaylists()) "c.playlist_id NOT IN (SELECT id FROM playlists WHERE enabled = 0)" else "1 = 1"
 
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
@@ -2755,8 +2755,7 @@ class ServerDatabase private constructor(context: Context) :
             languageCodes.isEmpty() &&
             vodLangCountries.isEmpty() &&
             vodLangCategories.isEmpty() &&
-            favoriteOnlyProfileId.isNullOrBlank() &&
-            !hasDisabledPlaylists()
+            favoriteOnlyProfileId.isNullOrBlank()
         ) {
             val cc = country.trim().uppercase(Locale.ROOT)
             (statsCache ?: staleStatsCache)?.byCountry?.firstOrNull { it.first.equals(cc, ignoreCase = true) }?.second

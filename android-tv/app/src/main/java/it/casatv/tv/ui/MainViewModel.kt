@@ -1302,7 +1302,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _tvError.value = null
             try {
                 val code = normalizeCountryCode(country)
-                val pageSize = 500
+                val pageSize = if (it.casatv.tv.CasaTvApplication.isLowRamDevice(getApplication())) 80 else 120
                 val cap = maxTvZapQueue
                 var fallback = false
                 var effectiveCode: String? = code
@@ -1320,31 +1320,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     effectiveCode = null
                 }
 
-                val collected = ArrayList<Channel>(page.total.coerceIn(page.items.size, cap))
-                val seenIds = HashSet<String>(page.total.coerceIn(page.items.size, cap))
+                val collected = ArrayList<Channel>(page.items.size)
+                val seenIds = HashSet<String>(page.items.size)
                 page.items.forEach { if (seenIds.add(it.id)) collected.add(it) }
-                var nextOffset = page.items.size
-                var lastHasMore = page.hasMore
-                var totalCount = page.total
-
-                while (lastHasMore && page.items.isNotEmpty() && collected.size < cap) {
-                    page = api.channels(
-                        country = effectiveCode,
-                        type = "live",
-                        limit = pageSize,
-                        offset = nextOffset,
-                        sort = "number",
-                        paginated = true,
-                    )
-                    if (page.items.isEmpty()) {
-                        lastHasMore = false
-                        break
-                    }
-                    page.items.forEach { if (collected.size < cap && seenIds.add(it.id)) collected.add(it) }
-                    nextOffset += page.items.size
-                    totalCount = totalCount.coerceAtLeast(page.total)
-                    lastHasMore = page.hasMore
-                }
+                val nextOffset = page.items.size
+                val lastHasMore = page.hasMore
+                val totalCount = page.total
 
                 val items = collected.sortedWith(channelOrder)
                 zapCountryCode = effectiveCode
@@ -1356,7 +1337,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _tvInitialized.value = true
                 _isServerDisconnected.value = false
                 viewModelScope.launch(Dispatchers.IO) {
-                    offlineCache.update(channels = items.take(500))
+                    offlineCache.update(channels = items.take(200))
                 }
                 _playback.value?.takeIf { !it.isMixMode }?.let { session ->
                     val index = items.indexOfFirst { it.id == session.channel.id }
@@ -1401,7 +1382,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         zapMoreJob = viewModelScope.launch {
             _tvLoadingMore.value = true
             try {
-                val pageSize = 250
+                val pageSize = 120
                 val page = api.channels(
                     country = zapCountryCode,
                     type = "live",

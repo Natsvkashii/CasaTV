@@ -1,10 +1,10 @@
 /* CasaTV Web App — Unified PC, Tablet & Smartphone Client matching Android TV & Mobile */
 
 import { WORLD_MAP_GRATICULE, WORLD_MAP_REGIONS } from './world-map-data.js?v=26.11.025';
-import { startWebLoadersDriver, createZappingLoaderHtml, runWebStartupSplash } from './tv-animations.js?v=26.12.007';
+import { startWebLoadersDriver, createZappingLoaderHtml, runWebStartupSplash } from './tv-animations.js?v=26.12.008';
 
 const GITHUB_REPO = 'Natsvkashii/CasaTV';
-const WEB_APP_VERSION = '26.12.007';
+const WEB_APP_VERSION = '26.12.008';
 const LOW_RAM_WEB =
   typeof navigator !== 'undefined' &&
   Number(navigator.deviceMemory || 0) > 0 &&
@@ -1602,6 +1602,7 @@ async function loadChannels({ reset = true } = {}) {
       offset: String(offset),
       sort: 'number',
       type: 'live',
+      paginated: '1',
     });
     if (state.tvCountry && (reset || !state.channelsFallback)) qs.set('country', state.tvCountry);
     let data = await api(`/api/channels?${qs.toString()}`);
@@ -3055,8 +3056,11 @@ async function selectActiveProfile(prof) {
   updateShellChrome();
   renderCurrentScreen();
   try {
-    await loadServerConfig().catch(() => {});
-    await Promise.all([loadChannels({ reset: true }), loadFavorites()]);
+    await Promise.all([
+      loadServerConfig().catch(() => {}),
+      loadChannels({ reset: true }),
+      loadFavorites(),
+    ]);
   } catch (_) {
     // Channel errors are handled inside loadChannels()
   }
@@ -8765,6 +8769,12 @@ function bindGlobalEvents() {
   });
 
   setupModalScrollContainment();
+
+  window.addEventListener('hashchange', () => {
+    const h = window.location.hash.replace(/^#\/?/, '');
+    const target = h === 'favorites' || h === 'settings' || h === 'vod' ? h : 'channels';
+    if (target !== state.page) navigate(target);
+  });
 }
 
 function syncModalScrollLock() {
@@ -8859,11 +8869,27 @@ async function bootData() {
       openProfileGate(false, { fromSplash: true });
     } else if (needsGate && state.profiles.length > 0) {
       openProfileGate(false);
+    } else if (state.page === 'settings') {
+      renderCurrentScreen();
+      loadFavorites().catch(() => {});
+      loadChannels({ reset: true }).catch(() => {});
+    } else if (state.page === 'vod') {
+      renderCurrentScreen();
+      loadVodContinue().then(() => { if (state.page === 'vod') renderCurrentScreen(); }).catch(() => {});
+      loadVodCategories().then(() => { if (state.page === 'vod') renderCurrentScreen(); }).catch(() => {});
+      if (!state.vodItems.length) loadVodCatalog({ reset: true });
+      loadFavorites().catch(() => {});
+    } else if (state.page === 'favorites') {
+      renderCurrentScreen();
+      loadFavorites().catch(() => {});
+      loadChannels({ reset: true }).catch(() => {});
     } else {
+      state.channelsLoading = true;
+      renderCurrentScreen();
       await Promise.all([loadChannels({ reset: true }), loadFavorites()]);
     }
     if (state.adminUnlocked) {
-      await refreshSystemStatus();
+      refreshSystemStatus().catch(() => {});
     }
     if (state.systemPollTimer) clearInterval(state.systemPollTimer);
     state.systemPollTimer = setInterval(() => {

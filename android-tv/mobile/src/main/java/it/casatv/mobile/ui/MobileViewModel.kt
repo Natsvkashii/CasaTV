@@ -454,7 +454,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
             val baseUrl = found.baseUrl
             prefs.edit().putString(KEY_LAST_SERVER_URL, baseUrl).apply()
             val favs = repo.getFavoriteUrls()
-            val fetched = runCatching { serverClient.fetchChannels(baseUrl, favs) }.getOrNull()
+            val fetched = runCatching { serverClient.fetchChannels(baseUrl, favs, limit = 180, offset = 0) }.getOrNull()
             if (fetched == null) {
                 disconnectServerSilently()
                 _state.update { it.copy(startupPreloadReady = true) }
@@ -493,6 +493,17 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
             rebuildChannelList()
             if (_state.value.vodMode) {
                 loadVodCatalog(reset = true)
+            }
+            if (fetched.size >= 180) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    val extra = runCatching {
+                        serverClient.fetchChannels(baseUrl, favs, limit = 800, offset = fetched.size)
+                    }.getOrNull().orEmpty()
+                    if (extra.isNotEmpty()) {
+                        serverChannelsCache = (fetched + extra).distinctBy { it.id }
+                        rebuildChannelList()
+                    }
+                }
             }
         }
     }
