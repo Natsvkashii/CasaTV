@@ -257,6 +257,7 @@ class ServerDatabase private constructor(context: Context) :
         createSearchIndexTables(db)
         createLiveCanonicalTable(db)
         createDiagnosticLogsTable(db)
+        createAutonomousQueueTable(db)
         createExtraTables(db)
     }
 
@@ -971,6 +972,7 @@ class ServerDatabase private constructor(context: Context) :
         createSearchIndexTables(db)
         createLiveCanonicalTable(db)
         createDiagnosticLogsTable(db)
+        createAutonomousQueueTable(db)
         createExtraTables(db)
         runCatching { db.execSQL("CREATE INDEX IF NOT EXISTS idx_channels_tvg_id ON channels(tvg_id)") }
         runCatching { db.execSQL("CREATE INDEX IF NOT EXISTS idx_channels_name_nocase ON channels(name COLLATE NOCASE)") }
@@ -1078,6 +1080,35 @@ class ServerDatabase private constructor(context: Context) :
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_diag_code_ts ON diagnostic_logs(code, ts_ms)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_diag_channel_ts ON diagnostic_logs(channel_id, ts_ms)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_diag_device_ts ON diagnostic_logs(device_id, ts_ms)")
+    }
+
+    private fun createAutonomousQueueTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS autonomous_link_queue (
+                id TEXT PRIMARY KEY,
+                url TEXT NOT NULL,
+                normalized_url TEXT NOT NULL UNIQUE,
+                host TEXT NOT NULL DEFAULT '',
+                label TEXT NOT NULL DEFAULT '',
+                source_kind TEXT NOT NULL DEFAULT 'paste',
+                status TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                distinct_days TEXT NOT NULL DEFAULT '',
+                time_slots TEXT NOT NULL DEFAULT '',
+                next_attempt_at INTEGER NOT NULL DEFAULT 0,
+                last_attempt_at INTEGER NOT NULL DEFAULT 0,
+                first_failed_at INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT NOT NULL DEFAULT '',
+                playlist_id TEXT NOT NULL DEFAULT '',
+                content_hash TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_auto_queue_status_next ON autonomous_link_queue(status, next_attempt_at)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_auto_queue_host ON autonomous_link_queue(host)")
     }
 
     private fun createExtraTables(db: SQLiteDatabase) {
@@ -1998,6 +2029,19 @@ class ServerDatabase private constructor(context: Context) :
             .onFailure { Log.w("CasaDB", "warmCatalogStats failed: ${it.message}") }
     }
 
+    /** Fast non-blocking warmup from persisted catalog_stats_v2 without running a full-table scan. */
+    fun warmPersistedCatalogStatsOnly() {
+        if (statsCache != null || staleStatsCache != null) return
+        runCatching {
+            loadPersistedCatalogStats()?.let { persisted ->
+                statsCache = persisted
+                staleStatsCache = persisted
+                lastKnownChannelCount = persisted.channelCount
+                lastStatsRefreshCompletedAtMs = System.currentTimeMillis()
+            }
+        }
+    }
+
     private fun triggerBackgroundStatsRefresh() {
         if (staleStatsCache != null && System.currentTimeMillis() - lastStatsRefreshCompletedAtMs < 180_000L) {
             return
@@ -2143,7 +2187,7 @@ class ServerDatabase private constructor(context: Context) :
                     }
                     staleStatsCache = candidate
                     lastStatsRefreshCompletedAtMs = System.currentTimeMillis()
-                    if (totalStreams > 0 && useCanon && statsGeneration.get() == genBefore) {
+                    if (totalStreams > 0 && statsGeneration.get() == genBefore) {
                         savePersistedCatalogStats(candidate)
                     }
                     val elapsedMs = System.currentTimeMillis() - startedMs
@@ -2242,9 +2286,15 @@ class ServerDatabase private constructor(context: Context) :
         )
     }
 
-    /** Non-blocking summary for /healthz watchdog probes during large DB transactions. */
+    /** Non-blocking summary for /healthz, /api/config, and /api/system probes during large DB transactions. */
     fun fastCatalogStatsSummary(): CatalogStatsSummary {
-        val s = statsCache ?: staleStatsCache?.also { triggerBackgroundStatsRefresh() }
+        val s = statsCache
+            ?: staleStatsCache?.also { triggerBackgroundStatsRefresh() }
+            ?: loadPersistedCatalogStats()?.also { persisted ->
+                staleStatsCache = persisted
+                lastKnownChannelCount = persisted.channelCount
+                triggerBackgroundStatsRefresh()
+            }
         if (s != null) {
             return CatalogStatsSummary(
                 liveChannels = s.channelCount,
@@ -3050,9 +3100,9 @@ class ServerDatabase private constructor(context: Context) :
 
     fun channelCountryCount(): Int = computeCatalogStats().countryCount
 
-    fun channelCountsByCountry(): List<Pair<String, Int>> = computeCatalogStats().byCountry
+    fun channelCountsByCountry(): List<Pair<String, Int>> = fastCatalogStatsSummary().byCountry
 
-    fun channelCountsByLanguage(): List<Pair<String, Int>> = computeCatalogStats().byLanguage
+    fun channelCountsByLanguage(): List<Pair<String, Int>> = fastCatalogStatsSummary().byLanguage
 
     /** Replaces the whole playlist: channels removed upstream disappear here too. */
     fun replaceChannels(channels: List<IptvChannel>) {
@@ -3120,7 +3170,7 @@ class ServerDatabase private constructor(context: Context) :
         }
     }
 
-    fun channelCountsByCategory(): List<Pair<String, Int>> = computeCatalogStats().byCategory
+    fun channelCountsByCategory(): List<Pair<String, Int>> = fastCatalogStatsSummary().byCategory
 
     /* ------------------------------------------------------------------ */
     /* Connected devices                                                   */
@@ -5336,6 +5386,10 @@ class ServerDatabase private constructor(context: Context) :
         }
     }
 
+    fun deleteAllDiagnosticLogs(): Int = synchronized(writeLock) {
+        writableDatabase.delete("diagnostic_logs", null, null)
+    }
+
     fun queryDiagnosticLogs(
         sinceMs: Long,
         untilMs: Long? = null,
@@ -5853,8 +5907,601 @@ class ServerDatabase private constructor(context: Context) :
         }
     }
 
+    /* ------------------------------------------------------------------ */
+    /* Autonomous Source Queue & Smart Stream Deduplication               */
+    /* ------------------------------------------------------------------ */
+
+    fun resetStuckDownloadingAutonomousLinks(): Int = synchronized(writeLock) {
+        val db = writableDatabase
+        val now = System.currentTimeMillis() / 1000
+        db.compileStatement(
+            "UPDATE autonomous_link_queue SET status = 'pending', next_attempt_at = 0, updated_at = ? WHERE status = 'downloading'",
+        ).use { st ->
+            st.bindLong(1, now)
+            st.executeUpdateDelete()
+        }
+    }
+
+    fun upsertAutonomousLinks(seeds: List<AutonomousLinkSeed>): AutonomousIngestDbResult {
+        if (seeds.isEmpty()) return AutonomousIngestDbResult(0, 0, 0)
+        return synchronized(writeLock) {
+            val db = writableDatabase
+            val importedUrls = HashSet<String>()
+            db.rawQuery(
+                "SELECT url, status FROM playlists WHERE url IS NOT NULL AND url != ''",
+                null,
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val st = c.getString(1).orEmpty()
+                    if (st == "ok" || st == "warn" || st == "importing") {
+                        val norm = normalizePlaylistUrl(c.getString(0).orEmpty())
+                        if (norm.isNotBlank()) importedUrls.add(norm)
+                    }
+                }
+            }
+            val queuedUrls = HashSet<String>()
+            db.rawQuery("SELECT normalized_url FROM autonomous_link_queue", null).use { c ->
+                while (c.moveToNext()) {
+                    c.getString(0)?.takeIf { it.isNotBlank() }?.let { queuedUrls.add(it) }
+                }
+            }
+            var inserted = 0
+            var alreadyQueued = 0
+            var alreadyImported = 0
+            val seenBatch = HashSet<String>(seeds.size)
+            val now = System.currentTimeMillis() / 1000
+            db.beginTransaction()
+            try {
+                db.compileStatement(
+                    """
+                    INSERT OR IGNORE INTO autonomous_link_queue
+                    (id, url, normalized_url, host, label, source_kind, status, attempts, distinct_days, time_slots,
+                     next_attempt_at, last_attempt_at, first_failed_at, last_error, playlist_id, content_hash, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, '', '', 0, 0, 0, '', '', '', ?, ?)
+                    """.trimIndent(),
+                ).use { ins ->
+                    for (seed in seeds) {
+                        val norm = seed.normalizedUrl.ifBlank { normalizePlaylistUrl(seed.url) }
+                        if (norm.isBlank() || !seenBatch.add(norm)) continue
+                        if (norm in importedUrls) {
+                            alreadyImported++
+                            continue
+                        }
+                        if (norm in queuedUrls) {
+                            alreadyQueued++
+                            continue
+                        }
+                        val id = "alq_" + UUID.randomUUID().toString().replace("-", "").take(12)
+                        ins.clearBindings()
+                        ins.bindString(1, id)
+                        ins.bindString(2, seed.url)
+                        ins.bindString(3, norm)
+                        ins.bindString(4, seed.host.lowercase(Locale.US))
+                        ins.bindString(5, seed.label.take(120))
+                        ins.bindString(6, seed.sourceKind.take(32))
+                        ins.bindLong(7, now)
+                        ins.bindLong(8, now)
+                        if (ins.executeInsert() != -1L) {
+                            inserted++
+                            queuedUrls.add(norm)
+                        } else {
+                            alreadyQueued++
+                        }
+                    }
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+            AutonomousIngestDbResult(
+                inserted = inserted,
+                alreadyQueued = alreadyQueued,
+                alreadyImported = alreadyImported,
+            )
+        }
+    }
+
+    private fun readAutonomousLinkRow(c: Cursor): AutonomousLinkEntry {
+        val daysRaw = c.getString(8).orEmpty()
+        val slotsRaw = c.getString(9).orEmpty()
+        return AutonomousLinkEntry(
+            id = c.getString(0),
+            url = c.getString(1),
+            normalizedUrl = c.getString(2),
+            host = c.getString(3).orEmpty(),
+            label = c.getString(4).orEmpty(),
+            sourceKind = c.getString(5).orEmpty(),
+            status = c.getString(6).orEmpty(),
+            attempts = c.getInt(7),
+            distinctDays = daysRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() },
+            timeSlots = slotsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() },
+            nextAttemptAt = c.getLong(10),
+            lastAttemptAt = c.getLong(11),
+            firstFailedAt = c.getLong(12),
+            lastError = c.getString(13).orEmpty(),
+            playlistId = c.getString(14).orEmpty(),
+            contentHash = c.getString(15).orEmpty(),
+            createdAt = c.getLong(16),
+            updatedAt = c.getLong(17),
+        )
+    }
+
+    fun pickNextDueAutonomousLinks(
+        nowSec: Long,
+        limit: Int,
+        excludedHosts: Set<String>,
+    ): List<AutonomousLinkEntry> {
+        if (limit <= 0) return emptyList()
+        val selected = ArrayList<AutonomousLinkEntry>(limit)
+        val pickedHosts = HashSet<String>(excludedHosts)
+        readableDatabase.rawQuery(
+            """
+            SELECT id, url, normalized_url, host, label, source_kind, status, attempts,
+                   distinct_days, time_slots, next_attempt_at, last_attempt_at, first_failed_at,
+                   last_error, playlist_id, content_hash, created_at, updated_at
+            FROM autonomous_link_queue
+            WHERE status IN ('pending', 'retry_wait') AND next_attempt_at <= ?
+            ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, next_attempt_at ASC, attempts ASC, created_at ASC
+            LIMIT 300
+            """.trimIndent(),
+            arrayOf(nowSec.toString()),
+        ).use { c ->
+            while (c.moveToNext() && selected.size < limit) {
+                val entry = readAutonomousLinkRow(c)
+                val hostKey = entry.host.lowercase(Locale.US)
+                if (hostKey.isNotEmpty() && hostKey in pickedHosts) continue
+                selected.add(entry)
+                if (hostKey.isNotEmpty()) pickedHosts.add(hostKey)
+            }
+        }
+        return selected
+    }
+
+    fun markAutonomousLinkDownloading(id: String, nowSec: Long) = synchronized(writeLock) {
+        writableDatabase.compileStatement(
+            "UPDATE autonomous_link_queue SET status = 'downloading', last_attempt_at = ?, updated_at = ? WHERE id = ?",
+        ).use { st ->
+            st.bindLong(1, nowSec)
+            st.bindLong(2, nowSec)
+            st.bindString(3, id)
+            st.executeUpdateDelete()
+        }
+    }
+
+    fun markAutonomousLinkImported(id: String, playlistId: String, contentHash: String, nowSec: Long) =
+        synchronized(writeLock) {
+            writableDatabase.compileStatement(
+                """
+                UPDATE autonomous_link_queue
+                SET status = 'imported', playlist_id = ?, content_hash = ?, last_error = '',
+                    next_attempt_at = 0, updated_at = ?
+                WHERE id = ?
+                """.trimIndent(),
+            ).use { st ->
+                st.bindString(1, playlistId)
+                st.bindString(2, contentHash)
+                st.bindLong(3, nowSec)
+                st.bindString(4, id)
+                st.executeUpdateDelete()
+            }
+        }
+
+    fun markAutonomousLinkDuplicate(id: String, reason: String, contentHash: String, nowSec: Long) =
+        synchronized(writeLock) {
+            writableDatabase.compileStatement(
+                """
+                UPDATE autonomous_link_queue
+                SET status = 'duplicate', content_hash = ?, last_error = ?,
+                    next_attempt_at = 0, updated_at = ?
+                WHERE id = ?
+                """.trimIndent(),
+            ).use { st ->
+                st.bindString(1, contentHash)
+                st.bindString(2, reason.take(280))
+                st.bindLong(3, nowSec)
+                st.bindString(4, id)
+                st.executeUpdateDelete()
+            }
+        }
+
+    /**
+     * Records a failed attempt for an autonomous link.
+     * Deletes the link permanently if it failed >= 6 times across >= 4 distinct days
+     * and >= 3 distinct time-of-day bands spanning at least 4 days, returning true when pruned.
+     */
+    fun recordAutonomousLinkFailure(
+        id: String,
+        error: String,
+        nowSec: Long,
+        dayKey: String,
+        timeSlot: String,
+        nextAttemptAt: Long,
+    ): Boolean = synchronized(writeLock) {
+        val db = writableDatabase
+        var curAttempts = 0
+        var curDaysRaw = ""
+        var curSlotsRaw = ""
+        var firstFailed = 0L
+        db.rawQuery(
+            "SELECT attempts, distinct_days, time_slots, first_failed_at FROM autonomous_link_queue WHERE id = ?",
+            arrayOf(id),
+        ).use { c ->
+            if (!c.moveToFirst()) return@synchronized false
+            curAttempts = c.getInt(0)
+            curDaysRaw = c.getString(1).orEmpty()
+            curSlotsRaw = c.getString(2).orEmpty()
+            firstFailed = c.getLong(3)
+        }
+        val newAttempts = curAttempts + 1
+        val newFirstFailed = if (firstFailed > 0L) firstFailed else nowSec
+        val days = LinkedHashSet<String>().apply {
+            curDaysRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.forEach { add(it) }
+            if (dayKey.isNotBlank()) add(dayKey.trim())
+        }
+        val slots = LinkedHashSet<String>().apply {
+            curSlotsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.forEach { add(it) }
+            if (timeSlot.isNotBlank()) add(timeSlot.trim())
+        }
+        val spanSec = (nowSec - newFirstFailed).coerceAtLeast(0L)
+        val shouldPruneDead = newAttempts >= 6 &&
+            days.size >= 4 &&
+            slots.size >= 3 &&
+            spanSec >= 4L * 86_400L
+
+        if (shouldPruneDead) {
+            db.beginTransaction()
+            try {
+                db.delete("autonomous_link_queue", "id = ?", arrayOf(id))
+                val prevPruned = db.rawQuery(
+                    "SELECT val FROM search_meta WHERE key = 'auto_queue_pruned_count'",
+                    null,
+                ).use { if (it.moveToFirst()) it.getString(0).toIntOrNull() ?: 0 else 0 }
+                db.execSQL(
+                    "INSERT OR REPLACE INTO search_meta(key, val) VALUES ('auto_queue_pruned_count', ?)",
+                    arrayOf((prevPruned + 1).toString()),
+                )
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+            return@synchronized true
+        }
+
+        db.compileStatement(
+            """
+            UPDATE autonomous_link_queue
+            SET status = 'retry_wait',
+                attempts = ?,
+                distinct_days = ?,
+                time_slots = ?,
+                next_attempt_at = ?,
+                last_attempt_at = ?,
+                first_failed_at = ?,
+                last_error = ?,
+                updated_at = ?
+            WHERE id = ?
+            """.trimIndent(),
+        ).use { st ->
+            st.bindLong(1, newAttempts.toLong())
+            st.bindString(2, days.joinToString(","))
+            st.bindString(3, slots.joinToString(","))
+            st.bindLong(4, nextAttemptAt)
+            st.bindLong(5, nowSec)
+            st.bindLong(6, newFirstFailed)
+            st.bindString(7, error.take(280))
+            st.bindLong(8, nowSec)
+            st.bindString(9, id)
+            st.executeUpdateDelete()
+        }
+        false
+    }
+
+    fun listAutonomousLinks(
+        statusFilter: String = "",
+        query: String = "",
+        limit: Int = 100,
+        offset: Int = 0,
+    ): List<AutonomousLinkEntry> {
+        val clauses = ArrayList<String>(2)
+        val args = ArrayList<String>(5)
+        val st = statusFilter.trim().lowercase(Locale.US)
+        if (st.isNotEmpty() && st != "all") {
+            clauses.add("status = ?")
+            args.add(st)
+        }
+        val q = query.trim().lowercase(Locale.US)
+        if (q.isNotEmpty()) {
+            clauses.add("(LOWER(url) LIKE ? OR LOWER(host) LIKE ? OR LOWER(label) LIKE ? OR LOWER(last_error) LIKE ?)")
+            val like = "%$q%"
+            args.add(like)
+            args.add(like)
+            args.add(like)
+            args.add(like)
+        }
+        val whereSql = if (clauses.isEmpty()) "" else "WHERE " + clauses.joinToString(" AND ")
+        val lim = limit.coerceIn(1, 300)
+        val off = offset.coerceAtLeast(0)
+        args.add(lim.toString())
+        args.add(off.toString())
+        return readableDatabase.rawQuery(
+            """
+            SELECT id, url, normalized_url, host, label, source_kind, status, attempts,
+                   distinct_days, time_slots, next_attempt_at, last_attempt_at, first_failed_at,
+                   last_error, playlist_id, content_hash, created_at, updated_at
+            FROM autonomous_link_queue
+            $whereSql
+            ORDER BY CASE status
+                WHEN 'downloading' THEN 0
+                WHEN 'pending' THEN 1
+                WHEN 'retry_wait' THEN 2
+                WHEN 'imported' THEN 3
+                ELSE 4
+            END, next_attempt_at ASC, updated_at DESC
+            LIMIT ? OFFSET ?
+            """.trimIndent(),
+            args.toTypedArray(),
+        ).use { c -> c.mapAll(::readAutonomousLinkRow) }
+    }
+
+    fun autonomousQueueStats(): AutonomousQueueStats {
+        val db = readableDatabase
+        var pending = 0
+        var downloading = 0
+        var retryWait = 0
+        var imported = 0
+        var duplicate = 0
+        db.rawQuery(
+            "SELECT status, COUNT(*) FROM autonomous_link_queue GROUP BY status",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                val st = c.getString(0).orEmpty()
+                val cnt = c.getInt(1)
+                when (st) {
+                    "pending" -> pending += cnt
+                    "downloading" -> downloading += cnt
+                    "retry_wait" -> retryWait += cnt
+                    "imported" -> imported += cnt
+                    "duplicate" -> duplicate += cnt
+                }
+            }
+        }
+        var prunedDead = 0
+        var lastSummary = ""
+        var lastDedupeAt = 0L
+        runCatching {
+            db.rawQuery(
+                "SELECT key, val FROM search_meta WHERE key IN ('auto_queue_pruned_count', 'auto_last_dedupe_summary', 'auto_last_dedupe_at')",
+                null,
+            ).use { c ->
+                while (c.moveToNext()) {
+                    when (c.getString(0)) {
+                        "auto_queue_pruned_count" -> prunedDead = c.getString(1).toIntOrNull() ?: 0
+                        "auto_last_dedupe_summary" -> lastSummary = c.getString(1).orEmpty()
+                        "auto_last_dedupe_at" -> lastDedupeAt = c.getString(1).toLongOrNull() ?: 0L
+                    }
+                }
+            }
+        }
+        return AutonomousQueueStats(
+            pending = pending,
+            downloading = downloading,
+            retryWait = retryWait,
+            imported = imported,
+            duplicate = duplicate,
+            total = pending + downloading + retryWait + imported + duplicate,
+            prunedDead = prunedDead,
+            lastDedupeSummary = lastSummary,
+            lastDedupeAt = lastDedupeAt,
+        )
+    }
+
+    fun retryAutonomousLinkNow(id: String): Boolean = synchronized(writeLock) {
+        val now = System.currentTimeMillis() / 1000
+        writableDatabase.compileStatement(
+            "UPDATE autonomous_link_queue SET status = 'pending', next_attempt_at = 0, updated_at = ? WHERE id = ?",
+        ).use { st ->
+            st.bindLong(1, now)
+            st.bindString(2, id)
+            st.executeUpdateDelete() > 0
+        }
+    }
+
+    fun forceRetryDueNow(): Int = synchronized(writeLock) {
+        val now = System.currentTimeMillis() / 1000
+        writableDatabase.compileStatement(
+            "UPDATE autonomous_link_queue SET next_attempt_at = 0, updated_at = ? WHERE status = 'retry_wait'",
+        ).use { st ->
+            st.bindLong(1, now)
+            st.executeUpdateDelete()
+        }
+    }
+
+    fun deleteAutonomousLink(id: String): Boolean = synchronized(writeLock) {
+        writableDatabase.delete("autonomous_link_queue", "id = ?", arrayOf(id)) > 0
+    }
+
+    fun clearCompletedAutonomousLinks(): Int = synchronized(writeLock) {
+        writableDatabase.delete(
+            "autonomous_link_queue",
+            "status IN ('imported', 'duplicate')",
+            null,
+        )
+    }
+
+    fun extractXtreamMirrorKey(url: String, contentType: String): String? {
+        val m = XTREAM_MIRROR_KEY_RE.find(url.trim()) ?: return null
+        val host = m.groupValues[1].lowercase(Locale.US)
+        val rawType = m.groupValues[2].lowercase(Locale.US)
+        val streamId = m.groupValues[3]
+        if (host.isBlank() || streamId.isBlank()) return null
+        val resolvedType = rawType.ifBlank { contentType.lowercase(Locale.US).ifBlank { "live" } }
+        return "$host|$resolvedType|$streamId"
+    }
+
+    private fun deleteChannelIdsChunked(ids: List<String>, protectedFavs: Set<String>): Int {
+        if (ids.isEmpty()) return 0
+        val targets = if (protectedFavs.isEmpty()) ids else ids.filter { it !in protectedFavs }
+        if (targets.isEmpty()) return 0
+        var removedTotal = 0
+        for (batch in targets.chunked(400)) {
+            val placeholders = batch.joinToString(",") { "?" }
+            val args = batch.toTypedArray()
+            synchronized(writeLock) {
+                val db = writableDatabase
+                db.beginTransaction()
+                try {
+                    db.execSQL("DELETE FROM playlist_channels WHERE channel_id IN ($placeholders)", args)
+                    db.execSQL("DELETE FROM live_canonical_map WHERE channel_id IN ($placeholders)", args)
+                    db.execSQL("DELETE FROM channels WHERE id IN ($placeholders)", args)
+                    val ch = db.compileStatement("SELECT changes()").use { it.simpleQueryForLong().toInt() }
+                    removedTotal += ch
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
+                }
+            }
+            runCatching { Thread.sleep(10L) }
+        }
+        return removedTotal
+    }
+
+    fun cleanupDuplicateStreamsIncremental(
+        shouldPause: () -> Boolean,
+        onProgress: (phase: String, scanned: Int, removedPlaylists: Int, removedOrphans: Int, removedStreams: Int) -> Unit,
+    ): StreamDedupeResult {
+        val startedMs = System.currentTimeMillis()
+        onProgress("playlists", 0, 0, 0, 0)
+        val removedPlaylists = runCatching { deduplicatePlaylists().removedCount }.getOrDefault(0)
+        val protectedFavs = listFavoriteChannelIds()
+        var scannedRows = 0
+        var removedOrphans = 0
+        var removedStreams = 0
+        var sinceWal = 0
+
+        fun waitWhilePlayback() {
+            while (shouldPause()) {
+                runCatching { Thread.sleep(1_500L) }
+            }
+        }
+
+        // Phase 2: orphan channels no longer referenced in playlist_channels
+        val maxRowId = readableDatabase.rawQuery("SELECT COALESCE(MAX(rowid), 0) FROM channels", null).use {
+            if (it.moveToFirst()) it.getLong(0) else 0L
+        }
+        var cursorRowId = 0L
+        while (cursorRowId < maxRowId) {
+            waitWhilePlayback()
+            val endRowId = (cursorRowId + 5_000L).coerceAtMost(maxRowId)
+            val orphanIds = ArrayList<String>(256)
+            readableDatabase.rawQuery(
+                """
+                SELECT c.id FROM channels c
+                WHERE c.rowid > ? AND c.rowid <= ?
+                  AND NOT EXISTS (SELECT 1 FROM playlist_channels pc WHERE pc.channel_id = c.id)
+                """.trimIndent(),
+                arrayOf(cursorRowId.toString(), endRowId.toString()),
+            ).use { c ->
+                while (c.moveToNext()) orphanIds += c.getString(0)
+            }
+            if (orphanIds.isNotEmpty()) {
+                val del = deleteChannelIdsChunked(orphanIds, protectedFavs)
+                removedOrphans += del
+                sinceWal += del
+                if (sinceWal >= 25_000) {
+                    sinceWal = 0
+                    checkpointWal(truncate = false)
+                }
+            }
+            cursorRowId = endRowId
+            onProgress("orphans", scannedRows, removedPlaylists, removedOrphans, removedStreams)
+        }
+
+        // Phase 3: redundant Xtream mirror copies (keep up to 4 live / 2 VOD per host+type+streamId)
+        val seenMirrorCounts = HashMap<String, Int>(65_536)
+        cursorRowId = 0L
+        while (cursorRowId < maxRowId) {
+            waitWhilePlayback()
+            val endRowId = (cursorRowId + 25_000L).coerceAtMost(maxRowId)
+            val dupIds = ArrayList<String>(512)
+            readableDatabase.rawQuery(
+                "SELECT rowid, id, url, content_type FROM channels WHERE rowid > ? AND rowid <= ? ORDER BY rowid ASC",
+                arrayOf(cursorRowId.toString(), endRowId.toString()),
+            ).use { c ->
+                while (c.moveToNext()) {
+                    scannedRows++
+                    val id = c.getString(1) ?: continue
+                    val url = c.getString(2).orEmpty()
+                    val ct = c.getString(3).orEmpty()
+                    val key = extractXtreamMirrorKey(url, ct) ?: continue
+                    val cur = seenMirrorCounts[key] ?: 0
+                    val maxKeep = if (ct.equals("movie", true) || ct.equals("series", true)) 2 else 4
+                    if (cur >= maxKeep) {
+                        dupIds.add(id)
+                    } else {
+                        if (seenMirrorCounts.size > 250_000) {
+                            seenMirrorCounts.clear()
+                        }
+                        seenMirrorCounts[key] = cur + 1
+                    }
+                }
+            }
+            if (dupIds.isNotEmpty()) {
+                val del = deleteChannelIdsChunked(dupIds, protectedFavs)
+                removedStreams += del
+                sinceWal += del
+                if (sinceWal >= 25_000) {
+                    sinceWal = 0
+                    checkpointWal(truncate = false)
+                }
+            }
+            cursorRowId = endRowId
+            onProgress("streams", scannedRows, removedPlaylists, removedOrphans, removedStreams)
+            runCatching { Thread.sleep(15L) }
+        }
+
+        // Phase 4: refresh playlist channel counts + search/stats state
+        onProgress("finalize", scannedRows, removedPlaylists, removedOrphans, removedStreams)
+        val totalDeleted = removedOrphans + removedStreams
+        if (removedPlaylists > 0 || totalDeleted > 0) {
+            synchronized(writeLock) {
+                val wdb = writableDatabase
+                wdb.execSQL(
+                    """
+                    UPDATE playlists
+                    SET channel_count = COALESCE((SELECT COUNT(*) FROM playlist_channels pc WHERE pc.playlist_id = playlists.id), 0)
+                    """.trimIndent(),
+                )
+                if (totalDeleted > 0) {
+                    resetSearchIndexLocked(wdb)
+                }
+            }
+            checkpointWal(truncate = true)
+            invalidateCatalogCache()
+        }
+        val durationMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
+        val nowSec = System.currentTimeMillis() / 1000
+        val summary = "Playlist rimosse: $removedPlaylists · Orfani rimossi: $removedOrphans · Flussi duplicati rimossi: $removedStreams (${durationMs / 1000}s)"
+        synchronized(writeLock) {
+            val wdb = writableDatabase
+            wdb.execSQL("INSERT OR REPLACE INTO search_meta(key, val) VALUES ('auto_last_dedupe_summary', ?)", arrayOf(summary))
+            wdb.execSQL("INSERT OR REPLACE INTO search_meta(key, val) VALUES ('auto_last_dedupe_at', ?)", arrayOf(nowSec.toString()))
+        }
+        return StreamDedupeResult(
+            removedPlaylists = removedPlaylists,
+            removedOrphans = removedOrphans,
+            removedDuplicateStreams = removedStreams,
+            scannedRows = scannedRows,
+            durationMs = durationMs,
+        )
+    }
+
     companion object {
         val VALID_ISO_SET = Locale.getISOCountries().toHashSet()
+        private val XTREAM_MIRROR_KEY_RE = Regex(
+            """^https?://([^/]+)/(?:(live|movie|series)/)?[^/]+/[^/]+/(\d+)(?:\.[a-z0-9]+)?(?:\?.*)?$""",
+            RegexOption.IGNORE_CASE,
+        )
         private const val LIVE_CANON_VERSION = "v1"
         private val LIVE_LEADING_TAG_RE = Regex("""^(?:\[([^\]]{2,10})]|\(([^)]{2,10})\)|([A-Za-z0-9]{2,8}(?:-[A-Za-z0-9]{2,4})?))\s*[:|/]\s*""")
         private val LIVE_BRACKET_RE = Regex("""\([^)]*\)|\[[^\]]*]""")

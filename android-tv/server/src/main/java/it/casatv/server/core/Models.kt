@@ -118,3 +118,58 @@ object ServerRuntime {
         _status.value = ServerStatus(running = false, error = error)
     }
 }
+
+data class AutonomousLinkSeed(
+    val url: String,
+    val normalizedUrl: String,
+    val host: String,
+    val label: String,
+    val sourceKind: String = "paste",
+)
+
+data class AutonomousLinkEntry(
+    val id: String,
+    val url: String,
+    val normalizedUrl: String,
+    val host: String,
+    val label: String,
+    val sourceKind: String,
+    val status: String, // pending | downloading | retry_wait | imported | duplicate
+    val attempts: Int,
+    val distinctDays: List<String>,
+    val timeSlots: List<String>,
+    val nextAttemptAt: Long,
+    val lastAttemptAt: Long,
+    val firstFailedAt: Long,
+    val lastError: String,
+    val playlistId: String,
+    val contentHash: String,
+    val createdAt: Long,
+    val updatedAt: Long,
+)
+
+data class AutonomousQueueStats(
+    val pending: Int = 0,
+    val downloading: Int = 0,
+    val retryWait: Int = 0,
+    val imported: Int = 0,
+    val duplicate: Int = 0,
+    val total: Int = 0,
+    val prunedDead: Int = 0,
+    val lastDedupeSummary: String = "",
+    val lastDedupeAt: Long = 0L,
+)
+
+data class AutonomousIngestDbResult(
+    val inserted: Int,
+    val alreadyQueued: Int,
+    val alreadyImported: Int,
+)
+
+data class StreamDedupeResult(
+    val removedPlaylists: Int,
+    val removedOrphans: Int,
+    val removedDuplicateStreams: Int,
+    val scannedRows: Int,
+    val durationMs: Long,
+)

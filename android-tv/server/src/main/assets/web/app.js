@@ -1,10 +1,10 @@
 /* CasaTV Web App — Unified PC, Tablet & Smartphone Client matching Android TV & Mobile */
 
 import { WORLD_MAP_GRATICULE, WORLD_MAP_REGIONS } from './world-map-data.js?v=26.11.025';
-import { startWebLoadersDriver, createZappingLoaderHtml, runWebStartupSplash } from './tv-animations.js?v=26.12.006';
+import { startWebLoadersDriver, createZappingLoaderHtml, runWebStartupSplash } from './tv-animations.js?v=26.12.007';
 
 const GITHUB_REPO = 'Natsvkashii/CasaTV';
-const WEB_APP_VERSION = '26.12.006';
+const WEB_APP_VERSION = '26.12.007';
 const LOW_RAM_WEB =
   typeof navigator !== 'undefined' &&
   Number(navigator.deviceMemory || 0) > 0 &&
@@ -308,6 +308,12 @@ const state = {
   localOverrideChannels: null,
   localSourceLabel: '',
   localSourceError: '',
+  autoSourceMode: 'paste', // 'paste' | 'url' | 'file'
+  autoSourceStatusFilter: 'all',
+  autoSourceQuery: '',
+  autoSourceLastIngest: null,
+  autoSourceData: null,
+  autoSourcePollTimer: null,
   searchQuery: '',
   searchResults: [],
   searchLoading: false,
@@ -408,6 +414,14 @@ const state = {
   hasPlayedCurrentChannel: false,
   relayTunedChannelId: null,
   playerActiveUrl: '',
+  diagLogs: [],
+  diagLogsLoaded: false,
+  diagLogsLoading: false,
+  diagLogsSeverity: '',
+  diagLogsSource: '',
+  diagLogsHours: 24,
+  diagLogsQuery: '',
+  diagLogsError: '',
   relayPlaylistUrl: '',
   cushionTimer: null,
   cushionBuilding: false,
@@ -6096,7 +6110,7 @@ async function submitAdminUnlock(pin) {
       state.adminMustChangePin = false;
       state.adminIsDefaultPin = false;
       state.adminUnlocked = true;
-      await refreshSystemStatus();
+      refreshSystemStatus().catch(() => {});
     }
   } catch (err) {
     state.adminGateError = err.message || t('Password non valida', 'Invalid password');
@@ -6320,6 +6334,14 @@ function renderSettingsScreen(root) {
       icon: `<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="2"></rect><rect x="3" y="13" width="18" height="7" rx="2"></rect></svg>`,
     },
     {
+      id: 'logs',
+      title: t('Log & Errori', 'Logs & Errors', 'Registros y Errores'),
+      sub: state.adminUnlocked
+        ? t('Diagnostica, errori e cronologia', 'Diagnostics, errors & history')
+        : t('Area log protetta da password', 'Password-protected log area'),
+      icon: `<svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="8" y1="13" x2="16" y2="13"></line><line x1="8" y1="17" x2="13" y2="17"></line></svg>`,
+    },
+    {
       id: 'guide',
       title: t('Guida & Info', 'Guide & Info', 'Guía e Info'),
       sub: t('Comandi e versione app', 'Controls & app version'),
@@ -6368,7 +6390,7 @@ function renderSettingsScreen(root) {
     btn.addEventListener('click', () => {
       state.settingsSection = btn.dataset.sec;
       state.adminGateError = '';
-      if ((state.settingsSection === 'sources' || state.settingsSection === 'server') && !state.adminAuthChecked) {
+      if ((state.settingsSection === 'sources' || state.settingsSection === 'server' || state.settingsSection === 'logs') && !state.adminAuthChecked) {
         checkAdminAuthStatus().then(() => renderSettingsScreen(root));
         return;
       }
@@ -6380,9 +6402,14 @@ function renderSettingsScreen(root) {
   });
 
   const detail = $('#settings-detail-pane');
+  if (sec !== 'sources' && state.autoSourcePollTimer) {
+    clearInterval(state.autoSourcePollTimer);
+    state.autoSourcePollTimer = null;
+  }
   if (sec === 'profile') renderSettingsProfile(detail, p);
   else if (sec === 'sources') renderSettingsSources(detail, stats);
   else if (sec === 'server') renderSettingsServer(detail);
+  else if (sec === 'logs') renderSettingsLogs(detail);
   else renderSettingsGuide(detail);
 }
 
@@ -6632,14 +6659,119 @@ function renderSettingsProfile(detail, p) {
   });
 }
 
+function fmtEpochShort(sec) {
+  const s = Number(sec) || 0;
+  if (s <= 0) return '—';
+  const d = new Date(s * 1000);
+  const pad = (v) => String(v).padStart(2, '0');
+  return `${pad(d.getDate())}/${pad(d.getMonth() + 1)} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function fmtAutoSlotLabel(slot) {
+  switch (String(slot || '').toLowerCase()) {
+    case 'night': return t('Notte', 'Night');
+    case 'morning': return t('Mattina', 'Morning');
+    case 'afternoon': return t('Pomeriggio', 'Afternoon');
+    case 'evening': return t('Sera', 'Evening');
+    default: return String(slot || '');
+  }
+}
+
 function renderSettingsSources(detail, stats) {
   const localCount = state.localOverrideChannels?.length || 0;
   const localHasStatus = Boolean(state.localSourceLabel || state.localSourceError || localCount > 0);
   const localIsError = Boolean(state.localSourceError);
   const adminUnlocked = state.adminUnlocked;
+  const mode = state.autoSourceMode || 'paste';
+  const lastIng = state.autoSourceLastIngest;
+
+  const lastIngHtml = lastIng
+    ? `<div class="auto-ingest-banner">${t('Estratti', 'Extracted')} <strong>${fmtNum(lastIng.extractedCount)}</strong> · ${t('Accodati', 'Queued')} <strong>${fmtNum(lastIng.insertedCount)}</strong> · ${t('Già in coda/importati', 'Already queued/imported')} <strong>${fmtNum((lastIng.alreadyQueuedCount || 0) + (lastIng.alreadyImportedCount || 0))}</strong> · ${t('Ignorati (altro testo/link)', 'Ignored')} <strong>${fmtNum(lastIng.ignoredCount)}</strong></div>`
+    : '';
+
+  const autonomousHtml = adminUnlocked
+    ? `
+    <section class="settings-card" id="auto-sources-card">
+      <div class="settings-card-head">
+        <h3>${t('Acquisizione autonoma link & flussi (Solo Web)', 'Autonomous Link & Stream Acquisition (Web Only)', 'Adquisición Autónoma de Enlaces (Solo Web)')}</h3>
+        <p>${t('Incolla testo misto, un link a un file di testo oppure carica un file (.txt, .list, .textClipping, .m3u). Il server filtra solo i link M3U validi, li scarica in autonomia in background, riprova in giorni e orari diversi ed elimina i link morti o flussi doppi.', 'Paste mixed text, a URL pointing to a text file, or upload a links file. The server filters valid M3U links, downloads autonomously in background, retries across days/hours, and prunes dead links & duplicate streams.')}</p>
+      </div>
+
+      <div class="auto-source-tabs" role="tablist">
+        <button type="button" class="auto-source-tab ${mode === 'paste' ? 'active' : ''}" data-auto-mode="paste">${t('Incolla testo', 'Paste text')}</button>
+        <button type="button" class="auto-source-tab ${mode === 'url' ? 'active' : ''}" data-auto-mode="url">${t('Link al testo', 'Text URL')}</button>
+        <button type="button" class="auto-source-tab ${mode === 'file' ? 'active' : ''}" data-auto-mode="file">${t('Carica file link', 'Upload links file')}</button>
+      </div>
+
+      <div class="auto-mode-panel" ${mode === 'paste' ? '' : 'hidden'} data-auto-panel="paste">
+        <textarea id="auto-paste-text" class="casa-input auto-paste-area" rows="5" placeholder="${t('Incolla qui qualsiasi testo, lista o chat contenente link http:// o https://… I link non IPTV/M3U e il resto del testo verranno ignorati automaticamente.', 'Paste any mixed text containing http:// or https:// links… Non-M3U links and surrounding text will be filtered out automatically.')}"></textarea>
+        <div class="setting-row" style="padding:4px 0">
+          <label class="auto-check-label">
+            <input type="checkbox" id="auto-strict-filter" checked />
+            <span>${t('Filtro intelligente solo link M3U/IPTV', 'Smart filter: M3U/IPTV links only')}</span>
+          </label>
+          <div class="btn-row">
+            <small id="auto-paste-preview" style="color:var(--muted)">0 URL</small>
+            <button type="button" class="casa-btn primary sm" id="btn-auto-ingest-paste">${t('Estrai e accoda sul server', 'Extract & Queue on Server')}</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="auto-mode-panel" ${mode === 'url' ? '' : 'hidden'} data-auto-panel="url">
+        <div class="field-row">
+          <input type="url" class="casa-input" id="auto-remote-url" placeholder="${t('https://pastebin.com/raw/... oppure URL file di testo / M3U', 'https://pastebin.com/raw/... or remote text/M3U URL')}" />
+          <button type="button" class="casa-btn primary sm" id="btn-auto-ingest-url">${t('Scarica link dal testo', 'Fetch Links from URL')}</button>
+        </div>
+      </div>
+
+      <div class="auto-mode-panel" ${mode === 'file' ? '' : 'hidden'} data-auto-panel="file">
+        <div class="setting-row">
+          <span style="color:var(--muted);font-size:12.5px">${t('Formati supportati: .txt, .list, .textClipping, .m3u, .m3u8, .csv, .json', 'Supported: .txt, .list, .textClipping, .m3u, .m3u8, .csv, .json')}</span>
+          <label class="casa-btn primary sm" style="cursor:pointer" id="lbl-auto-links-file">
+            ${t('Seleziona uno o più file', 'Pick file(s)')}
+            <input type="file" id="auto-links-file" accept=".txt,.list,.m3u,.m3u8,.textClipping,.csv,.json,text/plain" multiple hidden />
+          </label>
+        </div>
+      </div>
+
+      ${lastIngHtml}
+
+      <div class="auto-queue-divider"></div>
+
+      <div class="setting-row" style="flex-direction:column;align-items:stretch;gap:10px">
+        <div class="diag-log-stats" style="margin-bottom:0" id="auto-queue-pills">
+          <span class="diag-stat-pill">${t('Caricamento coda…', 'Loading queue…')}</span>
+        </div>
+        <div class="btn-row" style="flex-wrap:wrap">
+          <button type="button" class="casa-btn ghost sm" id="btn-auto-run-now">${t('Avvia ciclo ora', 'Run Cycle Now')}</button>
+          <button type="button" class="casa-btn ghost sm" id="btn-auto-retry-all">${t('Riprova falliti ora', 'Retry Failed Now')}</button>
+          <button type="button" class="casa-btn ghost sm" id="btn-auto-dedupe-streams">${t('Pulisci flussi doppi', 'Clean Duplicate Streams')}</button>
+          <button type="button" class="casa-btn ghost sm" id="btn-auto-clear-done">${t('Pulisci completati', 'Clear Done')}</button>
+          <button type="button" class="casa-btn ghost sm" id="btn-auto-refresh">${t('Aggiorna', 'Refresh')}</button>
+        </div>
+      </div>
+
+      <div id="auto-dedupe-banner" class="auto-dedupe-banner" hidden></div>
+
+      <div class="diag-log-toolbar" style="margin-top:6px">
+        <select class="casa-input diag-log-select" id="auto-queue-status-filter">
+          <option value="all" ${(state.autoSourceStatusFilter || 'all') === 'all' ? 'selected' : ''}>${t('Tutti gli stati', 'All statuses')}</option>
+          <option value="pending" ${state.autoSourceStatusFilter === 'pending' ? 'selected' : ''}>${t('In attesa', 'Pending')}</option>
+          <option value="downloading" ${state.autoSourceStatusFilter === 'downloading' ? 'selected' : ''}>${t('In download', 'Downloading')}</option>
+          <option value="retry_wait" ${state.autoSourceStatusFilter === 'retry_wait' ? 'selected' : ''}>${t('Da riprovare (multi-giorno)', 'Retry wait (multi-day)')}</option>
+          <option value="imported" ${state.autoSourceStatusFilter === 'imported' ? 'selected' : ''}>${t('Importati', 'Imported')}</option>
+          <option value="duplicate" ${state.autoSourceStatusFilter === 'duplicate' ? 'selected' : ''}>${t('Duplicati saltati', 'Duplicate skipped')}</option>
+        </select>
+        <input type="search" class="casa-input diag-log-search" id="auto-queue-search" value="${esc(state.autoSourceQuery || '')}" placeholder="${t('Filtra per host, etichetta o errore…', 'Filter by host, label or error…')}" />
+      </div>
+
+      <div id="auto-queue-list" class="auto-queue-list"></div>
+    </section>`
+    : '';
 
   const serverPlaylistsHtml = adminUnlocked
     ? `
+    ${autonomousHtml}
     <section class="settings-card">
       <div class="settings-card-head">
         <h3>${t('Playlist canali M3U', 'M3U Channel Playlists', 'Listas M3U')}</h3>
@@ -7258,8 +7390,264 @@ function renderSettingsSources(detail, stats) {
       if (countLbl) countLbl.textContent = t('Server non raggiungibile', 'Server unreachable');
     }
   }
+  async function drawAutoQueue() {
+    const pillsEl = document.getElementById('auto-queue-pills');
+    const listEl = document.getElementById('auto-queue-list');
+    const dedupeBannerEl = document.getElementById('auto-dedupe-banner');
+    if (!pillsEl || !listEl) return;
+    try {
+      const qs = new URLSearchParams({
+        status: state.autoSourceStatusFilter || 'all',
+        q: (state.autoSourceQuery || '').trim(),
+        limit: '80',
+      });
+      const res = await api(`/api/sources/status?${qs.toString()}`);
+      state.autoSourceData = res;
+      const st = res.stats || {};
+      const ded = res.dedupe || {};
+      pillsEl.innerHTML = `
+        <span class="diag-stat-pill">${t('In attesa', 'Pending')}: <strong>${fmtNum(st.pending || 0)}</strong></span>
+        <span class="diag-stat-pill is-warn">${t('In download', 'Downloading')}: <strong>${fmtNum(st.downloading || 0)}</strong></span>
+        <span class="diag-stat-pill is-error">${t('Da riprovare', 'Retry wait')}: <strong>${fmtNum(st.retryWait || 0)}</strong></span>
+        <span class="diag-stat-pill">${t('Importati', 'Imported')}: <strong>${fmtNum(st.imported || 0)}</strong></span>
+        <span class="diag-stat-pill">${t('Duplicati', 'Duplicates')}: <strong>${fmtNum(st.duplicate || 0)}</strong></span>
+        <span class="diag-stat-pill is-info">${t('Eliminati morti', 'Dead pruned')}: <strong>${fmtNum(st.prunedDead || 0)}</strong></span>
+      `;
+      if (dedupeBannerEl) {
+        if (ded.running) {
+          dedupeBannerEl.hidden = false;
+          dedupeBannerEl.textContent = `${t('Pulizia duplicati DB in corso', 'DB duplicate cleanup running')} (${ded.phase || ''}): ${fmtNum(ded.scannedRows || 0)} ${t('righe analizzate', 'rows scanned')} · ${fmtNum((ded.removedPlaylists || 0) + (ded.removedOrphans || 0) + (ded.removedDuplicateStreams || 0))} ${t('rimossi', 'removed')}`;
+        } else if (st.lastDedupeSummary) {
+          dedupeBannerEl.hidden = false;
+          dedupeBannerEl.textContent = `${t('Ultima pulizia doppi', 'Last dedup')}${st.lastDedupeAt ? ` (${fmtEpochShort(st.lastDedupeAt)})` : ''}: ${st.lastDedupeSummary}`;
+        } else {
+          dedupeBannerEl.hidden = true;
+        }
+      }
+      const items = res.items || [];
+      if (!items.length) {
+        listEl.innerHTML = `<div class="diag-log-empty">${t('Nessun link presente in coda con questi filtri.', 'No links in queue matching current filters.')}</div>`;
+        return;
+      }
+      listEl.innerHTML = items.map((item) => {
+        const badgeCls = item.status === 'imported'
+          ? 'ok'
+          : item.status === 'downloading' || item.status === 'pending'
+            ? 'importing'
+            : item.status === 'retry_wait'
+              ? 'error'
+              : 'warn';
+        const statusLbl = item.status === 'imported'
+          ? t('Importato', 'Imported')
+          : item.status === 'downloading'
+            ? t('In download…', 'Downloading…')
+            : item.status === 'pending'
+              ? t('In coda', 'Queued')
+              : item.status === 'retry_wait'
+                ? t('Da riprovare', 'Retry wait')
+                : t('Duplicato', 'Duplicate');
+        const daysCnt = (item.distinctDays || []).length;
+        const slotsText = (item.timeSlots || []).map(fmtAutoSlotLabel).join(', ');
+        const attemptMeta = item.attempts > 0
+          ? `${item.attempts} ${t('tentativi', 'attempts')} · ${daysCnt} ${t('giorni', 'days')}${slotsText ? ` (${esc(slotsText)})` : ''}`
+          : t('Mai provato', 'Not tried yet');
+        const nextMeta = item.nextAttemptAt > 0 && item.status === 'retry_wait'
+          ? ` · ${t('Prossimo', 'Next')}: ${fmtEpochShort(item.nextAttemptAt)}`
+          : '';
+        return `
+          <div class="auto-queue-row">
+            <div class="playlist-row-meta">
+              <div class="playlist-title-line">
+                <strong>${esc(item.label || item.host || 'M3U')}</strong>
+                <span class="playlist-status-pill ${badgeCls}"><span class="playlist-status-dot"></span>${statusLbl}</span>
+                <span class="playlist-source-badge">${esc(item.host || 'link')}</span>
+              </div>
+              <small class="auto-queue-url">${esc(item.url)}</small>
+              <small style="color:var(--muted)">${attemptMeta}${nextMeta}</small>
+              ${item.lastError ? `<div class="playlist-error-msg">${esc(item.lastError)}</div>` : ''}
+            </div>
+            <div class="btn-row">
+              ${item.status !== 'downloading' ? `<button type="button" class="casa-btn ghost sm" data-auto-retry="${esc(item.id)}">${t('Riprova', 'Retry')}</button>` : ''}
+              <button type="button" class="casa-btn danger sm" data-auto-del="${esc(item.id)}">${t('Elimina', 'Delete')}</button>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      $$('[data-auto-retry]', listEl).forEach((b) =>
+        b.addEventListener('click', async () => {
+          b.disabled = true;
+          try {
+            await api(`/api/sources/${encodeURIComponent(b.dataset.autoRetry)}/retry`, { method: 'POST', body: {} });
+            toast(t('Link rimesso in cima alla coda', 'Link re-queued'));
+            drawAutoQueue();
+          } catch (err) {
+            toast(err.message, 'err');
+            b.disabled = false;
+          }
+        }),
+      );
+      $$('[data-auto-del]', listEl).forEach((b) =>
+        b.addEventListener('click', async () => {
+          b.disabled = true;
+          try {
+            await api(`/api/sources/${encodeURIComponent(b.dataset.autoDel)}`, { method: 'DELETE' });
+            drawAutoQueue();
+          } catch (err) {
+            toast(err.message, 'err');
+            b.disabled = false;
+          }
+        }),
+      );
+    } catch (err) {
+      if (listEl) listEl.innerHTML = `<div class="admin-lock-error">${esc(err.message || t('Errore caricamento coda', 'Error loading queue'))}</div>`;
+    }
+  }
+
+  function startAutoQueuePolling() {
+    if (state.autoSourcePollTimer) return;
+    state.autoSourcePollTimer = setInterval(() => {
+      if (state.page !== 'settings' || state.settingsSection !== 'sources' || !state.adminUnlocked || !document.getElementById('auto-queue-list')) {
+        clearInterval(state.autoSourcePollTimer);
+        state.autoSourcePollTimer = null;
+        return;
+      }
+      drawAutoQueue();
+    }, 6000);
+  }
+
+  $$('[data-auto-mode]', detail).forEach((btn) =>
+    btn.addEventListener('click', () => {
+      state.autoSourceMode = btn.dataset.autoMode || 'paste';
+      $$('[data-auto-mode]', detail).forEach((b) => b.classList.toggle('active', b === btn));
+      $$('[data-auto-panel]', detail).forEach((p) => {
+        p.hidden = p.dataset.autoPanel !== state.autoSourceMode;
+      });
+    }),
+  );
+
+  $('#auto-paste-text')?.addEventListener('input', (e) => {
+    const val = e.target.value || '';
+    const m = val.match(/https?:\/\/[^\s"'<>\]\)]+/gi) || [];
+    const el = document.getElementById('auto-paste-preview');
+    if (el) el.textContent = `${m.length} URL`;
+  });
+
+  $('#btn-auto-ingest-paste')?.addEventListener('click', async () => {
+    const raw = $('#auto-paste-text')?.value || '';
+    if (!raw.trim()) return toast(t('Incolla prima del testo con i link', 'Paste text containing links first'), 'err');
+    const strictFilter = $('#auto-strict-filter')?.checked !== false;
+    const btn = $('#btn-auto-ingest-paste');
+    btn.disabled = true;
+    try {
+      const res = await api('/api/sources/ingest', {
+        method: 'POST',
+        body: { text: raw, sourceKind: 'paste', strictFilter },
+      });
+      state.autoSourceLastIngest = res;
+      if ($('#auto-paste-text')) $('#auto-paste-text').value = '';
+      toast(`${t('Accodati', 'Queued')} ${res.insertedCount} ${t('nuovi link su', 'new links out of')} ${res.extractedCount}`);
+      renderCurrentScreen();
+    } catch (err) {
+      toast(err.message, 'err');
+      btn.disabled = false;
+    }
+  });
+
+  $('#btn-auto-ingest-url')?.addEventListener('click', async () => {
+    const url = ($('#auto-remote-url')?.value || '').trim();
+    if (!url) return toast(t('Inserisci un URL valido', 'Enter a valid URL'), 'err');
+    const btn = $('#btn-auto-ingest-url');
+    btn.disabled = true;
+    try {
+      const res = await api('/api/sources/ingest', {
+        method: 'POST',
+        body: { url, sourceKind: 'remote_text', strictFilter: true },
+      });
+      state.autoSourceLastIngest = res;
+      if ($('#auto-remote-url')) $('#auto-remote-url').value = '';
+      toast(`${t('Estratti', 'Extracted')} ${res.extractedCount} · ${t('Accodati', 'Queued')} ${res.insertedCount}`);
+      renderCurrentScreen();
+    } catch (err) {
+      toast(err.message, 'err');
+      btn.disabled = false;
+    }
+  });
+
+  $('#auto-links-file')?.addEventListener('change', async (e) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (!files.length) return;
+    let totalExtracted = 0;
+    let totalInserted = 0;
+    let totalIgnored = 0;
+    let totalAlready = 0;
+    const base = state.serverUrl && state.serverUrl !== window.location.origin ? state.serverUrl : '';
+    for (const file of files) {
+      try {
+        const hdrs = {};
+        if (state.adminPin) hdrs['X-Admin-Pin'] = state.adminPin;
+        const qs = new URLSearchParams({ filename: file.name || 'links.txt', strictFilter: '1' });
+        const resp = await fetch(`${base}/api/sources/ingest-file?${qs.toString()}`, {
+          method: 'POST',
+          headers: hdrs,
+          body: await file.arrayBuffer(),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+        totalExtracted += data.extractedCount || 0;
+        totalInserted += data.insertedCount || 0;
+        totalIgnored += data.ignoredCount || 0;
+        totalAlready += (data.alreadyQueuedCount || 0) + (data.alreadyImportedCount || 0);
+      } catch (err) {
+        toast(`${file.name}: ${err.message}`, 'err');
+      }
+    }
+    state.autoSourceLastIngest = {
+      extractedCount: totalExtracted,
+      insertedCount: totalInserted,
+      ignoredCount: totalIgnored,
+      alreadyQueuedCount: totalAlready,
+      alreadyImportedCount: 0,
+    };
+    toast(`${t('File elaborati: accodati', 'Files processed: queued')} ${totalInserted} ${t('nuovi link', 'new links')}`);
+    renderCurrentScreen();
+  });
+
+  $('#btn-auto-run-now')?.addEventListener('click', async () => {
+    await api('/api/sources/run-now', { method: 'POST', body: { forceRetry: false } });
+    toast(t('Ciclo download autonomo risvegliato', 'Autonomous download cycle triggered'));
+    setTimeout(drawAutoQueue, 1200);
+  });
+  $('#btn-auto-retry-all')?.addEventListener('click', async () => {
+    const res = await api('/api/sources/run-now', { method: 'POST', body: { forceRetry: true } });
+    toast(`${t('Rimessi in coda immediata', 'Re-queued immediately')}: ${res.resetCount || 0}`);
+    setTimeout(drawAutoQueue, 1000);
+  });
+  $('#btn-auto-dedupe-streams')?.addEventListener('click', async () => {
+    await api('/api/sources/deduplicate', { method: 'POST', body: {} });
+    toast(t('Pulizia intelligente flussi doppi avviata in background!', 'Smart duplicate stream cleanup started in background!'));
+    setTimeout(drawAutoQueue, 1000);
+  });
+  $('#btn-auto-clear-done')?.addEventListener('click', async () => {
+    const res = await api('/api/sources/clear-finished', { method: 'POST', body: {} });
+    toast(`${t('Rimossi dalla vista coda', 'Cleared from queue')}: ${res.cleared || 0}`);
+    drawAutoQueue();
+  });
+  $('#btn-auto-refresh')?.addEventListener('click', () => drawAutoQueue());
+  $('#auto-queue-status-filter')?.addEventListener('change', (e) => {
+    state.autoSourceStatusFilter = e.target.value;
+    drawAutoQueue();
+  });
+  $('#auto-queue-search')?.addEventListener('input', (e) => {
+    state.autoSourceQuery = e.target.value;
+    drawAutoQueue();
+  });
+
   if (adminUnlocked) {
     drawPlaylists();
+    drawAutoQueue();
+    startAutoQueuePolling();
   } else {
     bindAdminGateEvents(detail);
   }
@@ -7574,6 +7962,193 @@ function renderSettingsServer(detail) {
       renderCurrentScreen();
     }),
   );
+}
+
+async function loadDiagnosticLogs() {
+  if (!state.adminUnlocked) return;
+  state.diagLogsLoading = true;
+  state.diagLogsError = '';
+  if (state.page === 'settings' && state.settingsSection === 'logs') {
+    const pane = $('#settings-detail-pane');
+    if (pane) renderSettingsLogs(pane);
+  }
+  try {
+    const qs = new URLSearchParams({
+      hours: String(state.diagLogsHours || 24),
+      limit: '300',
+    });
+    if (state.diagLogsSeverity) qs.set('severity', state.diagLogsSeverity);
+    if (state.diagLogsSource) qs.set('source', state.diagLogsSource);
+    const data = await api(`/api/diagnostics/logs?${qs.toString()}`);
+    state.diagLogs = Array.isArray(data?.logs) ? data.logs : [];
+    state.diagLogsLoaded = true;
+  } catch (err) {
+    state.diagLogsError = err?.message || String(err);
+  } finally {
+    state.diagLogsLoading = false;
+    if (state.page === 'settings' && state.settingsSection === 'logs') {
+      const pane = $('#settings-detail-pane');
+      if (pane) renderSettingsLogs(pane);
+    }
+  }
+}
+
+function renderSettingsLogs(detail) {
+  if (!state.adminUnlocked) {
+    detail.innerHTML = renderAdminGateCardHtml({
+      heading: t('Log & Diagnostica Server', 'Server Logs & Diagnostics', 'Registros y Diagnóstico'),
+      description: t(
+        'Inserisci la password amministratore per consultare, filtrare o svuotare i log di errore del server e delle TV.',
+        'Enter the admin password to view, filter, export, or clear server and TV diagnostic logs.',
+      ),
+    });
+    bindAdminGateEvents(detail);
+    return;
+  }
+
+  if (!state.diagLogsLoaded && !state.diagLogsLoading) {
+    loadDiagnosticLogs();
+  }
+
+  const allLogs = state.diagLogs || [];
+  const q = (state.diagLogsQuery || '').trim().toLowerCase();
+  const filtered = q
+    ? allLogs.filter((x) => {
+        const hay = `${x.code || ''} ${x.channelName || ''} ${x.deviceName || ''} ${x.message || ''} ${x.source || ''}`.toLowerCase();
+        return hay.includes(q);
+      })
+    : allLogs;
+
+  const totalCount = filtered.length;
+  const errCount = filtered.filter((x) => String(x.severity).toLowerCase() === 'error').length;
+  const warnCount = filtered.filter((x) => String(x.severity).toLowerCase() === 'warn').length;
+  const infoCount = totalCount - errCount - warnCount;
+
+  const rowsHtml = state.diagLogsLoading && !state.diagLogsLoaded
+    ? `<div class="diag-log-empty">${t('Caricamento log…', 'Loading logs…')}</div>`
+    : state.diagLogsError
+      ? `<div class="admin-lock-error">${esc(state.diagLogsError)}</div>`
+      : !filtered.length
+        ? `<div class="diag-log-empty">${t('Nessun evento trovato con i filtri selezionati.', 'No events match the selected filters.')}</div>`
+        : filtered
+            .map((x) => {
+              const sev = String(x.severity || 'info').toLowerCase();
+              const sevClass = sev === 'error' ? 'is-error' : sev === 'warn' ? 'is-warn' : 'is-info';
+              const dev = x.deviceName || x.deviceId || x.source || '';
+              const hasDetails = x.details && typeof x.details === 'object' ? Object.keys(x.details).length > 0 : Boolean(x.details);
+              const detailsBlock = hasDetails
+                ? `<details class="diag-log-details"><summary>${t('Dettagli tecnici', 'Technical details')}</summary><pre>${esc(typeof x.details === 'string' ? x.details : JSON.stringify(x.details, null, 2))}</pre></details>`
+                : '';
+              return `
+                <article class="diag-log-row ${sevClass}">
+                  <div class="diag-log-row-head">
+                    <span class="diag-sev-badge ${sevClass}">${esc(sev.toUpperCase())}</span>
+                    <strong class="diag-log-code">${esc(x.code || '-')}</strong>
+                    <span class="diag-log-meta">${esc(x.source || '')}${dev ? ` · ${esc(dev)}` : ''}${x.channelName ? ` · ${esc(x.channelName)}` : ''}</span>
+                    <time class="diag-log-time">${esc((x.tsIso || '').replace('T', ' ').slice(0, 19))}</time>
+                  </div>
+                  <p class="diag-log-msg">${esc(x.message || '')}</p>
+                  ${detailsBlock}
+                </article>
+              `;
+            })
+            .join('');
+
+  detail.innerHTML = `
+    <section class="settings-card">
+      <div class="settings-card-head">
+        <h3>${t('Gestione Log & Errori', 'Log & Error Manager', 'Gestión de Registros y Errores')}</h3>
+        <p>${t('Monitora gli errori di importazione, Live Relay e riproduzione su Server, TV e Mobile.', 'Monitor import, Live Relay, and playback errors across Server, TV, and Mobile.')}</p>
+      </div>
+
+      <div class="diag-log-stats">
+        <span class="diag-stat-pill">${t('Totale', 'Total')}: <strong>${fmtNum(totalCount)}</strong></span>
+        <span class="diag-stat-pill is-error">${t('Errori', 'Errors')}: <strong>${fmtNum(errCount)}</strong></span>
+        <span class="diag-stat-pill is-warn">${t('Avvisi', 'Warnings')}: <strong>${fmtNum(warnCount)}</strong></span>
+        <span class="diag-stat-pill is-info">${t('Info', 'Info')}: <strong>${fmtNum(infoCount)}</strong></span>
+      </div>
+
+      <div class="diag-log-toolbar">
+        <select class="casa-input diag-log-select" id="diag-log-severity" aria-label="${t('Severità', 'Severity')}">
+          <option value="" ${!state.diagLogsSeverity ? 'selected' : ''}>${t('Tutte le severità', 'All severities')}</option>
+          <option value="error" ${state.diagLogsSeverity === 'error' ? 'selected' : ''}>${t('Solo Errori', 'Errors only')}</option>
+          <option value="warn" ${state.diagLogsSeverity === 'warn' ? 'selected' : ''}>${t('Solo Avvisi', 'Warnings only')}</option>
+          <option value="info" ${state.diagLogsSeverity === 'info' ? 'selected' : ''}>${t('Solo Info', 'Info only')}</option>
+        </select>
+        <select class="casa-input diag-log-select" id="diag-log-source" aria-label="${t('Origine', 'Source')}">
+          <option value="" ${!state.diagLogsSource ? 'selected' : ''}>${t('Tutte le origini', 'All sources')}</option>
+          <option value="server" ${state.diagLogsSource === 'server' ? 'selected' : ''}>Server</option>
+          <option value="tv" ${state.diagLogsSource === 'tv' ? 'selected' : ''}>TV</option>
+          <option value="mobile" ${state.diagLogsSource === 'mobile' ? 'selected' : ''}>Mobile</option>
+        </select>
+        <select class="casa-input diag-log-select" id="diag-log-hours" aria-label="${t('Periodo', 'Period')}">
+          <option value="1" ${Number(state.diagLogsHours) === 1 ? 'selected' : ''}>${t('Ultima ora', 'Last 1h')}</option>
+          <option value="6" ${Number(state.diagLogsHours) === 6 ? 'selected' : ''}>${t('Ultime 6 ore', 'Last 6h')}</option>
+          <option value="24" ${Number(state.diagLogsHours) === 24 ? 'selected' : ''}>${t('Ultime 24 ore', 'Last 24h')}</option>
+          <option value="168" ${Number(state.diagLogsHours) === 168 ? 'selected' : ''}>${t('Ultimi 7 giorni', 'Last 7 days')}</option>
+        </select>
+        <input type="search" class="casa-input diag-log-search" id="diag-log-search" value="${esc(state.diagLogsQuery)}" placeholder="${t('Cerca codice, canale, errore…', 'Search code, channel, error…')}" />
+      </div>
+
+      <div class="btn-row" style="margin-bottom:12px">
+        <button type="button" class="casa-btn primary sm" id="btn-diag-refresh">${state.diagLogsLoading ? t('Caricamento…', 'Loading…') : t('Aggiorna', 'Refresh')}</button>
+        <button type="button" class="casa-btn ghost sm" id="btn-diag-export">${t('Esporta .txt', 'Export .txt')}</button>
+        <button type="button" class="casa-btn danger sm" id="btn-diag-clear">${t('Svuota log', 'Clear logs')}</button>
+      </div>
+
+      <div class="diag-log-list">${rowsHtml}</div>
+    </section>
+  `;
+
+  $('#diag-log-severity', detail)?.addEventListener('change', (e) => {
+    state.diagLogsSeverity = e.target.value;
+    loadDiagnosticLogs();
+  });
+  $('#diag-log-source', detail)?.addEventListener('change', (e) => {
+    state.diagLogsSource = e.target.value;
+    loadDiagnosticLogs();
+  });
+  $('#diag-log-hours', detail)?.addEventListener('change', (e) => {
+    state.diagLogsHours = Number(e.target.value) || 24;
+    loadDiagnosticLogs();
+  });
+  $('#diag-log-search', detail)?.addEventListener('input', (e) => {
+    const val = e.target.value;
+    const selStart = e.target.selectionStart;
+    state.diagLogsQuery = val;
+    renderSettingsLogs(detail);
+    const nextInput = $('#diag-log-search', detail);
+    if (nextInput) {
+      nextInput.focus();
+      if (typeof selStart === 'number') nextInput.setSelectionRange(selStart, selStart);
+    }
+  });
+  $('#btn-diag-refresh', detail)?.addEventListener('click', () => loadDiagnosticLogs());
+  $('#btn-diag-export', detail)?.addEventListener('click', () => {
+    const txt = filtered
+      .map(
+        (x) =>
+          `[${x.tsIso || ''}] [${String(x.severity || 'info').toUpperCase()}] [${x.code || ''}] src=${x.source || ''} dev="${x.deviceName || ''}" ch="${x.channelName || ''}" | ${x.message || ''}`,
+      )
+      .join('\n');
+    const blob = new Blob([txt || 'Nessun log'], { type: 'text/plain;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `casatv-logs-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.txt`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  });
+  $('#btn-diag-clear', detail)?.addEventListener('click', async () => {
+    if (!confirm(t('Svuotare tutti i log diagnostici sul server?', 'Clear all diagnostic logs on the server?'))) return;
+    try {
+      const res = await api('/api/diagnostics/logs?all=1', { method: 'DELETE' });
+      state.diagLogs = [];
+      toast(t(`Rimossi ${res?.deleted ?? 0} log`, `Cleared ${res?.deleted ?? 0} logs`));
+      renderSettingsLogs(detail);
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
 }
 
 function renderSettingsGuide(detail) {

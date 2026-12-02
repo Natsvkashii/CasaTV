@@ -20,6 +20,7 @@ import android.util.Log
 import androidx.core.app.ServiceCompat
 import it.casatv.server.MainActivity
 import it.casatv.server.R
+import it.casatv.server.core.AutonomousSourceManager
 import it.casatv.server.core.LogoCache
 import it.casatv.server.core.NetworkUtils
 import it.casatv.server.core.PlaylistManager
@@ -181,6 +182,7 @@ class ServerService : Service() {
             ServerRuntime.setRunning(port, ip)
             registerMdns(port)
             startPlaylistAutoRefresh()
+            AutonomousSourceManager.get(this).start()
             startLogoPrewarm()
             serviceScope.launch {
                 val pruned = runCatching { ServerDatabase.get(this@ServerService).pruneOldDiagnosticLogs() }.getOrDefault(0)

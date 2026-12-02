@@ -55,6 +55,8 @@ class PlaylistImportEngine private constructor(context: Context) {
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private val workerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val maintenanceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     private val queue = Channel<QueuedImport>(Channel.UNLIMITED)
 
     private val jobs = ConcurrentHashMap<String, ImportJobSnapshot>()
@@ -116,6 +118,7 @@ class PlaylistImportEngine private constructor(context: Context) {
             override val playlistId: String,
             override val name: String,
             val file: File,
+            val sourceUrl: String = "",
         ) : QueuedImport
 
         data class UrlJob(
@@ -127,30 +130,35 @@ class PlaylistImportEngine private constructor(context: Context) {
     }
 
     init {
+        maintenanceScope.launch {
+            delay(1_000L)
+            runCatching { db.warmPersistedCatalogStatsOnly() }
+                .onFailure { Log.w("CasaImport", "warmPersistedCatalogStatsOnly failed: ${it.message}") }
+            delay(1_500L)
+            while (hasActiveImport()) delay(4_000L)
+            runCatching { db.warmCatalogStats() }
+                .onFailure { Log.w("CasaImport", "warmCatalogStats failed: ${it.message}") }
+            while (hasActiveImport()) delay(4_000L)
+            runCatching { db.buildSearchIndexIncrementally() }
+                .onFailure { Log.w("CasaImport", "buildSearchIndexIncrementally failed: ${it.message}") }
+            while (hasActiveImport()) delay(4_000L)
+            runCatching { db.classifyContentTypesIncrementally() }
+                .onFailure { Log.w("CasaImport", "classifyContentTypesIncrementally failed: ${it.message}") }
+            if (pendingQueueCount.get() > 0 || activeJobId != null) {
+                needsCanonicalRebuild = true
+            } else {
+                runCatching { db.rebuildLiveCanonicalMapSync() }
+                    .onFailure { Log.w("CasaImport", "rebuildLiveCanonicalMapSync failed: ${it.message}") }
+                runCatching { db.checkpointWal(truncate = true) }
+                    .onFailure { Log.w("CasaImport", "checkpointWal failed: ${it.message}") }
+            }
+        }
         workerScope.launch {
             runCatching { db.ensurePerformanceIndexes() }
                 .onFailure { Log.w("CasaImport", "ensurePerformanceIndexes failed: ${it.message}") }
             runCatching { cleanupStaleArtifacts() }
             runCatching { recoverPendingImports() }
                 .onFailure { Log.w("CasaImport", "recoverPendingImports failed: ${it.message}") }
-            workerScope.launch {
-                runCatching { db.warmCatalogStats() }
-                    .onFailure { Log.w("CasaImport", "warmCatalogStats failed: ${it.message}") }
-            }
-            workerScope.launch {
-                runCatching { db.buildSearchIndexIncrementally() }
-                    .onFailure { Log.w("CasaImport", "buildSearchIndexIncrementally failed: ${it.message}") }
-                runCatching { db.classifyContentTypesIncrementally() }
-                    .onFailure { Log.w("CasaImport", "classifyContentTypesIncrementally failed: ${it.message}") }
-                if (pendingQueueCount.get() > 0 || activeJobId != null) {
-                    needsCanonicalRebuild = true
-                } else {
-                    runCatching { db.rebuildLiveCanonicalMapSync() }
-                        .onFailure { Log.w("CasaImport", "rebuildLiveCanonicalMapSync failed: ${it.message}") }
-                    runCatching { db.checkpointWal(truncate = true) }
-                        .onFailure { Log.w("CasaImport", "checkpointWal failed: ${it.message}") }
-                }
-            }
             for (item in queue) {
                 pendingQueueCount.updateAndGet { (it - 1).coerceAtLeast(0) }
                 activeJobId = item.jobId
@@ -159,6 +167,22 @@ class PlaylistImportEngine private constructor(context: Context) {
                         Log.e("CasaImport", "Import job ${item.jobId} crashed: ${err.message}", err)
                         val msg = err.message ?: err.javaClass.simpleName
                         db.finalizePlaylistImport(item.playlistId, 0, "error", msg)
+                        runCatching {
+                            db.insertDiagnosticLogs(
+                                listOf(
+                                    DiagnosticLogInput(
+                                        tsMs = System.currentTimeMillis(),
+                                        source = "server",
+                                        severity = "error",
+                                        code = "SRV_IMPORT_ERROR",
+                                        deviceName = "CasaTV Server",
+                                        channelId = item.playlistId,
+                                        channelName = item.name,
+                                        message = "Importazione playlist '${item.name}' fallita: $msg",
+                                    ),
+                                ),
+                            )
+                        }
                         updateJob(item.jobId) {
                             it.copy(
                                 phase = "error",
@@ -184,6 +208,8 @@ class PlaylistImportEngine private constructor(context: Context) {
     fun importsDir(): File = File(app.cacheDir, "m3u_imports").apply { mkdirs() }
 
     fun hasActiveImport(): Boolean = activeJobId != null || jobs.values.any { it.phase == "queued" }
+
+    fun pendingQueueCount(): Int = pendingQueueCount.get() + (if (activeJobId != null) 1 else 0)
 
     private fun metaFileFor(file: File): File = File(file.parentFile ?: importsDir(), "${file.name}.meta")
 
@@ -229,10 +255,12 @@ class PlaylistImportEngine private constructor(context: Context) {
             val meta = metaFileFor(m3uFile)
             var recoveredId: String? = null
             var recoveredName: String = m3uFile.nameWithoutExtension
+            var recoveredUrl = ""
             if (meta.exists()) {
                 val lines = runCatching { meta.readLines(Charsets.UTF_8) }.getOrDefault(emptyList())
                 if (lines.isNotEmpty() && lines[0].isNotBlank()) recoveredId = lines[0].trim()
                 if (lines.size >= 2 && lines[1].isNotBlank()) recoveredName = lines[1].trim()
+                if (lines.size >= 3 && lines[2].isNotBlank()) recoveredUrl = lines[2].trim()
                 if (recoveredId != null) {
                     emptyImporting.removeAll { it.id == recoveredId }
                 }
@@ -240,6 +268,7 @@ class PlaylistImportEngine private constructor(context: Context) {
                 val match = emptyImporting.removeAt(0)
                 recoveredId = match.id
                 recoveredName = match.name.ifBlank { recoveredName }
+                recoveredUrl = match.url
             }
             if ((recoveredId != null && recoveredId in finalizedIds) || recoveredName in finalizedNames) {
                 runCatching { m3uFile.delete() }
@@ -247,13 +276,42 @@ class PlaylistImportEngine private constructor(context: Context) {
                 Log.i("CasaImport", "Scartato file già finalizzato '${m3uFile.name}'")
                 continue
             }
-            enqueueFile(m3uFile, recoveredName, existingPlaylistId = recoveredId)
+            enqueueFile(m3uFile, recoveredName, existingPlaylistId = recoveredId, sourceUrl = recoveredUrl)
             Log.i("CasaImport", "Ripreso in coda file '$recoveredName' (${formatMb(m3uFile.length())})")
+        }
+
+        if (emptyImporting.isNotEmpty()) {
+            val nowMs = System.currentTimeMillis()
+            val logBatch = ArrayList<DiagnosticLogInput>(emptyImporting.size)
+            for (orphan in emptyImporting) {
+                val msg = "Importazione interrotta (file sorgente non trovato)"
+                db.finalizePlaylistImport(orphan.id, 0, "error", msg)
+                Log.w("CasaImport", "Finalizzata playlist orfana '${orphan.name}' (${orphan.id}): $msg")
+                logBatch.add(
+                    DiagnosticLogInput(
+                        tsMs = nowMs,
+                        source = "server",
+                        severity = "warn",
+                        code = "SRV_IMPORT_ORPHAN",
+                        deviceName = "CasaTV Server",
+                        channelId = orphan.id,
+                        channelName = orphan.name,
+                        message = "Importazione orfana chiusa per '${orphan.name}': file non trovato dopo riavvio",
+                    ),
+                )
+            }
+            runCatching { db.insertDiagnosticLogs(logBatch) }
         }
     }
 
-    fun enqueueFile(file: File, name: String, existingPlaylistId: String? = null): ImportJobSnapshot {
+    fun enqueueFile(
+        file: File,
+        name: String,
+        existingPlaylistId: String? = null,
+        sourceUrl: String = "",
+    ): ImportJobSnapshot {
         val cleanName = name.trim().ifBlank { file.name.ifBlank { "Playlist M3U" } }
+        val cleanSourceUrl = sourceUrl.trim()
         val fingerprint = computeFileFingerprint(file)
         if (existingPlaylistId.isNullOrBlank()) {
             val dupByHash = db.findPlaylistByContentHash(fingerprint)
@@ -282,19 +340,25 @@ class PlaylistImportEngine private constructor(context: Context) {
                 return snap
             }
         }
-        val existingByName = if (existingPlaylistId.isNullOrBlank()) db.findUploadedPlaylistByName(cleanName) else null
+        val existingByName = if (existingPlaylistId.isNullOrBlank() && cleanSourceUrl.isBlank()) {
+            db.findUploadedPlaylistByName(cleanName)
+        } else if (existingPlaylistId.isNullOrBlank() && cleanSourceUrl.isNotBlank()) {
+            db.findPlaylistByUrl(cleanSourceUrl) ?: db.findUploadedPlaylistByName(cleanName)
+        } else {
+            null
+        }
         val playlistId = existingPlaylistId?.takeIf { it.isNotBlank() }
             ?: existingByName?.id
             ?: ("pl_" + UUID.randomUUID().toString().take(8))
         val updatedExisting = existingPlaylistId.isNullOrBlank() && existingByName != null
         val jobId = "imp_" + UUID.randomUUID().toString().take(8)
         val total = file.length().coerceAtLeast(0L)
-        runCatching { metaFileFor(file).writeText("$playlistId\n$cleanName", Charsets.UTF_8) }
+        runCatching { metaFileFor(file).writeText("$playlistId\n$cleanName\n$cleanSourceUrl", Charsets.UTF_8) }
         val snap = ImportJobSnapshot(
             jobId = jobId,
             playlistId = playlistId,
             name = cleanName,
-            sourceType = "file",
+            sourceType = if (cleanSourceUrl.isNotBlank()) "url" else "file",
             phase = "queued",
             totalBytes = total,
             statusMessage = if (updatedExisting) "Aggiornamento playlist in coda…" else "In coda per l'importazione…",
@@ -305,7 +369,7 @@ class PlaylistImportEngine private constructor(context: Context) {
             PlaylistEntry(
                 id = playlistId,
                 name = cleanName,
-                url = "",
+                url = cleanSourceUrl,
                 channelCount = existingByName?.channelCount ?: 0,
                 enabled = existingByName?.enabled ?: true,
                 status = "importing",
@@ -314,7 +378,7 @@ class PlaylistImportEngine private constructor(context: Context) {
             ),
         )
         pendingQueueCount.incrementAndGet()
-        queue.trySend(QueuedImport.FileJob(jobId, playlistId, cleanName, file))
+        queue.trySend(QueuedImport.FileJob(jobId, playlistId, cleanName, file, cleanSourceUrl))
         return snap
     }
 
@@ -366,7 +430,10 @@ class PlaylistImportEngine private constructor(context: Context) {
         val active = activeJobId?.let { jobs[it] }
         val queued = jobs.values.count { it.phase == "queued" }
         val recent = synchronized(recentJobOrder) {
-            recentJobOrder.mapNotNull { jobs[it] }.reversed()
+            val all = recentJobOrder.mapNotNull { jobs[it] }.reversed()
+            val nonTerminal = all.filter { it.phase != "done" && it.phase != "error" }.take(50)
+            val terminal = all.filter { it.phase == "done" || it.phase == "error" }.take(15)
+            (nonTerminal + terminal).distinctBy { it.jobId }
         }
         return StatusSnapshot(activeJob = active, queuedCount = queued, recentJobs = recent)
     }
@@ -374,10 +441,24 @@ class PlaylistImportEngine private constructor(context: Context) {
     private fun registerJob(snap: ImportJobSnapshot) {
         jobs[snap.jobId] = snap
         synchronized(recentJobOrder) {
-            recentJobOrder.addLast(snap.jobId)
-            while (recentJobOrder.size > 15) {
-                val oldId = recentJobOrder.removeFirst()
-                if (oldId != activeJobId) jobs.remove(oldId)
+            if (!recentJobOrder.contains(snap.jobId)) {
+                recentJobOrder.addLast(snap.jobId)
+            }
+            var finishedCount = recentJobOrder.count { id ->
+                val p = jobs[id]?.phase
+                p == "done" || p == "error"
+            }
+            if (finishedCount > 15) {
+                val it = recentJobOrder.iterator()
+                while (it.hasNext() && finishedCount > 15) {
+                    val id = it.next()
+                    val p = jobs[id]?.phase
+                    if (id != activeJobId && (p == "done" || p == "error")) {
+                        it.remove()
+                        jobs.remove(id)
+                        finishedCount--
+                    }
+                }
             }
         }
     }
@@ -395,7 +476,10 @@ class PlaylistImportEngine private constructor(context: Context) {
 
         try {
             workingFile = when (item) {
-                is QueuedImport.FileJob -> item.file
+                is QueuedImport.FileJob -> {
+                    sourceUrl = item.sourceUrl
+                    item.file
+                }
                 is QueuedImport.UrlJob -> {
                     sourceUrl = item.url
                     if (!sourceUrl.startsWith("http://", true) && !sourceUrl.startsWith("https://", true)) {

@@ -131,6 +131,11 @@ class CasaHttpServer(
                     engine.playbackActiveCheck = { liveRelay.hasActiveViewers() || db.hasActivePlayingClient() }
                 }
                 runCatching {
+                    val autoMgr = it.casatv.server.core.AutonomousSourceManager.get(context)
+                    autoMgr.playbackActiveCheck = { liveRelay.hasActiveViewers() || db.hasActivePlayingClient() }
+                    autoMgr.start()
+                }
+                runCatching {
                     it.casatv.server.core.StreamHealthManager.get(context).start(
                         isPlaybackActive = { liveRelay.hasActiveViewers() || db.hasActivePlayingClient() },
                         isImportActive = { it.casatv.server.core.PlaylistImportEngine.get(context).hasActiveImport() },
@@ -333,6 +338,7 @@ class CasaHttpServer(
             "channels" -> channels(session, parts)
             "playlist" -> playlistRoutes(session, parts)
             "playlists" -> playlistsRoutes(session, parts)
+            "sources" -> sourcesRoutes(session, parts)
             "system" -> system(session)
             "version" -> version(session)
             "update" -> updateRoutes(session, parts)
@@ -485,7 +491,7 @@ class CasaHttpServer(
     private fun config(session: IHTTPSession): Response {
         val profile = activeProfile(session)
         val lang = profile.language
-        val summary = db.catalogStatsSummary()
+        val summary = db.fastCatalogStatsSummary()
         val favorites = db.favoriteIds(profile.id).size
         val base = baseUrl(session)
         return jsonResponse(
@@ -1668,13 +1674,240 @@ class CasaHttpServer(
         }
 
     /* ------------------------------------------------------------------ */
+    /* Autonomous Sources (Web-only, admin-protected)                      */
+    /* ------------------------------------------------------------------ */
+
+    private fun requireWebClientOnly(session: IHTTPSession): Response? {
+        val plat = session.header("x-client-platform")
+        val devPlat = session.header("x-device-platform")
+        val ua = session.header("user-agent")
+        val isTv = plat.equals("android-tv", ignoreCase = true) ||
+            devPlat.equals("android-tv", ignoreCase = true) ||
+            ua.contains("CasaTV-AndroidTV", ignoreCase = true)
+        if (isTv) {
+            return errorResponse(
+                Response.Status.FORBIDDEN,
+                "Configurazione autonoma flussi disponibile solo dalla versione web del server",
+            )
+        }
+        return null
+    }
+
+    private fun autonomousQueueStatsJson(s: it.casatv.server.core.AutonomousQueueStats): JsonObject =
+        buildJsonObject {
+            put("pending", s.pending)
+            put("downloading", s.downloading)
+            put("retryWait", s.retryWait)
+            put("imported", s.imported)
+            put("duplicate", s.duplicate)
+            put("total", s.total)
+            put("prunedDead", s.prunedDead)
+            put("lastDedupeSummary", s.lastDedupeSummary)
+            put("lastDedupeAt", s.lastDedupeAt)
+        }
+
+    private fun dedupeSnapshotJson(d: it.casatv.server.core.DedupeRunSnapshot): JsonObject =
+        buildJsonObject {
+            put("running", d.running)
+            put("trigger", d.trigger)
+            put("phase", d.phase)
+            put("scannedRows", d.scannedRows)
+            put("removedPlaylists", d.removedPlaylists)
+            put("removedOrphans", d.removedOrphans)
+            put("removedDuplicateStreams", d.removedDuplicateStreams)
+            put("lastError", d.lastError)
+            put("startedAt", d.startedAt)
+            put("finishedAt", d.finishedAt)
+        }
+
+    private fun autonomousIngestSummaryJson(res: it.casatv.server.core.AutonomousIngestSummary): JsonObject =
+        buildJsonObject {
+            put("ok", true)
+            put("extractedCount", res.extractedCount)
+            put("insertedCount", res.insertedCount)
+            put("alreadyQueuedCount", res.alreadyQueuedCount)
+            put("alreadyImportedCount", res.alreadyImportedCount)
+            put("ignoredCount", res.ignoredCount)
+            putJsonArray("sampleIgnored") {
+                res.sampleIgnored.forEach { add(JsonPrimitive(it)) }
+            }
+            put("stats", autonomousQueueStatsJson(res.stats))
+        }
+
+    private fun sourcesRoutes(session: IHTTPSession, parts: List<String>): Response {
+        requireAdmin(session)?.let { return it }
+        requireWebClientOnly(session)?.let { return it }
+        val mgr = it.casatv.server.core.AutonomousSourceManager.get(context)
+
+        if (parts.size >= 2 && parts[1] == "status" && session.method == Method.GET) {
+            val statusFilter = session.parm("status")
+            val q = session.parm("q")
+            val limit = session.parm("limit").toIntOrNull()?.coerceIn(1, 300) ?: 80
+            val offset = session.parm("offset").toIntOrNull()?.coerceAtLeast(0) ?: 0
+            val stats = db.autonomousQueueStats()
+            val items = db.listAutonomousLinks(statusFilter = statusFilter, query = q, limit = limit, offset = offset)
+            val active = mgr.activeDownloadsSnapshot()
+            val dedupe = mgr.dedupeSnapshot()
+            return jsonResponse(buildJsonObject {
+                put("ok", true)
+                put("stats", autonomousQueueStatsJson(stats))
+                put("dedupe", dedupeSnapshotJson(dedupe))
+                putJsonArray("activeDownloads") {
+                    active.forEach { (id, url) ->
+                        add(buildJsonObject {
+                            put("id", id)
+                            put("url", url)
+                        })
+                    }
+                }
+                putJsonArray("items") {
+                    items.forEach { e ->
+                        add(buildJsonObject {
+                            put("id", e.id)
+                            put("url", e.url)
+                            put("host", e.host)
+                            put("label", e.label)
+                            put("sourceKind", e.sourceKind)
+                            put("status", e.status)
+                            put("attempts", e.attempts)
+                            putJsonArray("distinctDays") { e.distinctDays.forEach { d -> add(JsonPrimitive(d)) } }
+                            putJsonArray("timeSlots") { e.timeSlots.forEach { s -> add(JsonPrimitive(s)) } }
+                            put("nextAttemptAt", e.nextAttemptAt)
+                            put("lastAttemptAt", e.lastAttemptAt)
+                            put("firstFailedAt", e.firstFailedAt)
+                            put("lastError", e.lastError)
+                            put("playlistId", e.playlistId)
+                            put("createdAt", e.createdAt)
+                            put("updatedAt", e.updatedAt)
+                        })
+                    }
+                }
+            })
+        }
+
+        if (parts.size >= 2 && parts[1] == "ingest" && session.method == Method.POST) {
+            val body = session.jsonBody()
+            val strictFilter = body.bool("strictFilter") ?: true
+            val sourceKind = body.string("sourceKind").ifBlank { "paste" }
+            val linksArr = (body["links"] as? JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim() }
+                ?.filter { it.isNotEmpty() }
+                .orEmpty()
+            val remoteUrl = body.string("url").trim()
+            val rawText = body.string("text")
+
+            return try {
+                val res = when {
+                    linksArr.isNotEmpty() -> mgr.ingestExplicitLinks(linksArr, sourceKind = sourceKind, strictFilter = strictFilter)
+                    remoteUrl.isNotBlank() -> mgr.ingestFromRemoteUrl(remoteUrl, strictFilter = strictFilter)
+                    rawText.isNotBlank() -> mgr.ingestText(rawText, sourceKind = sourceKind, strictFilter = strictFilter)
+                    else -> return errorResponse(Response.Status.BAD_REQUEST, "Inserisci testo, URL o lista di link")
+                }
+                jsonResponse(autonomousIngestSummaryJson(res))
+            } catch (err: Exception) {
+                errorResponse(Response.Status.BAD_REQUEST, err.message ?: "Errore elaborazione sorgente")
+            }
+        }
+
+        if (parts.size >= 2 && parts[1] == "ingest-file" && session.method == Method.POST) {
+            val filename = session.parm("filename", "links.txt")
+            val strictFilter = session.parm("strictFilter", "1") != "0"
+            val maxBytes = 16 * 1024 * 1024
+            val contentType = session.header("content-type").lowercase()
+            val rawBytes: ByteArray = try {
+                if (contentType.startsWith("multipart/form-data")) {
+                    val files = HashMap<String, String>()
+                    session.parseBody(files)
+                    val tmpPath = files["file"] ?: files.entries.firstOrNull { it.key != "postData" }?.value
+                        ?: return errorResponse(Response.Status.BAD_REQUEST, "File mancante")
+                    val f = File(tmpPath)
+                    if (f.length() > maxBytes) {
+                        return errorResponse(Response.Status.BAD_REQUEST, "File troppo grande (max 16 MB)")
+                    }
+                    f.readBytes()
+                } else {
+                    val contentLength = session.header("content-length").toIntOrNull() ?: 0
+                    if (contentLength <= 0) {
+                        return errorResponse(Response.Status.BAD_REQUEST, "File vuoto")
+                    }
+                    if (contentLength > maxBytes) {
+                        return errorResponse(Response.Status.BAD_REQUEST, "File troppo grande (max 16 MB)")
+                    }
+                    val buf = ByteArray(contentLength)
+                    var read = 0
+                    while (read < contentLength) {
+                        val n = session.inputStream.read(buf, read, contentLength - read)
+                        if (n < 0) break
+                        read += n
+                    }
+                    if (read < contentLength) buf.copyOf(read) else buf
+                }
+            } catch (err: Exception) {
+                return errorResponse(Response.Status.BAD_REQUEST, err.message ?: "Errore lettura file")
+            }
+            val res = mgr.ingestFileBytes(filename, rawBytes, strictFilter = strictFilter)
+            return jsonResponse(autonomousIngestSummaryJson(res))
+        }
+
+        if (parts.size >= 2 && parts[1] == "run-now" && session.method == Method.POST) {
+            val body = session.jsonBody()
+            val forceRetry = body.bool("forceRetry") ?: false
+            val resetCount = mgr.wakeWorker(forceRetryDue = forceRetry)
+            return jsonResponse(buildJsonObject {
+                put("ok", true)
+                put("resetCount", resetCount)
+                put("stats", autonomousQueueStatsJson(db.autonomousQueueStats()))
+            })
+        }
+
+        if (parts.size >= 2 && parts[1] == "deduplicate" && session.method == Method.POST) {
+            session.drainBodyIfPresent()
+            val snap = mgr.triggerDuplicateCleanup("manual")
+            return jsonResponse(buildJsonObject {
+                put("ok", true)
+                put("dedupe", dedupeSnapshotJson(snap))
+            })
+        }
+
+        if (parts.size >= 2 && parts[1] == "clear-finished" && session.method == Method.POST) {
+            session.drainBodyIfPresent()
+            val cleared = db.clearCompletedAutonomousLinks()
+            return jsonResponse(buildJsonObject {
+                put("ok", true)
+                put("cleared", cleared)
+                put("stats", autonomousQueueStatsJson(db.autonomousQueueStats()))
+            })
+        }
+
+        if (parts.size >= 3 && parts[2] == "retry" && session.method == Method.POST) {
+            session.drainBodyIfPresent()
+            val ok = db.retryAutonomousLinkNow(parts[1])
+            if (ok) mgr.wakeWorker()
+            return jsonResponse(buildJsonObject {
+                put("ok", ok)
+                put("stats", autonomousQueueStatsJson(db.autonomousQueueStats()))
+            })
+        }
+
+        if (parts.size >= 2 && session.method == Method.DELETE) {
+            val ok = db.deleteAutonomousLink(parts[1])
+            return jsonResponse(buildJsonObject {
+                put("ok", ok)
+                put("stats", autonomousQueueStatsJson(db.autonomousQueueStats()))
+            })
+        }
+
+        return errorResponse(Response.Status.NOT_FOUND, "Endpoint sorgenti non trovato")
+    }
+
+    /* ------------------------------------------------------------------ */
     /* System, devices, version                                            */
     /* ------------------------------------------------------------------ */
 
     private fun system(session: IHTTPSession): Response {
         requireAdmin(session)?.let { return it }
         val profile = activeProfile(session)
-        val summary = db.catalogStatsSummary()
+        val summary = db.fastCatalogStatsSummary()
         val memory = memoryUsage()
         val disk = diskUsage()
         val cpuPercent = cpuPercent()
@@ -3411,10 +3644,12 @@ class CasaHttpServer(
         if (sub == "logs" && session.method == Method.DELETE) {
             requireAdmin(session)?.let { return it }
             val device = session.parm("device").trim()
-            if (device.isBlank()) {
-                return errorResponse(Response.Status.BAD_REQUEST, "Parametro device obbligatorio")
+            val all = session.parm("all") == "1" || device == "*"
+            val deleted = when {
+                all -> db.deleteAllDiagnosticLogs()
+                device.isNotBlank() -> db.deleteDiagnosticLogsForDevice(device)
+                else -> return errorResponse(Response.Status.BAD_REQUEST, "Parametro device o all=1 obbligatorio")
             }
-            val deleted = db.deleteDiagnosticLogsForDevice(device)
             return jsonResponse(buildJsonObject {
                 put("ok", true)
                 put("deleted", deleted)

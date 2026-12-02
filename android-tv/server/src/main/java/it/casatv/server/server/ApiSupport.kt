@@ -25,7 +25,7 @@ val ApiJson = Json {
 
 fun Response.withCors(): Response {
     addHeader("Access-Control-Allow-Origin", "*")
-    addHeader("Access-Control-Allow-Headers", "content-type,range,x-profile-id,x-device-id,x-device-name,x-device-platform,x-app-version,x-playback-state,x-playback-channel,x-admin-pin")
+    addHeader("Access-Control-Allow-Headers", "content-type,range,x-profile-id,x-device-id,x-device-name,x-device-platform,x-client-platform,x-app-version,x-playback-state,x-playback-channel,x-admin-pin")
     addHeader("Access-Control-Allow-Methods", "GET,POST,PATCH,DELETE,OPTIONS")
     addHeader("Access-Control-Expose-Headers", "content-length,content-range,accept-ranges")
     addHeader("X-Content-Type-Options", "nosniff")
@@ -92,7 +92,7 @@ fun IHTTPSession.jsonBody(): JsonObject {
     }
 }
 
-private const val MAX_JSON_BYTES = 1024 * 1024
+private const val MAX_JSON_BYTES = 8 * 1024 * 1024
 
 /**
  * Drains a small request body on bodyless POST/PUT/PATCH endpoints so HTTP/1.1
