@@ -1007,6 +1007,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _profileGate.value = true
     }
 
+    fun canCloseProfileGate(): Boolean = _activeProfile.value != null && profileSelectedByUser
+
     fun closeProfileGate() {
         if (_activeProfile.value != null && profileSelectedByUser) _profileGate.value = false
     }

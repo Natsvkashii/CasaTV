@@ -143,7 +143,17 @@ fun ProfileGateScreen(
         }
     }
 
-    BackHandler(enabled = true) {
+    val canCloseGate = activeProfile != null && vm.canCloseProfileGate()
+    BackHandler(
+        enabled = busy ||
+            pinVerifyTarget != null ||
+            pinCreateTarget != null ||
+            pinSetupPromptTarget != null ||
+            creating ||
+            editing != null ||
+            managing ||
+            canCloseGate,
+    ) {
         when {
             busy -> vm.cancelProfileSelection()
             pinVerifyTarget != null -> if (!pinBusy) { pinVerifyTarget = null; pinError = null }
@@ -152,7 +162,7 @@ fun ProfileGateScreen(
             creating -> creating = false
             editing != null -> editing = null
             managing -> managing = false
-            activeProfile != null -> vm.closeProfileGate()
+            canCloseGate -> vm.closeProfileGate()
         }
     }
 
@@ -275,7 +285,7 @@ fun ProfileGateScreen(
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (activeProfile != null && !managing) {
+                    if (canCloseGate && !managing) {
                         TvButton(
                             text = strings.t("Torna indietro", "Go back", "Volver"),
                             onClick = { vm.closeProfileGate() },
