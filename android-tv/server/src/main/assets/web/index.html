@@ -6,7 +6,7 @@
     <meta name="theme-color" content="#000000" id="meta-theme-color" />
     <title>CasaTV</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="/styles.css?v=26.12.004" />
+    <link rel="stylesheet" href="/styles.css?v=26.12.005" />
   </head>
   <body>
     <div class="app-shell">
@@ -566,6 +566,24 @@
       </div>
     </div>
 
+    <!-- VOD Filters Modal (Language + Genre) -->
+    <div class="modal" id="vod-filters-modal" hidden>
+      <div class="modal-backdrop" data-close-vod-filters></div>
+      <div class="modal-card vod-filters-dialog" role="dialog" aria-modal="true" aria-labelledby="vod-filters-title">
+        <div class="country-modal-head">
+          <div>
+            <h2 id="vod-filters-title">Filtri</h2>
+            <p id="vod-filters-sub"></p>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="casa-btn ghost sm" id="vod-filters-clear" hidden>Azzera</button>
+            <button type="button" class="casa-btn primary sm" data-close-vod-filters id="vod-filters-apply">Applica</button>
+          </div>
+        </div>
+        <div class="vod-filters-body" id="vod-filters-body"></div>
+      </div>
+    </div>
+
     <!-- Profile PIN Entry / One-Time Setup Prompt Modal -->
     <div class="modal profile-pin-modal-layer" id="profile-pin-modal" hidden>
       <div class="modal-backdrop" id="profile-pin-backdrop"></div>
@@ -619,6 +637,6 @@
     </div>
 
     <script src="/vendor/hls.min.js"></script>
-    <script type="module" src="/app.js?v=26.12.004"></script>
+    <script type="module" src="/app.js?v=26.12.005"></script>
   </body>
 </html>

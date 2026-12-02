@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -66,6 +67,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -672,7 +674,7 @@ fun TvModeScreen(
                     )
                     val vodRestoreFocus = remember { FocusRequester() }
                     val vodFocusTargetId = lastVodFocusId ?: lastPlayedId
-                    var languageMenuOpen by remember { mutableStateOf(false) }
+                    var filtersMenuOpen by remember { mutableStateOf(false) }
 
                     LaunchedEffect(vodType) { vm.ensureVodLoaded() }
                     LaunchedEffect(vodGridState) {
@@ -692,8 +694,8 @@ fun TvModeScreen(
                                 }
                         }
                     }
-                    LaunchedEffect(subTab, searchQuery.isEmpty(), vodItems.isNotEmpty(), vodFocusTargetId, languageMenuOpen) {
-                        if (!languageMenuOpen && subTab == TvSubTab.Vod && searchQuery.isBlank() && !vodFocusTargetId.isNullOrBlank()) {
+                    LaunchedEffect(subTab, searchQuery.isEmpty(), vodItems.isNotEmpty(), vodFocusTargetId, filtersMenuOpen) {
+                        if (!filtersMenuOpen && subTab == TvSubTab.Vod && searchQuery.isBlank() && !vodFocusTargetId.isNullOrBlank()) {
                             val inContinue = vodContinue.any { it.id == vodFocusTargetId }
                             val itemIdx = vodItems.indexOfFirst { it.id == vodFocusTargetId }
                             val targetGridIdx = when {
@@ -715,10 +717,18 @@ fun TvModeScreen(
                         }
                     }
 
+                    val activeLangObj = vodLanguages.firstOrNull { it.code == vodLang }
+                    val activeGenreObj = vodGenres.firstOrNull { it.id == vodGenre }
+                    val activeFilterCount = (if (vodLang != null) 1 else 0) + (if (vodGenre != null) 1 else 0)
+                    val vodTotal by vm.vodTotal.collectAsStateWithLifecycle()
+
                     Column(modifier = Modifier.fillMaxWidth().weight(1f)) {
-                        LazyRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             val typeOptions = listOf(
                                 "vod" to strings.t("Tutti", "All", "Todos"),
@@ -726,42 +736,40 @@ fun TvModeScreen(
                                 "series" to strings.t("Serie TV", "Series", "Series"),
                             )
                             for ((key, label) in typeOptions) {
-                                item(key = "vt_$key") {
-                                    TvButton(
-                                        text = label,
-                                        onClick = { vm.setVodFilterType(key) },
-                                        primary = vodType == key,
-                                    )
-                                }
+                                VodBarPill(
+                                    text = label,
+                                    onClick = { vm.setVodFilterType(key) },
+                                    primary = vodType == key,
+                                )
                             }
-                            if (vodLanguages.isNotEmpty()) {
-                                val activeLangObj = vodLanguages.firstOrNull { it.code == vodLang }
-                                item(key = "vlang_btn") {
-                                    TvButton(
-                                        text = activeLangObj?.name
-                                            ?: strings.t("Tutte le lingue", "All languages", "Todos los idiomas"),
-                                        onClick = { languageMenuOpen = true },
-                                        primary = vodLang != null,
-                                    )
-                                }
+                            Spacer(Modifier.weight(1f))
+                            val activeSummary = listOfNotNull(activeLangObj?.name, activeGenreObj?.name).joinToString(" · ")
+                            if (activeSummary.isNotBlank()) {
+                                Text(
+                                    text = activeSummary,
+                                    color = CasaMuted,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(end = 4.dp),
+                                )
                             }
-                            if (vodGenres.isNotEmpty()) {
-                                item(key = "vgen_all") {
-                                    TvButton(
-                                        text = strings.t("Tutti i generi", "All genres", "Todos"),
-                                        onClick = { vm.setVodGenre(null) },
-                                        primary = vodGenre == null,
-                                    )
-                                }
-                                vodGenres.take(24).forEach { gen ->
-                                    item(key = "vgen_${gen.id}") {
-                                        TvButton(
-                                            text = gen.name,
-                                            onClick = { vm.setVodGenre(gen.id) },
-                                            primary = vodGenre == gen.id,
-                                        )
-                                    }
-                                }
+                            if (vodLanguages.isNotEmpty() || vodGenres.isNotEmpty()) {
+                                val filterLabel = strings.t("Filtri", "Filters", "Filtros")
+                                VodBarPill(
+                                    text = if (activeFilterCount > 0) "$filterLabel ($activeFilterCount)" else filterLabel,
+                                    icon = CasaIcons.Tune,
+                                    onClick = { filtersMenuOpen = true },
+                                    primary = activeFilterCount > 0,
+                                )
+                            }
+                            if (vodTotal > 0) {
+                                Text(
+                                    text = "$vodTotal",
+                                    color = CasaMuted,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.padding(start = 2.dp),
+                                )
                             }
                         }
 
@@ -878,90 +886,138 @@ fun TvModeScreen(
                         }
                     }
 
-                    if (languageMenuOpen) {
+                    if (filtersMenuOpen) {
                         val isLight = it.casatv.tv.ui.theme.CasaIsLight
-                        androidx.compose.ui.window.Dialog(onDismissRequest = { languageMenuOpen = false }) {
+                        androidx.compose.ui.window.Dialog(
+                            onDismissRequest = { filtersMenuOpen = false },
+                            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+                        ) {
                             Column(
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
+                                    .widthIn(max = 820.dp)
+                                    .fillMaxWidth(0.86f)
+                                    .clip(RoundedCornerShape(10.dp))
                                     .background(if (isLight) Color.White else Color(0xFF0A0A0A))
-                                    .border(1.dp, CasaBorder, RoundedCornerShape(8.dp))
-                                    .padding(18.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    .border(1.dp, CasaBorder, RoundedCornerShape(10.dp))
+                                    .padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
-                                Text(
-                                    text = strings.t("Filtra per lingua", "Filter by language", "Filtrar por idioma"),
-                                    color = CasaText,
-                                    fontSize = 17.sp,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                                LazyVerticalGrid(
-                                    columns = GridCells.Fixed(2),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                                    modifier = Modifier.height(340.dp),
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    item(span = { GridItemSpan(2) }) {
-                                        TvButton(
-                                            text = strings.t("Tutte le lingue", "All languages", "Todos los idiomas"),
+                                    Icon(
+                                        imageVector = CasaIcons.Tune,
+                                        contentDescription = null,
+                                        tint = CasaText,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Text(
+                                        text = strings.t("Filtri", "Filters", "Filtros"),
+                                        color = CasaText,
+                                        fontSize = 18.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (activeFilterCount > 0) {
+                                        VodBarPill(
+                                            text = strings.t("Azzera", "Reset", "Limpiar"),
                                             onClick = {
                                                 vm.setVodLanguage(null)
-                                                languageMenuOpen = false
+                                                vm.setVodGenre(null)
                                             },
-                                            primary = vodLang == null,
-                                            modifier = Modifier.fillMaxWidth(),
+                                            primary = false,
                                         )
                                     }
-                                    itemsIndexed(vodLanguages, key = { _, l -> "lang_${l.code}" }) { _, langItem ->
-                                        val langInteraction = remember { MutableInteractionSource() }
-                                        val langFocused by langInteraction.collectIsFocusedAsState()
-                                        val langSelected = vodLang == langItem.code
-                                        val focusBg = if (isLight) Color.Black else Color.White
-                                        val focusFg = if (isLight) Color.White else Color.Black
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clip(RoundedCornerShape(6.dp))
-                                                .background(
-                                                    when {
-                                                        langFocused -> focusBg
-                                                        langSelected -> CasaSurfaceHigh
-                                                        else -> CasaSurface
-                                                    },
-                                                )
-                                                .border(
-                                                    width = if (langFocused || langSelected) 2.dp else 1.dp,
-                                                    color = when {
-                                                        langFocused -> focusBg
-                                                        langSelected -> CasaText
-                                                        else -> CasaBorder
-                                                    },
-                                                    shape = RoundedCornerShape(6.dp),
-                                                )
-                                                .clickable(interactionSource = langInteraction, indication = null) {
-                                                    vm.setVodLanguage(langItem.code)
-                                                    languageMenuOpen = false
-                                                }
-                                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    VodBarPill(
+                                        text = strings.t("Chiudi", "Close", "Cerrar"),
+                                        onClick = { filtersMenuOpen = false },
+                                        primary = true,
+                                    )
+                                }
+
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(370.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                ) {
+                                    if (vodLanguages.isNotEmpty()) {
+                                        Column(
+                                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp),
                                         ) {
-                                            CountryFlagIcon(
-                                                countryCode = langItem.flag,
-                                                width = 20.dp,
-                                                height = 14.dp,
-                                                cornerRadius = 2.dp,
-                                                fallbackTint = if (langFocused) focusFg else CasaMuted,
-                                            )
                                             Text(
-                                                text = "${langItem.name} (${langItem.count})",
-                                                color = if (langFocused) focusFg else CasaText,
+                                                text = strings.t("Lingua", "Language", "Idioma"),
+                                                color = CasaMuted,
                                                 fontSize = 12.sp,
-                                                fontWeight = if (langFocused || langSelected) FontWeight.Bold else FontWeight.Medium,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
+                                                fontWeight = FontWeight.Bold,
                                             )
+                                            LazyColumn(
+                                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                                modifier = Modifier.weight(1f),
+                                            ) {
+                                                item(key = "flt_lang_all") {
+                                                    VodFilterOptionRow(
+                                                        label = strings.t("Tutte le lingue", "All languages", "Todos los idiomas"),
+                                                        selected = vodLang == null,
+                                                        flagCode = null,
+                                                        count = null,
+                                                        isLight = isLight,
+                                                        onClick = { vm.setVodLanguage(null) },
+                                                    )
+                                                }
+                                                itemsIndexed(vodLanguages, key = { _, l -> "flt_lang_${l.code}" }) { _, langItem ->
+                                                    VodFilterOptionRow(
+                                                        label = langItem.name,
+                                                        selected = vodLang == langItem.code,
+                                                        flagCode = langItem.flag,
+                                                        count = langItem.count,
+                                                        isLight = isLight,
+                                                        onClick = { vm.setVodLanguage(if (vodLang == langItem.code) null else langItem.code) },
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if (vodGenres.isNotEmpty()) {
+                                        Column(
+                                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text(
+                                                text = strings.t("Genere", "Genre", "Género"),
+                                                color = CasaMuted,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                            )
+                                            LazyColumn(
+                                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                                modifier = Modifier.weight(1f),
+                                            ) {
+                                                item(key = "flt_gen_all") {
+                                                    VodFilterOptionRow(
+                                                        label = strings.t("Tutti i generi", "All genres", "Todos los géneros"),
+                                                        selected = vodGenre == null,
+                                                        flagCode = null,
+                                                        count = null,
+                                                        isLight = isLight,
+                                                        onClick = { vm.setVodGenre(null) },
+                                                    )
+                                                }
+                                                itemsIndexed(vodGenres, key = { _, g -> "flt_gen_${g.id}" }) { _, genItem ->
+                                                    VodFilterOptionRow(
+                                                        label = genItem.name,
+                                                        selected = vodGenre == genItem.id,
+                                                        flagCode = null,
+                                                        count = genItem.count,
+                                                        isLight = isLight,
+                                                        onClick = { vm.setVodGenre(if (vodGenre == genItem.id) null else genItem.id) },
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1320,5 +1376,132 @@ private fun TopBarUpdateBadge(
             fontSize = 11.sp,
             fontWeight = FontWeight.Bold,
         )
+    }
+}
+
+@Composable
+private fun VodBarPill(
+    text: String,
+    onClick: () -> Unit,
+    primary: Boolean,
+    icon: ImageVector? = null,
+    modifier: Modifier = Modifier,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val isLight = it.casatv.tv.ui.theme.CasaIsLight
+    val shape = RoundedCornerShape(6.dp)
+    val bg = when {
+        focused -> if (isLight) Color.Black else Color.White
+        primary -> if (isLight) Color(0x14000000) else Color(0x22FFFFFF)
+        else -> CasaSurface
+    }
+    val fg = when {
+        focused -> if (isLight) Color.White else Color.Black
+        else -> CasaText
+    }
+    val border = when {
+        focused -> if (isLight) Color.Black else Color.White
+        primary -> CasaText.copy(alpha = 0.50f)
+        else -> CasaBorder
+    }
+    Row(
+        modifier = modifier
+            .clip(shape)
+            .background(bg)
+            .border(if (focused) 2.dp else 1.dp, border, shape)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .padding(horizontal = 11.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = fg,
+                modifier = Modifier.size(13.dp),
+            )
+        }
+        Text(
+            text = text,
+            color = fg,
+            fontSize = 12.sp,
+            fontWeight = if (focused || primary) FontWeight.Bold else FontWeight.Medium,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun VodFilterOptionRow(
+    label: String,
+    selected: Boolean,
+    flagCode: String?,
+    count: Int?,
+    isLight: Boolean,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val focusBg = if (isLight) Color.Black else Color.White
+    val focusFg = if (isLight) Color.White else Color.Black
+    val shape = RoundedCornerShape(6.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(
+                when {
+                    focused -> focusBg
+                    selected -> CasaSurfaceHigh
+                    else -> CasaSurface
+                },
+            )
+            .border(
+                width = if (focused || selected) 2.dp else 1.dp,
+                color = when {
+                    focused -> focusBg
+                    selected -> CasaText
+                    else -> CasaBorder
+                },
+                shape = shape,
+            )
+            .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 11.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (!flagCode.isNullOrBlank()) {
+            CountryFlagIcon(
+                countryCode = flagCode,
+                width = 18.dp,
+                height = 13.dp,
+                cornerRadius = 2.dp,
+                fallbackTint = if (focused) focusFg else CasaMuted,
+            )
+        }
+        Text(
+            text = label,
+            color = if (focused) focusFg else CasaText,
+            fontSize = 12.sp,
+            fontWeight = if (focused || selected) FontWeight.Bold else FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (count != null && count > 0) {
+            Text(
+                text = "$count",
+                color = if (focused) focusFg.copy(alpha = 0.8f) else CasaMuted,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
     }
 }

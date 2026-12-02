@@ -4261,15 +4261,15 @@ class ServerDatabase private constructor(context: Context) :
             val matched = statsCountries.filter { it.first in normSet && it.second > 0 }
             if (matched.isNotEmpty()) matched else normSet.map { it to 50 }
         } else {
-            statsCountries.filter { it.second >= 5 }
-        }.shuffled().take(10)
+            statsCountries.filter { it.second >= 1 }
+        }.shuffled().take(16)
 
         if (candidateCountries.isEmpty()) return emptyList()
-        val perCountry = (limit / candidateCountries.size).coerceIn(5, 16)
+        val perCountry = (limit / candidateCountries.size).coerceIn(3, 12)
         val rng = java.util.Random()
         val out = ArrayList<IptvChannel>(limit)
         for ((code, cnt) in candidateCountries) {
-            val maxOff = (minOf(cnt, 360) - perCountry).coerceAtLeast(0)
+            val maxOff = (cnt - perCountry).coerceAtLeast(0)
             val off = if (maxOff > 0) rng.nextInt(maxOff + 1) else 0
             val batch = if (liveCanonReady && !hasDisabledPlaylists()) {
                 db.rawQuery(

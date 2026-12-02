@@ -13,6 +13,8 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -56,6 +59,7 @@ import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -1113,99 +1117,190 @@ private fun ChannelsTab(
         }
 
         if (state.vodMode && state.searchQuery.isBlank()) {
-            var languageMenuExpanded by remember { mutableStateOf(false) }
-            LazyRow(
-                contentPadding = PaddingValues(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.padding(bottom = 6.dp),
+            var filtersDialogOpen by remember { mutableStateOf(false) }
+            val activeFilterCount = (if (state.vodLanguage != null) 1 else 0) + (if (state.vodGenre != null) 1 else 0)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 val opts = listOf(
-                    "vod" to (if (strings.lang == "it") "Tutti" else "All"),
-                    "movie" to (if (strings.lang == "it") "Film" else "Movies"),
+                    "vod" to (if (strings.lang == "it") "Tutti" else if (strings.lang == "es") "Todos" else "All"),
+                    "movie" to (if (strings.lang == "it") "Film" else if (strings.lang == "es") "Películas" else "Movies"),
                     "series" to (if (strings.lang == "it") "Serie TV" else "Series"),
                 )
-                items(opts) { (k, lbl) ->
+                opts.forEach { (k, lbl) ->
                     FilterChip(
                         selected = state.vodType == k,
                         onClick = { onSetVodType(k) },
-                        label = { Text(lbl) },
+                        label = { Text(lbl, fontSize = 12.sp) },
                     )
                 }
-                if (state.vodLanguages.isNotEmpty()) {
-                    item {
-                        Box {
-                            val activeLang = state.vodLanguages.firstOrNull { it.code == state.vodLanguage }
-                            FilterChip(
-                                selected = state.vodLanguage != null,
-                                onClick = { languageMenuExpanded = true },
-                                leadingIcon = {
-                                    CountryFlagIcon(
-                                        countryCode = activeLang?.flag,
-                                        width = 16.dp,
-                                        height = 11.dp,
-                                        cornerRadius = 2.dp,
-                                        fallbackTint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                },
-                                trailingIcon = {
-                                    Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = null, modifier = Modifier.size(16.dp))
-                                },
-                                label = {
-                                    Text(
-                                        activeLang?.name
-                                            ?: if (strings.lang == "it") "Lingua" else "Language",
-                                    )
-                                },
+                Spacer(Modifier.weight(1f))
+                if (state.vodLanguages.isNotEmpty() || state.vodGenres.isNotEmpty()) {
+                    val baseLabel = when (strings.lang) {
+                        "it" -> "Filtri"
+                        "es" -> "Filtros"
+                        else -> "Filters"
+                    }
+                    FilterChip(
+                        selected = activeFilterCount > 0,
+                        onClick = { filtersDialogOpen = true },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
+                        },
+                        label = {
+                            Text(
+                                text = if (activeFilterCount > 0) "$baseLabel ($activeFilterCount)" else baseLabel,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
                             )
-                            DropdownMenu(
-                                expanded = languageMenuExpanded,
-                                onDismissRequest = { languageMenuExpanded = false },
-                            ) {
-                                DropdownMenuItem(
-                                    leadingIcon = { Icon(Icons.Rounded.Public, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                                    text = { Text(if (strings.lang == "it") "Tutte le lingue" else "All languages") },
-                                    onClick = {
-                                        languageMenuExpanded = false
-                                        onSetVodLanguage(null)
-                                    },
-                                )
-                                state.vodLanguages.forEach { langItem ->
-                                    DropdownMenuItem(
-                                        leadingIcon = {
-                                            CountryFlagIcon(
-                                                countryCode = langItem.flag,
-                                                width = 18.dp,
-                                                height = 12.dp,
-                                                cornerRadius = 2.dp,
-                                            )
+                        },
+                    )
+                }
+            }
+            if (filtersDialogOpen) {
+                @OptIn(ExperimentalLayoutApi::class)
+                AlertDialog(
+                    onDismissRequest = { filtersDialogOpen = false },
+                    title = {
+                        Text(
+                            text = when (strings.lang) {
+                                "it" -> "Filtri"
+                                "es" -> "Filtros"
+                                else -> "Filters"
+                            },
+                        )
+                    },
+                    text = {
+                        LazyColumn(
+                            modifier = Modifier.heightIn(max = 380.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            if (state.vodLanguages.isNotEmpty()) {
+                                item {
+                                    Text(
+                                        text = when (strings.lang) {
+                                            "it" -> "Lingua"
+                                            "es" -> "Idioma"
+                                            else -> "Language"
                                         },
-                                        text = { Text("${langItem.name} (${langItem.count})") },
-                                        onClick = {
-                                            languageMenuExpanded = false
-                                            onSetVodLanguage(langItem.code)
-                                        },
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(bottom = 6.dp),
                                     )
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        FilterChip(
+                                            selected = state.vodLanguage == null,
+                                            onClick = { onSetVodLanguage(null) },
+                                            label = {
+                                                Text(
+                                                    when (strings.lang) {
+                                                        "it" -> "Tutte le lingue"
+                                                        "es" -> "Todos los idiomas"
+                                                        else -> "All languages"
+                                                    },
+                                                )
+                                            },
+                                        )
+                                        state.vodLanguages.forEach { langItem ->
+                                            FilterChip(
+                                                selected = state.vodLanguage == langItem.code,
+                                                onClick = {
+                                                    onSetVodLanguage(if (state.vodLanguage == langItem.code) null else langItem.code)
+                                                },
+                                                leadingIcon = {
+                                                    CountryFlagIcon(
+                                                        countryCode = langItem.flag,
+                                                        width = 16.dp,
+                                                        height = 11.dp,
+                                                        cornerRadius = 2.dp,
+                                                    )
+                                                },
+                                                label = { Text("${langItem.name} (${langItem.count})") },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            if (state.vodGenres.isNotEmpty()) {
+                                item {
+                                    Text(
+                                        text = when (strings.lang) {
+                                            "it" -> "Genere"
+                                            "es" -> "Género"
+                                            else -> "Genre"
+                                        },
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(bottom = 6.dp),
+                                    )
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        FilterChip(
+                                            selected = state.vodGenre == null,
+                                            onClick = { onSetVodGenre(null) },
+                                            label = {
+                                                Text(
+                                                    when (strings.lang) {
+                                                        "it" -> "Tutti i generi"
+                                                        "es" -> "Todos los géneros"
+                                                        else -> "All genres"
+                                                    },
+                                                )
+                                            },
+                                        )
+                                        state.vodGenres.forEach { gen ->
+                                            FilterChip(
+                                                selected = state.vodGenre == gen.id,
+                                                onClick = {
+                                                    onSetVodGenre(if (state.vodGenre == gen.id) null else gen.id)
+                                                },
+                                                label = { Text("${gen.name} (${gen.count})") },
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                }
-                if (state.vodGenres.isNotEmpty()) {
-                    item {
-                        FilterChip(
-                            selected = state.vodGenre == null,
-                            onClick = { onSetVodGenre(null) },
-                            label = { Text(if (strings.lang == "it") "Tutti i generi" else "All genres") },
-                        )
-                    }
-                    items(state.vodGenres.take(20), key = { it.id }) { gen ->
-                        FilterChip(
-                            selected = state.vodGenre == gen.id,
-                            onClick = { onSetVodGenre(if (state.vodGenre == gen.id) null else gen.id) },
-                            label = { Text(gen.name) },
-                        )
-                    }
-                }
+                    },
+                    dismissButton = {
+                        if (activeFilterCount > 0) {
+                            TextButton(
+                                onClick = {
+                                    onSetVodLanguage(null)
+                                    onSetVodGenre(null)
+                                },
+                            ) {
+                                Text(
+                                    when (strings.lang) {
+                                        "it" -> "Azzera"
+                                        "es" -> "Limpiar"
+                                        else -> "Reset"
+                                    },
+                                )
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        Button(onClick = { filtersDialogOpen = false }) {
+                            Text(
+                                when (strings.lang) {
+                                    "it" -> "Chiudi"
+                                    "es" -> "Cerrar"
+                                    else -> "Close"
+                                },
+                            )
+                        }
+                    },
+                )
             }
             LazyVerticalGrid(
                 columns = GridCells.Adaptive(112.dp),

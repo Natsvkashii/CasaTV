@@ -150,6 +150,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
 
     private val mixHistory = mutableListOf<MobileChannel>()
     private var mixCursor: Int = -1
+    private val recentMixPlayedIds = Collections.synchronizedSet(linkedSetOf<String>())
     private val deadMixUrls = Collections.synchronizedSet(linkedSetOf<String>())
     private val runtimeAudioOnlyUrls = Collections.synchronizedSet(linkedSetOf<String>())
     @Volatile
@@ -1301,7 +1302,8 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         val serverUrl = currentState.connectedServerUrl
         if (!serverUrl.isNullOrBlank()) {
             viewModelScope.launch {
-                val visitedIds = synchronized(mixHistory) { mixHistory.map { it.id } }
+                val visitedIds = synchronized(mixHistory) { mixHistory.takeLast(120).map { it.id } } +
+                    synchronized(recentMixPlayedIds) { recentMixPlayedIds.toList().takeLast(120) }
                 val regs = currentState.selectedMixRegions.map { it.name }.filter { it != "ALL_WORLD" }.toSet()
                 val readyList = withContext(Dispatchers.IO) {
                     serverClient.fetchMixReady(
@@ -1334,6 +1336,14 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
                     return@launch
                 }
                 readyList.getOrNull(1)?.let { verifiedNextMixChannel = it }
+                synchronized(recentMixPlayedIds) {
+                    recentMixPlayedIds.remove(chosen.id)
+                    recentMixPlayedIds.add(chosen.id)
+                    while (recentMixPlayedIds.size > 200) {
+                        val eldest = recentMixPlayedIds.firstOrNull() ?: break
+                        recentMixPlayedIds.remove(eldest)
+                    }
+                }
                 val pair = synchronized(mixHistory) {
                     mixHistory.add(chosen)
                     mixCursor = mixHistory.lastIndex
@@ -1452,9 +1462,78 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
+        val verified = consumeVerifiedNextMixChannel()
+        if (verified != null) {
+            recordMobileMixPlayed(verified.id)
+            val pair = synchronized(mixHistory) {
+                mixHistory.add(verified)
+                mixCursor = mixHistory.lastIndex
+                mixCursor to mixHistory.size
+            }
+            _state.update {
+                it.copy(
+                    activeChannel = verified,
+                    isMixMode = true,
+                    mixIndex = pair.first,
+                    mixTotal = pair.second,
+                )
+            }
+            preverifyNextMixChannel()
+            return
+        }
+
+        val serverUrl = currentState.connectedServerUrl
+        if (!serverUrl.isNullOrBlank()) {
+            viewModelScope.launch {
+                val cur = _state.value
+                val visitedIds = synchronized(mixHistory) { mixHistory.takeLast(120).map { it.id } } +
+                    synchronized(recentMixPlayedIds) { recentMixPlayedIds.toList().takeLast(120) } +
+                    listOfNotNull(cur.activeChannel?.id)
+                val visitedUrls = synchronized(mixHistory) { mixHistory.mapTo(hashSetOf()) { it.streamUrl } }
+                val regs = cur.selectedMixRegions.map { it.name }.filter { it != "ALL_WORLD" }.toSet()
+                val readyList = withContext(Dispatchers.IO) {
+                    serverClient.fetchMixReady(
+                        baseUrl = serverUrl,
+                        favoriteUrls = repo.getFavoriteUrls(),
+                        regions = regs,
+                        languages = cur.selectedMixLanguages,
+                        genres = cur.selectedMixGenres,
+                        excludeIds = visitedIds,
+                        includeAudioOnly = cur.mixIncludeAudioOnly,
+                        limit = 4,
+                    )
+                }.filter { ch ->
+                    ch.streamUrl !in visitedUrls &&
+                        ch.streamUrl !in deadMixUrls &&
+                        ch.streamUrl != cur.activeChannel?.streamUrl &&
+                        (cur.mixIncludeAudioOnly || ch.streamUrl !in runtimeAudioOnlyUrls)
+                }
+                val nextChannel = readyList.firstOrNull()
+                    ?: pickRandomUnvisitedMixChannel(filteredMixPool(_state.value.allChannels))
+                    ?: return@launch
+                readyList.getOrNull(1)?.let { verifiedNextMixChannel = it }
+                recordMobileMixPlayed(nextChannel.id)
+                val pair = synchronized(mixHistory) {
+                    mixHistory.add(nextChannel)
+                    mixCursor = mixHistory.lastIndex
+                    mixCursor to mixHistory.size
+                }
+                _state.update {
+                    it.copy(
+                        activeChannel = nextChannel,
+                        isMixMode = true,
+                        mixIndex = pair.first,
+                        mixTotal = pair.second,
+                    )
+                }
+                preverifyNextMixChannel()
+            }
+            return
+        }
+
         val pool = filteredMixPool(currentState.allChannels)
-        val nextChannel = consumeVerifiedNextMixChannel() ?: pickRandomUnvisitedMixChannel(pool)
-            ?: return
+        val nextChannel = pickRandomUnvisitedMixChannel(pool) ?: return
+        recordMobileMixPlayed(nextChannel.id)
         val pair = synchronized(mixHistory) {
             mixHistory.add(nextChannel)
             mixCursor = mixHistory.lastIndex
@@ -1471,6 +1550,19 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         preverifyNextMixChannel()
     }
 
+    private fun recordMobileMixPlayed(id: String) {
+        val clean = id.trim()
+        if (clean.isEmpty()) return
+        synchronized(recentMixPlayedIds) {
+            recentMixPlayedIds.remove(clean)
+            recentMixPlayedIds.add(clean)
+            while (recentMixPlayedIds.size > 200) {
+                val eldest = recentMixPlayedIds.firstOrNull() ?: break
+                recentMixPlayedIds.remove(eldest)
+            }
+        }
+    }
+
     private fun isHttpUrl(raw: String): Boolean {
         val clean = raw.trim().lowercase()
         return clean.startsWith("http://") || clean.startsWith("https://")
@@ -1481,8 +1573,9 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         mixPreloadJob = null
         val candidate = verifiedNextMixChannel
         verifiedNextMixChannel = null
+        val visitedUrls = synchronized(mixHistory) { mixHistory.mapTo(hashSetOf()) { it.streamUrl } }
         return candidate?.takeIf {
-            matchesActiveMixFilters(it) && !isMixChannelExcludedAsAudioOnly(it)
+            it.streamUrl !in visitedUrls && matchesActiveMixFilters(it) && !isMixChannelExcludedAsAudioOnly(it)
         }
     }
 
@@ -1563,7 +1656,9 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
             val serverUrl = _state.value.connectedServerUrl
             if (!serverUrl.isNullOrBlank()) {
                 val cur = _state.value
-                val visitedIds = synchronized(mixHistory) { mixHistory.map { it.id } }
+                val visitedIds = synchronized(mixHistory) { mixHistory.takeLast(120).map { it.id } } +
+                    synchronized(recentMixPlayedIds) { recentMixPlayedIds.toList().takeLast(120) }
+                val visitedUrls = synchronized(mixHistory) { mixHistory.mapTo(hashSetOf()) { it.streamUrl } }
                 val regs = cur.selectedMixRegions.map { it.name }.filter { it != "ALL_WORLD" }.toSet()
                 val ready = serverClient.fetchMixReady(
                     baseUrl = serverUrl,
@@ -1575,7 +1670,8 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
                     includeAudioOnly = cur.mixIncludeAudioOnly,
                     limit = 4,
                 ).firstOrNull { ch ->
-                    ch.streamUrl !in deadMixUrls &&
+                    ch.streamUrl !in visitedUrls &&
+                        ch.streamUrl !in deadMixUrls &&
                         ch.streamUrl != cur.activeChannel?.streamUrl &&
                         (cur.mixIncludeAudioOnly || ch.streamUrl !in runtimeAudioOnlyUrls)
                 }

@@ -1,10 +1,10 @@
 /* CasaTV Web App — Unified PC, Tablet & Smartphone Client matching Android TV & Mobile */
 
 import { WORLD_MAP_GRATICULE, WORLD_MAP_REGIONS } from './world-map-data.js?v=26.11.025';
-import { startWebLoadersDriver, createZappingLoaderHtml, runWebStartupSplash } from './tv-animations.js?v=26.12.004';
+import { startWebLoadersDriver, createZappingLoaderHtml, runWebStartupSplash } from './tv-animations.js?v=26.12.005';
 
 const GITHUB_REPO = 'Natsvkashii/CasaTV';
-const WEB_APP_VERSION = '26.12.004';
+const WEB_APP_VERSION = '26.12.005';
 const LOW_RAM_WEB =
   typeof navigator !== 'undefined' &&
   Number(navigator.deviceMemory || 0) > 0 &&
@@ -42,6 +42,7 @@ const SVG_ICONS = {
   key: `<svg class="btn-svg sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m21 2-9.6 9.6M15.5 7.5l3 3"/></svg>`,
   info: `<svg class="btn-svg sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>`,
   list: `<svg class="btn-svg sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>`,
+  tune: `<svg class="btn-svg sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18h6M13 18h8M3 6h10M17 6h4M3 12h4M11 12h10M11 15v6M7 9v6M17 3v6"/></svg>`,
   volumeOn: `<svg class="hud-svg" viewBox="0 0 24 24" aria-hidden="true"><polygon points="11,5 6,9 2,9 2,15 6,15 11,19" fill="currentColor" stroke="none"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></svg>`,
   volumeOff: `<svg class="hud-svg" viewBox="0 0 24 24" aria-hidden="true"><polygon points="11,5 6,9 2,9 2,15 6,15 11,19" fill="currentColor" stroke="none"/><path d="m22 9-6 6M16 9l6 6"/></svg>`,
 };
@@ -322,6 +323,7 @@ const state = {
   mixFilterTab: 'languages',
   mixHistory: [],
   mixIndex: -1,
+  recentMixIds: [],
   deadMixIds: new Set(),
   runtimeAudioOnlyIds: new Set(),
   mixAudioSkipCount: 0,
@@ -348,7 +350,6 @@ const state = {
   vodPlatform: '',
   vodLanguage: '',
   vodPlatformMenuOpen: false,
-  vodLanguageMenuOpen: false,
   vodItems: [],
   vodTotal: 0,
   vodLoading: false,
@@ -2593,36 +2594,12 @@ function renderCurrentScreen() {
 function renderVodScreen(root) {
   const continueItems = state.vodContinue || [];
   const genres = state.vodGenres || [];
-  const platforms = state.vodPlatforms || [];
   const languages = state.vodLanguages || [];
-  const activePlatformObj = platforms.find((p) => p.id === state.vodPlatform);
   const activeLangObj = languages.find((l) => l.code === state.vodLanguage);
+  const activeGenreObj = genres.find((g) => g.id === state.vodGenre);
+  const activeFilterCount = (state.vodLanguage ? 1 : 0) + (state.vodGenre ? 1 : 0);
+  const activeSummary = [activeLangObj?.name, activeGenreObj?.name].filter(Boolean).join(' · ');
   const hasMore = state.vodItems.length < state.vodTotal;
-
-  const languageMenuHtml = languages.length
-    ? `
-      <div class="vod-platform-wrap" id="vod-language-wrap">
-        <button type="button" class="vod-platform-btn ${state.vodLanguage ? 'is-active' : ''}" id="vod-language-btn" aria-haspopup="true" aria-expanded="${state.vodLanguageMenuOpen ? 'true' : 'false'}">
-          <span>${activeLangObj ? `${flagHtml(activeLangObj.flag, 'sm')} ${esc(activeLangObj.name)}` : `${SVG_ICONS.globe} ${t('Tutte le lingue', 'All languages', 'Todos los idiomas')}`}</span>
-          <span aria-hidden="true">${SVG_ICONS.chevronDown}</span>
-        </button>
-        <div class="vod-platform-menu" id="vod-language-menu" ${state.vodLanguageMenuOpen ? '' : 'hidden'} role="menu">
-          <button type="button" class="vod-platform-option ${!state.vodLanguage ? 'is-active' : ''}" data-vod-language="" role="menuitem">
-            <span>${SVG_ICONS.globe} ${t('Tutte le lingue', 'All languages', 'Todos los idiomas')}</span>
-          </button>
-          ${languages
-            .map(
-              (l) => `
-            <button type="button" class="vod-platform-option ${state.vodLanguage === l.code ? 'is-active' : ''}" data-vod-language="${esc(l.code)}" role="menuitem">
-              <span>${flagHtml(l.flag, 'sm')} ${esc(l.name)}</span>
-              <small>${fmtNum(l.count)}</small>
-            </button>`,
-            )
-            .join('')}
-        </div>
-      </div>
-    `
-    : '';
 
   const toolbarHtml = `
     <section class="vod-toolbar">
@@ -2633,23 +2610,19 @@ function renderVodScreen(root) {
           <button type="button" class="vod-type-btn ${state.vodType === 'series' ? 'is-active' : ''}" data-vod-type="series">${t('Serie TV', 'Series', 'Series')}</button>
         </div>
         <div class="vod-right-controls">
-          ${languageMenuHtml}
-          <span class="muted">${fmtNum(state.vodTotal)} ${t('titoli on-demand', 'on-demand titles', 'títulos on-demand')}</span>
+          ${activeSummary ? `<span class="vod-active-summary">${esc(activeSummary)}</span>` : ''}
+          ${
+            languages.length || genres.length
+              ? `<button type="button" class="vod-filters-btn ${activeFilterCount ? 'is-active' : ''}" id="vod-filters-btn">
+                  ${SVG_ICONS.tune}
+                  <span>${t('Filtri', 'Filters', 'Filtros')}</span>
+                  ${activeFilterCount ? `<span class="vod-filters-badge">${activeFilterCount}</span>` : ''}
+                </button>`
+              : ''
+          }
+          <span class="muted vod-total-count">${fmtNum(state.vodTotal)} ${t('titoli', 'titles', 'títulos')}</span>
         </div>
       </div>
-      ${
-        genres.length
-          ? `<div class="vod-cat-chips">
-              <button type="button" class="vod-cat-chip ${!state.vodGenre ? 'is-active' : ''}" data-vod-genre="">${t('Tutti i generi', 'All genres', 'Todos los géneros')}</button>
-              ${genres
-                .map(
-                  (g) =>
-                    `<button type="button" class="vod-cat-chip ${state.vodGenre === g.id ? 'is-active' : ''}" data-vod-genre="${esc(g.id)}">${esc(g.name)} (${fmtNum(g.count)})</button>`,
-                )
-                .join('')}
-            </div>`
-          : ''
-      }
     </section>
   `;
 
@@ -2692,45 +2665,12 @@ function renderVodScreen(root) {
       state.vodPlatform = '';
       state.vodCategory = '';
       state.vodPlatformMenuOpen = false;
-      state.vodLanguageMenuOpen = false;
       state.vodCategoriesKey = '';
       loadVodCategories().then(() => { if (state.page === 'vod') renderCurrentScreen(); });
       loadVodCatalog({ reset: true });
     }),
   );
-  $('#vod-language-btn', root)?.addEventListener('click', (e) => {
-    e.stopPropagation();
-    state.vodPlatformMenuOpen = false;
-    state.vodLanguageMenuOpen = !state.vodLanguageMenuOpen;
-    const menu = $('#vod-language-menu', root);
-    const btn = $('#vod-language-btn', root);
-    if (menu) menu.hidden = !state.vodLanguageMenuOpen;
-    if (btn) btn.setAttribute('aria-expanded', state.vodLanguageMenuOpen ? 'true' : 'false');
-  });
-  $$('[data-vod-language]', root).forEach((btn) =>
-    btn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      state.vodLanguage = btn.dataset.vodLanguage || '';
-      state.vodGenre = '';
-      state.vodPlatform = '';
-      state.vodCategory = '';
-      state.vodLanguageMenuOpen = false;
-      state.vodCategoriesKey = '';
-      loadVodCategories().then(() => { if (state.page === 'vod') renderCurrentScreen(); });
-      loadVodCatalog({ reset: true });
-    }),
-  );
-  $$('[data-vod-genre]', root).forEach((btn) =>
-    btn.addEventListener('click', () => {
-      const nextGenre = btn.dataset.vodGenre || '';
-      state.vodGenre = nextGenre;
-      state.vodPlatform = '';
-      state.vodCategory = '';
-      state.vodPlatformMenuOpen = false;
-      state.vodLanguageMenuOpen = false;
-      loadVodCatalog({ reset: true });
-    }),
-  );
+  $('#vod-filters-btn', root)?.addEventListener('click', openVodFiltersModal);
 
   const contEl = $('#vod-continue-grid', root);
   if (contEl) {
@@ -3265,7 +3205,7 @@ async function ensureMixPoolLoaded() {
       let offset = 0;
       const limit = 2500;
       while (offset < 7500) {
-        const data = await api(`/api/channels?limit=${limit}&offset=${offset}&sort=number`);
+        const data = await api(`/api/channels?type=live&limit=${limit}&offset=${offset}&sort=number`);
         const batch = (data.items || []).filter((c) => isPlayableMixLiveUrl(c.streamUrl));
         if (!(data.items || []).length) break;
         collected.push(...batch);
@@ -3693,8 +3633,32 @@ function renderMixFiltersUI() {
   }
 }
 
+function recordWebMixPlayed(channelId) {
+  const clean = String(channelId || '').trim();
+  if (!clean) return;
+  const idx = state.recentMixIds.indexOf(clean);
+  if (idx >= 0) state.recentMixIds.splice(idx, 1);
+  state.recentMixIds.push(clean);
+  if (state.recentMixIds.length > 200) {
+    state.recentMixIds.splice(0, state.recentMixIds.length - 200);
+  }
+}
+
+function buildWebMixExcludeIds(extraIds = []) {
+  return [...new Set([
+    ...state.mixHistory.slice(-120).map((c) => c.id),
+    ...state.recentMixIds.slice(-120),
+    ...state.verifiedMixQueue.map((c) => c.id),
+    ...[...state.deadMixIds].slice(-80),
+    ...(state.playerChannel?.id ? [state.playerChannel.id] : []),
+    ...extraIds,
+  ])];
+}
+
 function getFilteredMixPool(applyRegions = true) {
-  const base = state.allWorldPool.length ? state.allWorldPool : state.channels;
+  const base = state.localOverrideChannels
+    ? (state.allWorldPool.length ? state.allWorldPool : state.channels)
+    : state.allWorldPool;
   const filtered = base.filter((c) => {
     if (!isPlayableMixLiveUrl(c.streamUrl) || state.deadMixIds.has(c.id)) return false;
     if (!state.mixIncludeAudioOnly && (state.runtimeAudioOnlyIds.has(c.id) || isLikelyAudioOnlyChannel(c))) {
@@ -3718,7 +3682,15 @@ function getRegionalMixPool() {
 function pickRandomMixCandidate(excludeIds = new Set()) {
   const pool = getRegionalMixPool().filter((c) => !excludeIds.has(c.id));
   if (!pool.length) return null;
-  return pool[Math.floor(Math.random() * pool.length)];
+  const recentSet = new Set(state.recentMixIds);
+  const notRecent = pool.filter((c) => !recentSet.has(c.id));
+  const candidates = notRecent.length ? notRecent : pool;
+  const curCountry = String(state.playerChannel?.country || '').trim().toUpperCase();
+  const diffCountry = curCountry
+    ? candidates.filter((c) => String(c.country || '').trim().toUpperCase() !== curCountry)
+    : [];
+  const finalPool = diffCountry.length ? diffCountry : candidates;
+  return finalPool[Math.floor(Math.random() * finalPool.length)];
 }
 
 async function probeStreamReachable(url, signal) {
@@ -3794,11 +3766,7 @@ async function fetchServerMixReady(limit = 6, prewarm = isIOSDevice(), signal = 
   if (regs.length) qs.set('regions', regs.join(','));
   if (state.selectedMixLanguages.size) qs.set('languages', [...state.selectedMixLanguages].join(','));
   if (state.selectedMixGenres.size) qs.set('genres', [...state.selectedMixGenres].join(','));
-  const exclude = [
-    ...state.mixHistory.slice(-40).map((c) => c.id),
-    ...state.verifiedMixQueue.map((c) => c.id),
-    ...[...state.deadMixIds].slice(-80),
-  ];
+  const exclude = buildWebMixExcludeIds();
   if (exclude.length) qs.set('exclude', exclude.join(','));
   try {
     const res = await api(`/api/mix/ready?${qs.toString()}`, { signal });
@@ -3823,8 +3791,10 @@ function preverifyNextMixCandidate() {
       const serverItems = await fetchServerMixReady(needed, wasEmpty, abortCtrl.signal);
       if (abortCtrl.signal.aborted || (!state.playerIsMix && $('#mix-modal')?.hidden)) return;
       if (serverItems.length) {
+        const visitedIds = new Set(state.mixHistory.map((c) => c.id));
+        const curId = state.playerChannel?.id;
         serverItems.forEach((ch) => {
-          if (ch && !state.deadMixIds.has(ch.id) && !state.verifiedMixQueue.some((q) => q.id === ch.id)) {
+          if (ch && ch.id !== curId && !visitedIds.has(ch.id) && !state.deadMixIds.has(ch.id) && !state.verifiedMixQueue.some((q) => q.id === ch.id)) {
             state.verifiedMixQueue.push(ch);
           }
         });
@@ -3920,13 +3890,14 @@ async function startMixPlayback() {
   $('#mix-modal').hidden = true;
   const first = prebakedFirst || pickRandomMixCandidate();
   if (!first) return;
+  recordWebMixPlayed(first.id);
   state.mixHistory = [first];
   state.mixIndex = 0;
   openPlayer(first, [first], { isMix: true });
   preverifyNextMixCandidate();
 }
 
-function stepMixChannel(delta) {
+async function stepMixChannel(delta) {
   if (!state.playerIsMix) return;
   if (delta < 0) {
     // Revisit already visited Mix channel without fetching new ones
@@ -3946,13 +3917,29 @@ function stepMixChannel(delta) {
     preverifyNextMixCandidate();
     return;
   }
-  // Reached end of visited list: pop verified prewarmed channel or random fast candidate
+  // Reached end of visited list: pop verified prewarmed channel or fetch fresh ready batch from server
   const visited = new Set(state.mixHistory.map((c) => c.id));
+  const curId = state.playerChannel?.id;
   let next = null;
   while (state.verifiedMixQueue.length && !next) {
     const cand = state.verifiedMixQueue.shift();
-    if (cand && !visited.has(cand.id) && !state.deadMixIds.has(cand.id)) {
+    if (cand && cand.id !== curId && !visited.has(cand.id) && !state.deadMixIds.has(cand.id)) {
       next = cand;
+    }
+  }
+  if (!next && !state.localOverrideChannels) {
+    const readyItems = await fetchServerMixReady(6, isIOSDevice());
+    if (!state.playerIsMix) return;
+    const fresh = readyItems.find((c) => c && c.id !== curId && !visited.has(c.id) && !state.deadMixIds.has(c.id))
+      || readyItems[0]
+      || null;
+    if (fresh) {
+      next = fresh;
+      readyItems.forEach((extra) => {
+        if (extra && extra.id !== fresh.id && !visited.has(extra.id) && !state.deadMixIds.has(extra.id) && state.verifiedMixQueue.length < 6 && !state.verifiedMixQueue.some((q) => q.id === extra.id)) {
+          state.verifiedMixQueue.push(extra);
+        }
+      });
     }
   }
   if (!next) {
@@ -3965,6 +3952,7 @@ function stepMixChannel(delta) {
   if (state.verifiedMixQueue.length) {
     prewarmWebMixChannel(state.verifiedMixQueue[0]);
   }
+  recordWebMixPlayed(next.id);
   state.mixHistory.push(next);
   state.mixIndex = state.mixHistory.length - 1;
   tunePlayerChannel(next, { isMix: true, skipMarkPlayed: true });
@@ -4200,6 +4188,119 @@ async function openSeriesModal(channel) {
 function closeSeriesModal() {
   const modal = $('#series-modal');
   if (modal) modal.hidden = true;
+}
+
+function openVodFiltersModal() {
+  const modal = $('#vod-filters-modal');
+  if (!modal) return;
+  renderVodFiltersModal();
+  modal.hidden = false;
+}
+
+function closeVodFiltersModal() {
+  const modal = $('#vod-filters-modal');
+  if (modal) modal.hidden = true;
+}
+
+function renderVodFiltersModal() {
+  const modal = $('#vod-filters-modal');
+  if (!modal) return;
+  const languages = state.vodLanguages || [];
+  const genres = state.vodGenres || [];
+  const titleEl = $('#vod-filters-title');
+  const subEl = $('#vod-filters-sub');
+  const clearBtn = $('#vod-filters-clear');
+  const applyBtn = $('#vod-filters-apply');
+  const bodyEl = $('#vod-filters-body');
+  if (titleEl) titleEl.textContent = t('Filtri', 'Filters', 'Filtros');
+  const activeCount = (state.vodLanguage ? 1 : 0) + (state.vodGenre ? 1 : 0);
+  if (subEl) {
+    subEl.textContent = t(
+      'Seleziona lingua e genere per Film & Serie.',
+      'Select language and genre for Movies & Series.',
+      'Selecciona idioma y género para Cine y Series.',
+    );
+  }
+  if (clearBtn) {
+    clearBtn.textContent = t('Azzera', 'Reset', 'Limpiar');
+    clearBtn.hidden = activeCount === 0;
+  }
+  if (applyBtn) applyBtn.textContent = t('Applica', 'Apply', 'Aplicar');
+  if (!bodyEl) return;
+
+  const langSection = languages.length
+    ? `
+      <div>
+        <h3 class="vod-filter-section-title">${t('Lingua', 'Language', 'Idioma')}</h3>
+        <div class="vod-filter-grid">
+          <button type="button" class="vod-filter-chip ${!state.vodLanguage ? 'is-active' : ''}" data-modal-vod-lang="">
+            <span>${SVG_ICONS.globe} ${t('Tutte le lingue', 'All languages', 'Todos los idiomas')}</span>
+          </button>
+          ${languages
+            .map(
+              (l) => `
+            <button type="button" class="vod-filter-chip ${state.vodLanguage === l.code ? 'is-active' : ''}" data-modal-vod-lang="${esc(l.code)}">
+              <span>${flagHtml(l.flag, 'sm')} ${esc(l.name)}</span>
+              <small>${fmtNum(l.count)}</small>
+            </button>`,
+            )
+            .join('')}
+        </div>
+      </div>
+    `
+    : '';
+
+  const genreSection = genres.length
+    ? `
+      <div>
+        <h3 class="vod-filter-section-title">${t('Genere', 'Genre', 'Género')}</h3>
+        <div class="vod-filter-grid">
+          <button type="button" class="vod-filter-chip ${!state.vodGenre ? 'is-active' : ''}" data-modal-vod-genre="">
+            <span>${t('Tutti i generi', 'All genres', 'Todos los géneros')}</span>
+          </button>
+          ${genres
+            .map(
+              (g) => `
+            <button type="button" class="vod-filter-chip ${state.vodGenre === g.id ? 'is-active' : ''}" data-modal-vod-genre="${esc(g.id)}">
+              <span>${esc(g.name)}</span>
+              <small>${fmtNum(g.count)}</small>
+            </button>`,
+            )
+            .join('')}
+        </div>
+      </div>
+    `
+    : '';
+
+  bodyEl.innerHTML = `${langSection}${genreSection}`;
+
+  $$('[data-modal-vod-lang]', bodyEl).forEach((btn) =>
+    btn.addEventListener('click', () => {
+      const next = btn.dataset.modalVodLang || '';
+      state.vodLanguage = state.vodLanguage === next && next ? '' : next;
+      state.vodGenre = '';
+      state.vodPlatform = '';
+      state.vodCategory = '';
+      state.vodCategoriesKey = '';
+      renderVodFiltersModal();
+      loadVodCategories().then(() => {
+        if (!$('#vod-filters-modal')?.hidden) renderVodFiltersModal();
+        if (state.page === 'vod') renderCurrentScreen();
+      });
+      loadVodCatalog({ reset: true });
+    }),
+  );
+
+  $$('[data-modal-vod-genre]', bodyEl).forEach((btn) =>
+    btn.addEventListener('click', () => {
+      const next = btn.dataset.modalVodGenre || '';
+      state.vodGenre = state.vodGenre === next && next ? '' : next;
+      state.vodPlatform = '';
+      state.vodCategory = '';
+      renderVodFiltersModal();
+      loadVodCatalog({ reset: true });
+    }),
+  );
 }
 
 function renderSeriesModal() {
@@ -7665,6 +7766,20 @@ function bindGlobalEvents() {
       if (state.activeRecording) stopActiveLiveRecording();
     });
   }
+  $$('[data-close-vod-filters]').forEach((el) => el.addEventListener('click', closeVodFiltersModal));
+  $('#vod-filters-clear')?.addEventListener('click', () => {
+    state.vodLanguage = '';
+    state.vodGenre = '';
+    state.vodPlatform = '';
+    state.vodCategory = '';
+    state.vodCategoriesKey = '';
+    renderVodFiltersModal();
+    loadVodCategories().then(() => {
+      if (!$('#vod-filters-modal')?.hidden) renderVodFiltersModal();
+      if (state.page === 'vod') renderCurrentScreen();
+    });
+    loadVodCatalog({ reset: true });
+  });
   $$('[data-close-series-modal]').forEach((el) => el.addEventListener('click', closeSeriesModal));
   $('#series-season-select')?.addEventListener('change', (e) => {
     state.seriesSeason = Number(e.target.value) || 1;
@@ -8025,12 +8140,8 @@ function bindGlobalEvents() {
         $('#recordings-modal').hidden = true;
         return;
       }
-      if (state.vodLanguageMenuOpen) {
-        state.vodLanguageMenuOpen = false;
-        const menu = $('#vod-language-menu');
-        const btn = $('#vod-language-btn');
-        if (menu) menu.hidden = true;
-        if (btn) btn.setAttribute('aria-expanded', 'false');
+      if (!$('#vod-filters-modal')?.hidden) {
+        closeVodFiltersModal();
         return;
       }
       if (state.vodPlatformMenuOpen) {
@@ -8068,13 +8179,6 @@ function bindGlobalEvents() {
     const tracksPop = $('#player-tracks-popover');
     if (tracksPop && !tracksPop.hidden && !e.target.closest('#player-tracks-wrap')) {
       tracksPop.hidden = true;
-    }
-    if (state.vodLanguageMenuOpen && !e.target.closest('#vod-language-wrap')) {
-      state.vodLanguageMenuOpen = false;
-      const menu = $('#vod-language-menu');
-      const btn = $('#vod-language-btn');
-      if (menu) menu.hidden = true;
-      if (btn) btn.setAttribute('aria-expanded', 'false');
     }
     if (state.vodPlatformMenuOpen && !e.target.closest('#vod-platform-wrap')) {
       state.vodPlatformMenuOpen = false;

@@ -206,7 +206,8 @@ fun StartupSplashScreen(
         var accumNs = 0L
         while (isActive && !zapState.done) {
             withFrameNanos { frameNs ->
-                if (zapState.warmupFrames < 4) {
+                val warmDtNs = if (lastFrameNs == 0L) Long.MAX_VALUE else (frameNs - lastFrameNs)
+                if (zapState.warmupFrames < 10 || (zapState.warmupFrames < 18 && warmDtNs > 26_000_000L)) {
                     zapState.warmupFrames += 1
                     lastFrameNs = frameNs
                     return@withFrameNanos
@@ -327,6 +328,79 @@ fun StartupSplashScreen(
                         translationY = (jumpYNorm * tvPx) - crtDy * (zoomFactor - 1f + zoomCenterT)
                     },
             ) {
+                // Static TV chassis cached once in RenderNode (zero state reads per frame)
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val u = size.minDimension / 512f
+                    val ox = (size.width - 512f * u) / 2f
+                    val oy = (size.height - 512f * u) / 2f
+                    fun px(x: Float, y: Float) = Offset(ox + x * u, oy + y * u)
+                    val white = Color.White
+
+                    // Support legs
+                    val legStroke = 12f * u
+                    drawLine(white, px(148f, 390f), px(122f, 445f), legStroke, StrokeCap.Round)
+                    drawLine(white, px(186f, 390f), px(172f, 430f), legStroke, StrokeCap.Round)
+                    drawLine(white, px(326f, 390f), px(340f, 430f), legStroke, StrokeCap.Round)
+                    drawLine(white, px(364f, 390f), px(390f, 445f), legStroke, StrokeCap.Round)
+
+                    // Outer TV shell squircle & stroke
+                    drawRoundRect(
+                        color = Color(0xFF060606),
+                        topLeft = px(66f, 175f),
+                        size = Size(380f * u, 215f * u),
+                        cornerRadius = CornerRadius(36f * u, 36f * u),
+                    )
+                    drawRoundRect(
+                        color = white,
+                        topLeft = px(66f, 175f),
+                        size = Size(380f * u, 215f * u),
+                        cornerRadius = CornerRadius(36f * u, 36f * u),
+                        style = Stroke(width = 11f * u, cap = StrokeCap.Round, join = StrokeJoin.Round),
+                    )
+
+                    // Inner CRT dark backing & bezel stroke
+                    val crtLeft = ox + 90f * u
+                    val crtTop = oy + 198f * u
+                    val crtW = 218f * u
+                    val crtH = 169f * u
+                    val crtCorner = 26f * u
+                    drawRoundRect(
+                        color = Color(0xFF030303),
+                        topLeft = Offset(crtLeft, crtTop),
+                        size = Size(crtW, crtH),
+                        cornerRadius = CornerRadius(crtCorner, crtCorner),
+                    )
+                    drawRoundRect(
+                        color = white,
+                        topLeft = Offset(crtLeft, crtTop),
+                        size = Size(crtW, crtH),
+                        cornerRadius = CornerRadius(crtCorner, crtCorner),
+                        style = Stroke(width = 10f * u, cap = StrokeCap.Round, join = StrokeJoin.Round),
+                    )
+
+                    // Dial outer rings
+                    drawCircle(
+                        color = white,
+                        radius = 18f * u,
+                        center = px(377f, 230f),
+                        style = Stroke(width = 8f * u),
+                    )
+                    drawCircle(
+                        color = white,
+                        radius = 18f * u,
+                        center = px(377f, 282f),
+                        style = Stroke(width = 8f * u),
+                    )
+
+                    // Speaker grill slits
+                    val spkStroke = 7f * u
+                    drawLine(white, px(346f, 316f), px(408f, 316f), spkStroke, StrokeCap.Round)
+                    drawLine(white, px(346f, 331f), px(408f, 331f), spkStroke, StrokeCap.Round)
+                    drawLine(white, px(346f, 346f), px(408f, 346f), spkStroke, StrokeCap.Round)
+                    drawLine(white, px(346f, 361f), px(408f, 361f), spkStroke, StrokeCap.Round)
+                }
+
+                // Dynamic layer (antennas, CRT content >= Act II, dial needles)
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val elapsedSec = elapsedNsState.longValue / 1_000_000_000f
                     val act1T = clamp01(elapsedSec / ACT1_END_SEC)
@@ -355,8 +429,8 @@ fun StartupSplashScreen(
                         )
                     }
 
-                    // 1. V-Antennas with follow-through spring around base pivot (256, 175)
-                    val antPivot = px(256f, 175f)
+                    // V-Antennas with follow-through spring around base pivot (256, 173)
+                    val antPivot = px(256f, 173f)
                     rotate(degrees = antBounceDeg * 0.85f + highSpeedZapJitter, pivot = antPivot) {
                         drawLine(
                             color = white,
@@ -376,56 +450,31 @@ fun StartupSplashScreen(
                         )
                     }
 
-                    // 2. 4 Support legs
-                    val legStroke = 12f * u
-                    drawLine(white, px(148f, 390f), px(122f, 445f), legStroke, StrokeCap.Round)
-                    drawLine(white, px(186f, 390f), px(172f, 430f), legStroke, StrokeCap.Round)
-                    drawLine(white, px(326f, 390f), px(340f, 430f), legStroke, StrokeCap.Round)
-                    drawLine(white, px(364f, 390f), px(390f, 445f), legStroke, StrokeCap.Round)
+                    // Inner CRT dynamic content only rendered from Act II onward (no clipPath in Act I)
+                    if (elapsedSec >= ACT1_END_SEC) {
+                        val crtLeft = ox + 90f * u
+                        val crtTop = oy + 198f * u
+                        val crtW = 218f * u
+                        val crtH = 169f * u
+                        val crtCorner = 26f * u
+                        val crtCenter = Offset(crtLeft + crtW / 2f, crtTop + crtH / 2f)
 
-                    // 3. Outer TV Shell squircle
-                    drawRoundRect(
-                        color = Color(0xFF060606),
-                        topLeft = px(66f, 175f),
-                        size = Size(380f * u, 215f * u),
-                        cornerRadius = CornerRadius(36f * u, 36f * u),
-                    )
-                    drawRoundRect(
-                        color = white,
-                        topLeft = px(66f, 175f),
-                        size = Size(380f * u, 215f * u),
-                        cornerRadius = CornerRadius(36f * u, 36f * u),
-                        style = Stroke(width = 11f * u, cap = StrokeCap.Round, join = StrokeJoin.Round),
-                    )
+                        if (pathCache.clipW != size.width || pathCache.clipH != size.height) {
+                            pathCache.clipW = size.width
+                            pathCache.clipH = size.height
+                            pathCache.screenClip.reset()
+                            pathCache.screenClip.addRoundRect(
+                                RoundRect(
+                                    rect = Rect(crtLeft, crtTop, crtLeft + crtW, crtTop + crtH),
+                                    cornerRadius = CornerRadius(crtCorner, crtCorner),
+                                ),
+                            )
+                        }
 
-                    // 4. Inner CRT Screen background & dynamic channel content
-                    val crtLeft = ox + 90f * u
-                    val crtTop = oy + 198f * u
-                    val crtW = 218f * u
-                    val crtH = 169f * u
-                    val crtCorner = 26f * u
-                    val crtCenter = Offset(crtLeft + crtW / 2f, crtTop + crtH / 2f)
+                        clipPath(pathCache.screenClip) {
+                            drawRect(Color(0xFF030303), Offset(crtLeft, crtTop), Size(crtW, crtH))
 
-                    if (pathCache.clipW != size.width || pathCache.clipH != size.height) {
-                        pathCache.clipW = size.width
-                        pathCache.clipH = size.height
-                        pathCache.screenClip.reset()
-                        pathCache.screenClip.addRoundRect(
-                            RoundRect(
-                                rect = Rect(crtLeft, crtTop, crtLeft + crtW, crtTop + crtH),
-                                cornerRadius = CornerRadius(crtCorner, crtCorner),
-                            ),
-                        )
-                    }
-
-                    clipPath(pathCache.screenClip) {
-                        drawRect(Color(0xFF030303), Offset(crtLeft, crtTop), Size(crtW, crtH))
-
-                        when {
-                            elapsedSec < ACT1_END_SEC -> {
-                                // Tube dark & waiting before power-on
-                            }
-                            elapsedSec < ACT2_END_SEC -> {
+                            if (elapsedSec < ACT2_END_SEC) {
                                 // Act II: CRT power-on horizontal scan beam -> bloom open
                                 val pT = clamp01((elapsedSec - ACT1_END_SEC) / (ACT2_END_SEC - ACT1_END_SEC))
                                 if (pT < 0.35f) {
@@ -452,13 +501,11 @@ fun StartupSplashScreen(
                                         dashedStroke = dashedStroke,
                                         fade = openFrac,
                                     )
-                                    // Black shutters opening vertically from center
                                     val maskH = (crtH - hOpen) / 2f
                                     if (maskH > 1f) {
                                         drawRect(Color.Black, Offset(crtLeft, crtTop), Size(crtW, maskH))
                                         drawRect(Color.Black, Offset(crtLeft, crtTop + crtH - maskH), Size(crtW, maskH))
                                     }
-                                    // Phosphor startup flash (allocation-free concentric glow)
                                     val flashAlpha = (1f - (pT - 0.35f) / 0.65f) * 0.65f
                                     if (flashAlpha > 0.01f) {
                                         drawCircle(
@@ -473,8 +520,7 @@ fun StartupSplashScreen(
                                         )
                                     }
                                 }
-                            }
-                            else -> {
+                            } else {
                                 // Act III & IV: Live minimal channels -> dynamic profiles preview -> full-color zoom
                                 val showProfilesScene = zapState.zoomStartSec >= 0f ||
                                     (zapState.revealedUnderlying && zapState.staticRemainingSec <= 0f)
@@ -520,7 +566,6 @@ fun StartupSplashScreen(
                                         dashedStroke = dashedStroke,
                                         fade = 1f,
                                     )
-                                    // Minimal CRT channel OSD bars in top-right (geometric bars for CH 01..08)
                                     drawChannelOsdPip(
                                         channelIndex = zapState.currentChannel,
                                         right = crtLeft + crtW - 14f * u,
@@ -529,44 +574,37 @@ fun StartupSplashScreen(
                                     )
                                 }
                             }
-                        }
 
-                        // Subtle CRT scanlines (fade out smoothly as real colors come in during zoom)
-                        val scanlineFade = if (zoomRawT > 0f) {
-                            1f - clamp01((zoomRawT - 0.04f) / 0.28f)
-                        } else 1f
-                        if (elapsedSec >= ACT1_END_SEC && scanlineFade > 0.02f) {
-                            val lineStep = if (isLowRam) 16f * u else 10f * u
-                            var sy = crtTop + lineStep
-                            while (sy < crtTop + crtH) {
-                                drawLine(
-                                    color = Color.Black.copy(alpha = 0.24f * scanlineFade),
-                                    start = Offset(crtLeft, sy),
-                                    end = Offset(crtLeft + crtW, sy),
-                                    strokeWidth = 1.6f * u,
-                                )
-                                sy += lineStep
+                            val scanlineFade = if (zoomRawT > 0f) {
+                                1f - clamp01((zoomRawT - 0.04f) / 0.28f)
+                            } else 1f
+                            if (scanlineFade > 0.02f) {
+                                val lineStep = if (isLowRam) 16f * u else 10f * u
+                                var sy = crtTop + lineStep
+                                while (sy < crtTop + crtH) {
+                                    drawLine(
+                                        color = Color.Black.copy(alpha = 0.24f * scanlineFade),
+                                        start = Offset(crtLeft, sy),
+                                        end = Offset(crtLeft + crtW, sy),
+                                        strokeWidth = 1.6f * u,
+                                    )
+                                    sy += lineStep
+                                }
                             }
                         }
+
+                        // CRT bezel stroke over dynamic clips
+                        drawRoundRect(
+                            color = white,
+                            topLeft = Offset(crtLeft, crtTop),
+                            size = Size(crtW, crtH),
+                            cornerRadius = CornerRadius(crtCorner, crtCorner),
+                            style = Stroke(width = 10f * u, cap = StrokeCap.Round, join = StrokeJoin.Round),
+                        )
                     }
 
-                    // CRT Screen border
-                    drawRoundRect(
-                        color = white,
-                        topLeft = Offset(crtLeft, crtTop),
-                        size = Size(crtW, crtH),
-                        cornerRadius = CornerRadius(crtCorner, crtCorner),
-                        style = Stroke(width = 10f * u, cap = StrokeCap.Round, join = StrokeJoin.Round),
-                    )
-
-                    // 5. Right control panel: Upper channel dial (rotates +36deg per zap)
+                    // Channel dial needle (+36deg per zap)
                     val dial1Center = px(377f, 230f)
-                    drawCircle(
-                        color = white,
-                        radius = 18f * u,
-                        center = dial1Center,
-                        style = Stroke(width = 8f * u),
-                    )
                     rotate(degrees = zapState.knobAngleDeg, pivot = dial1Center) {
                         drawLine(
                             color = white,
@@ -577,17 +615,11 @@ fun StartupSplashScreen(
                         )
                     }
 
-                    // 6. Lower power dial (clicks when Act II powers on)
+                    // Power dial needle (clicks on Act II)
                     val dial2Center = px(377f, 282f)
                     val powerClickDeg = if (elapsedSec >= ACT1_END_SEC) {
                         -38f * easeOutCubic(clamp01((elapsedSec - ACT1_END_SEC) / 0.18f))
                     } else 0f
-                    drawCircle(
-                        color = white,
-                        radius = 18f * u,
-                        center = dial2Center,
-                        style = Stroke(width = 8f * u),
-                    )
                     rotate(degrees = powerClickDeg, pivot = dial2Center) {
                         drawLine(
                             color = white,
@@ -597,15 +629,6 @@ fun StartupSplashScreen(
                             cap = StrokeCap.Round,
                         )
                     }
-
-                    // 7. Speaker grill slits (4 horizontal clean lines)
-                    val spkStroke = 7f * u
-                    val spkPulse = if (zapState.staticRemainingSec > 0f) 0.55f else 1.0f
-                    val spkColor = white.copy(alpha = spkPulse)
-                    drawLine(spkColor, px(346f, 316f), px(408f, 316f), spkStroke, StrokeCap.Round)
-                    drawLine(spkColor, px(346f, 331f), px(408f, 331f), spkStroke, StrokeCap.Round)
-                    drawLine(spkColor, px(346f, 346f), px(408f, 346f), spkStroke, StrokeCap.Round)
-                    drawLine(spkColor, px(346f, 361f), px(408f, 361f), spkStroke, StrokeCap.Round)
                 }
             }
 

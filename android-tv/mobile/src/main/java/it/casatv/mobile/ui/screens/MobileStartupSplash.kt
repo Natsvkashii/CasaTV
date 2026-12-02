@@ -152,7 +152,8 @@ fun MobileStartupSplash(
         var accumNs = 0L
         while (isActive && !zapState.done) {
             withFrameNanos { frameNs ->
-                if (zapState.warmupFrames < 2) {
+                val warmDtNs = if (lastFrameNs == 0L) Long.MAX_VALUE else (frameNs - lastFrameNs)
+                if (zapState.warmupFrames < 8 || (zapState.warmupFrames < 15 && warmDtNs > 26_000_000L)) {
                     zapState.warmupFrames += 1
                     lastFrameNs = frameNs
                     return@withFrameNanos
@@ -242,6 +243,38 @@ fun MobileStartupSplash(
                     },
             ) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
+                    val u = size.minDimension / 512f
+                    val ox = (size.width - 512f * u) / 2f
+                    val oy = (size.height - 512f * u) / 2f
+                    fun px(x: Float, y: Float) = Offset(ox + x * u, oy + y * u)
+                    val white = Color.White
+
+                    drawLine(white, px(148f, 390f), px(122f, 445f), 12f * u, StrokeCap.Round)
+                    drawLine(white, px(186f, 390f), px(172f, 430f), 12f * u, StrokeCap.Round)
+                    drawLine(white, px(326f, 390f), px(340f, 430f), 12f * u, StrokeCap.Round)
+                    drawLine(white, px(364f, 390f), px(390f, 445f), 12f * u, StrokeCap.Round)
+
+                    drawRoundRect(Color(0xFF060606), px(66f, 175f), Size(380f * u, 215f * u), CornerRadius(36f * u, 36f * u))
+                    drawRoundRect(white, px(66f, 175f), Size(380f * u, 215f * u), CornerRadius(36f * u, 36f * u), style = Stroke(11f * u, cap = StrokeCap.Round, join = StrokeJoin.Round))
+
+                    val crtLeft = ox + 90f * u
+                    val crtTop = oy + 198f * u
+                    val crtW = 218f * u
+                    val crtH = 169f * u
+                    val crtCorner = 26f * u
+                    drawRoundRect(Color(0xFF030303), Offset(crtLeft, crtTop), Size(crtW, crtH), CornerRadius(crtCorner, crtCorner))
+                    drawRoundRect(white, Offset(crtLeft, crtTop), Size(crtW, crtH), CornerRadius(crtCorner, crtCorner), style = Stroke(10f * u, cap = StrokeCap.Round, join = StrokeJoin.Round))
+
+                    drawCircle(white, 18f * u, px(377f, 230f), style = Stroke(8f * u))
+                    drawCircle(white, 18f * u, px(377f, 282f), style = Stroke(8f * u))
+
+                    drawLine(white, px(346f, 316f), px(408f, 316f), 7f * u, StrokeCap.Round)
+                    drawLine(white, px(346f, 331f), px(408f, 331f), 7f * u, StrokeCap.Round)
+                    drawLine(white, px(346f, 346f), px(408f, 346f), 7f * u, StrokeCap.Round)
+                    drawLine(white, px(346f, 361f), px(408f, 361f), 7f * u, StrokeCap.Round)
+                }
+
+                Canvas(modifier = Modifier.fillMaxSize()) {
                     val elapsedSec = elapsedNsState.longValue / 1_000_000_000f
                     val act1T = clamp01(elapsedSec / M_ACT1_END_SEC)
                     val antBounceDeg = computeMobileAntBounceDeg(act1T)
@@ -259,7 +292,7 @@ fun MobileStartupSplash(
                         drawCircle(white.copy(alpha = sparkT * 0.85f), (6f + sparkT * 10f) * u, px(256f, 282f))
                     }
 
-                    val antPivot = px(256f, 175f)
+                    val antPivot = px(256f, 173f)
                     rotate(antBounceDeg * 0.85f + highSpeedZapJitter, pivot = antPivot) {
                         drawLine(white, antPivot, px(175f, 75f), 11f * u, StrokeCap.Round)
                     }
@@ -267,33 +300,24 @@ fun MobileStartupSplash(
                         drawLine(white, antPivot, px(345f, 60f), 11f * u, StrokeCap.Round)
                     }
 
-                    drawLine(white, px(148f, 390f), px(122f, 445f), 12f * u, StrokeCap.Round)
-                    drawLine(white, px(186f, 390f), px(172f, 430f), 12f * u, StrokeCap.Round)
-                    drawLine(white, px(326f, 390f), px(340f, 430f), 12f * u, StrokeCap.Round)
-                    drawLine(white, px(364f, 390f), px(390f, 445f), 12f * u, StrokeCap.Round)
+                    if (elapsedSec >= M_ACT1_END_SEC) {
+                        val crtLeft = ox + 90f * u
+                        val crtTop = oy + 198f * u
+                        val crtW = 218f * u
+                        val crtH = 169f * u
+                        val crtCorner = 26f * u
+                        val crtCenter = Offset(crtLeft + crtW / 2f, crtTop + crtH / 2f)
 
-                    drawRoundRect(Color(0xFF060606), px(66f, 175f), Size(380f * u, 215f * u), CornerRadius(36f * u, 36f * u))
-                    drawRoundRect(white, px(66f, 175f), Size(380f * u, 215f * u), CornerRadius(36f * u, 36f * u), style = Stroke(11f * u, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                        if (pathCache.clipW != size.width || pathCache.clipH != size.height) {
+                            pathCache.clipW = size.width
+                            pathCache.clipH = size.height
+                            pathCache.screenClip.reset()
+                            pathCache.screenClip.addRoundRect(RoundRect(Rect(crtLeft, crtTop, crtLeft + crtW, crtTop + crtH), CornerRadius(crtCorner, crtCorner)))
+                        }
 
-                    val crtLeft = ox + 90f * u
-                    val crtTop = oy + 198f * u
-                    val crtW = 218f * u
-                    val crtH = 169f * u
-                    val crtCorner = 26f * u
-                    val crtCenter = Offset(crtLeft + crtW / 2f, crtTop + crtH / 2f)
-
-                    if (pathCache.clipW != size.width || pathCache.clipH != size.height) {
-                        pathCache.clipW = size.width
-                        pathCache.clipH = size.height
-                        pathCache.screenClip.reset()
-                        pathCache.screenClip.addRoundRect(RoundRect(Rect(crtLeft, crtTop, crtLeft + crtW, crtTop + crtH), CornerRadius(crtCorner, crtCorner)))
-                    }
-
-                    clipPath(pathCache.screenClip) {
-                        drawRect(Color(0xFF030303), Offset(crtLeft, crtTop), Size(crtW, crtH))
-                        when {
-                            elapsedSec < M_ACT1_END_SEC -> Unit
-                            elapsedSec < M_ACT2_END_SEC -> {
+                        clipPath(pathCache.screenClip) {
+                            drawRect(Color(0xFF030303), Offset(crtLeft, crtTop), Size(crtW, crtH))
+                            if (elapsedSec < M_ACT2_END_SEC) {
                                 val pT = clamp01((elapsedSec - M_ACT1_END_SEC) / (M_ACT2_END_SEC - M_ACT1_END_SEC))
                                 if (pT < 0.35f) {
                                     val beamW = (crtW * easeOutCubic(pT / 0.35f)).coerceAtLeast(6f * u)
@@ -312,8 +336,7 @@ fun MobileStartupSplash(
                                         drawCircle(white.copy(alpha = flashAlpha * 0.55f), crtW * 0.36f, crtCenter)
                                     }
                                 }
-                            }
-                            else -> {
+                            } else {
                                 if (zapState.staticRemainingSec > 0f) {
                                     val bands = 8
                                     val bh = crtH / bands
@@ -325,35 +348,28 @@ fun MobileStartupSplash(
                                     drawMobileScene(zapState.currentChannel, crtLeft, crtTop, crtW, crtH, u, elapsedSec, pathCache.wave, dashedStroke, 1f)
                                 }
                             }
-                        }
-                        if (elapsedSec >= M_ACT1_END_SEC && zoomRawT <= 0.08f) {
-                            var sy = crtTop + 10f * u
-                            while (sy < crtTop + crtH) {
-                                drawLine(Color.Black.copy(alpha = 0.22f), Offset(crtLeft, sy), Offset(crtLeft + crtW, sy), 1.5f * u)
-                                sy += 10f * u
+                            if (zoomRawT <= 0.08f) {
+                                var sy = crtTop + 10f * u
+                                while (sy < crtTop + crtH) {
+                                    drawLine(Color.Black.copy(alpha = 0.22f), Offset(crtLeft, sy), Offset(crtLeft + crtW, sy), 1.5f * u)
+                                    sy += 10f * u
+                                }
                             }
                         }
+
+                        drawRoundRect(white, Offset(crtLeft, crtTop), Size(crtW, crtH), CornerRadius(crtCorner, crtCorner), style = Stroke(10f * u, cap = StrokeCap.Round, join = StrokeJoin.Round))
                     }
 
-                    drawRoundRect(white, Offset(crtLeft, crtTop), Size(crtW, crtH), CornerRadius(crtCorner, crtCorner), style = Stroke(10f * u, cap = StrokeCap.Round, join = StrokeJoin.Round))
-
                     val dial1Center = px(377f, 230f)
-                    drawCircle(white, 18f * u, dial1Center, style = Stroke(8f * u))
                     rotate(zapState.knobAngleDeg, pivot = dial1Center) {
                         drawLine(white, Offset(dial1Center.x, dial1Center.y - 10f * u), Offset(dial1Center.x, dial1Center.y + 4f * u), 6f * u, StrokeCap.Round)
                     }
 
                     val dial2Center = px(377f, 282f)
                     val pDeg = if (elapsedSec >= M_ACT1_END_SEC) -38f * easeOutCubic(clamp01((elapsedSec - M_ACT1_END_SEC) / 0.18f)) else 0f
-                    drawCircle(white, 18f * u, dial2Center, style = Stroke(8f * u))
                     rotate(pDeg, pivot = dial2Center) {
                         drawLine(white, Offset(dial2Center.x + 8f * u, dial2Center.y), Offset(dial2Center.x - 4f * u, dial2Center.y), 6f * u, StrokeCap.Round)
                     }
-
-                    drawLine(white, px(346f, 316f), px(408f, 316f), 7f * u, StrokeCap.Round)
-                    drawLine(white, px(346f, 331f), px(408f, 331f), 7f * u, StrokeCap.Round)
-                    drawLine(white, px(346f, 346f), px(408f, 346f), 7f * u, StrokeCap.Round)
-                    drawLine(white, px(346f, 361f), px(408f, 361f), 7f * u, StrokeCap.Round)
                 }
             }
             Spacer(Modifier.height(10.dp))

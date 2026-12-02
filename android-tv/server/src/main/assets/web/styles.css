@@ -3251,22 +3251,122 @@ html.is-ios .player-bottom-strip {
 /* Cinema / VOD Catalog Section */
 .vod-toolbar {
   display: flex;
-  flex-direction: column;
-  gap: 12px;
-  margin-bottom: 16px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 2px 0;
+  flex-wrap: wrap;
 }
 .vod-type-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px;
+  width: 100%;
   flex-wrap: wrap;
 }
 .vod-right-controls {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
   flex-wrap: wrap;
+}
+.vod-active-summary {
+  font-size: 11.5px;
+  color: var(--muted);
+  max-width: 240px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.vod-total-count {
+  font-size: 11.5px;
+}
+.vod-filters-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+  background: var(--pill-bg);
+  border: 1px solid var(--border);
+  transition: border-color .15s, background .15s, color .15s;
+}
+.vod-filters-btn:hover { border-color: var(--accent); }
+.vod-filters-btn.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+.vod-filters-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 800;
+  background: var(--on-accent);
+  color: var(--accent);
+}
+.vod-filters-dialog {
+  max-width: 720px;
+  width: min(92vw, 720px);
+  max-height: 82vh;
+  padding: 22px 24px;
+  display: flex;
+  flex-direction: column;
+}
+.vod-filters-body {
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  margin-top: 10px;
+  padding-right: 4px;
+}
+.vod-filter-section-title {
+  margin: 0 0 8px;
+  font-size: 11.5px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.vod-filter-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.vod-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--pill-bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  transition: border-color .15s, background .15s, color .15s;
+}
+.vod-filter-chip:hover { border-color: var(--accent); }
+.vod-filter-chip.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+.vod-filter-chip small {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  opacity: 0.72;
 }
 .vod-platform-wrap {
   position: relative;
@@ -3337,16 +3437,16 @@ html.is-ios .player-bottom-strip {
 }
 .vod-type-pills {
   display: inline-flex;
-  gap: 6px;
-  padding: 4px;
+  gap: 4px;
+  padding: 2px;
   border-radius: 999px;
   background: var(--pill-bg);
   border: 1px solid var(--border);
 }
 .vod-type-btn {
-  padding: 6px 14px;
+  padding: 4px 11px;
   border-radius: 999px;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 700;
   color: var(--muted);
   transition: background .15s, color .15s;

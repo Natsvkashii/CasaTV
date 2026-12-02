@@ -37,10 +37,13 @@ class MixBackgroundPool(
         val verifiedAtMs: Long,
         val latencyMs: Long,
         val audioOnly: Boolean,
+        @Volatile var servedCount: Int = 0,
+        @Volatile var lastServedAtMs: Long = 0L,
     )
 
     private val verifiedPool = ConcurrentHashMap<String, VerifiedEntry>()
     private val deadCache = ConcurrentHashMap<String, Long>()
+    private val recentServedByDevice = ConcurrentHashMap<String, LinkedHashMap<String, Long>>()
     private val started = AtomicBoolean(false)
     private val bgRefillRunning = AtomicBoolean(false)
     private val regionCursor = AtomicInteger(0)
@@ -50,6 +53,7 @@ class MixBackgroundPool(
     fun invalidate() {
         verifiedPool.clear()
         deadCache.clear()
+        recentServedByDevice.clear()
     }
 
     fun start(scope: CoroutineScope) {
@@ -66,11 +70,19 @@ class MixBackgroundPool(
                 pruneCaches()
                 val currentSize = verifiedPool.size
                 if (currentSize < TARGET_POOL_SIZE) {
-                    runCatching { refillRound(batchSize = 12, targetRegions = nextRoundRobinRegions()) }
+                    runCatching { refillRound(batchSize = 14, targetRegions = nextRoundRobinRegions()) }
                         .onFailure { Log.w("CasaMix", "Background Mix refill error: ${it.message}") }
-                    delay(if (verifiedPool.size < 24) 1_500L else 4_500L)
+                    delay(if (verifiedPool.size < 36) 1_400L else 4_000L)
                 } else {
-                    delay(22_000L)
+                    // Continuously rotate heavily served/old entries out so MIX never loops over a static snapshot
+                    val staleKeys = verifiedPool.entries
+                        .sortedWith(compareByDescending<Map.Entry<String, VerifiedEntry>> { it.value.servedCount }.thenBy { it.value.verifiedAtMs })
+                        .take(12)
+                        .map { it.key }
+                    staleKeys.forEach { verifiedPool.remove(it) }
+                    runCatching { refillRound(batchSize = 12, targetRegions = nextRoundRobinRegions()) }
+                        .onFailure { Log.w("CasaMix", "Background Mix rotation error: ${it.message}") }
+                    delay(25_000L)
                 }
             }
         }
@@ -117,15 +129,28 @@ class MixBackgroundPool(
         excludeIds: Set<String> = emptySet(),
         includeAudioOnly: Boolean = false,
         limit: Int = 8,
+        deviceId: String = "",
     ): List<IptvChannel> {
         pruneCaches()
+        val now = System.currentTimeMillis()
         val normRegions = regions.map { it.uppercase(Locale.ROOT) }.filter { it.isNotBlank() && it != "ALL_WORLD" }.toSet()
         val normLangs = languages.map { it.lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.toSet()
         val normGenres = genres.map { it.lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.toSet()
+        val devKey = deviceId.trim().ifBlank { "_global_" }
+        val devMap = recentServedByDevice.getOrPut(devKey) { LinkedHashMap(128, 0.75f, true) }
+        val deviceRecentSnapshot: Map<String, Long> = synchronized(devMap) {
+            val cutoff = now - DEVICE_RECENT_TTL_MS
+            val it = devMap.entries.iterator()
+            while (it.hasNext()) {
+                if (it.next().value < cutoff) it.remove()
+            }
+            HashMap(devMap)
+        }
 
-        fun matchingFromPool(): List<VerifiedEntry> {
+        fun matchingFromPool(includeDeviceRecent: Boolean): List<VerifiedEntry> {
             return verifiedPool.values.filter { entry ->
                 if (entry.channel.id in excludeIds || deadCache.containsKey(entry.channel.id)) return@filter false
+                if (!includeDeviceRecent && deviceRecentSnapshot.containsKey(entry.channel.id)) return@filter false
                 if (!includeAudioOnly && entry.audioOnly) return@filter false
                 if (normRegions.isNotEmpty() && entry.region !in normRegions) return@filter false
                 if (normLangs.isNotEmpty() && !matchesLanguages(entry.channel, normLangs)) return@filter false
@@ -134,12 +159,13 @@ class MixBackgroundPool(
             }
         }
 
-        var matches = matchingFromPool()
-        if (matches.size < minOf(limit, 3)) {
+        var matches = matchingFromPool(includeDeviceRecent = false)
+        if (matches.size < minOf(limit, 4)) {
             val targetCountries = resolveTargetCountries(normRegions, normLangs)
-            val candidates = db.sampleLiveChannelsForMix(targetCountries, limit = 60)
+            val candidates = db.sampleLiveChannelsForMix(targetCountries, limit = 80)
                 .filter { ch ->
                     ch.id !in excludeIds &&
+                        !deviceRecentSnapshot.containsKey(ch.id) &&
                         !verifiedPool.containsKey(ch.id) &&
                         !deadCache.containsKey(ch.id) &&
                         isPlayableMixLiveChannel(ch) &&
@@ -147,51 +173,100 @@ class MixBackgroundPool(
                         (normLangs.isEmpty() || matchesLanguages(ch, normLangs)) &&
                         (normGenres.isEmpty() || matchesGenres(ch, normGenres))
                 }
-                .take(14)
+                .take(18)
             if (candidates.isNotEmpty()) {
-                probeAndStoreBatch(candidates, maxWinners = minOf(limit, 4))
-                matches = matchingFromPool()
+                probeAndStoreBatch(candidates, maxWinners = minOf(limit + 2, 6))
+                matches = matchingFromPool(includeDeviceRecent = false)
             }
-        } else if (verifiedPool.size < TARGET_POOL_SIZE && bgRefillRunning.compareAndSet(false, true)) {
+        }
+        if (matches.size < limit) {
+            val matchIds = matches.mapTo(HashSet()) { it.channel.id }
+            val fallbackRecent = matchingFromPool(includeDeviceRecent = true)
+                .filter { it.channel.id !in matchIds }
+                .sortedBy { deviceRecentSnapshot[it.channel.id] ?: 0L }
+            if (fallbackRecent.isNotEmpty()) {
+                matches = matches + fallbackRecent
+            }
+        }
+
+        // Fair randomized ordering without latency bias (unserved channels first, then least-served)
+        val unserved = matches.filter { it.servedCount == 0 }.shuffled()
+        val previouslyServed = matches.filter { it.servedCount > 0 }.sortedBy { it.servedCount }.shuffled()
+        val combined = unserved + previouslyServed
+
+        val picked = ArrayList<IptvChannel>(limit)
+        val pickedIds = HashSet<String>(limit * 2)
+        val countryCounts = HashMap<String, Int>()
+        val regionCounts = HashMap<String, Int>()
+
+        // Pass 1: Strict diversity — max 1 channel per country, and max 2 per region for Global Mix
+        for (entry in combined) {
+            if (picked.size >= limit) break
+            val cc = entry.channel.country.trim().uppercase(Locale.ROOT).ifBlank { "XX" }
+            val reg = entry.region
+            val cCount = countryCounts[cc] ?: 0
+            val rCount = regionCounts[reg] ?: 0
+            val regionCap = if (normRegions.isEmpty()) 2 else Int.MAX_VALUE
+            if (cCount < 1 && rCount < regionCap && pickedIds.add(entry.channel.id)) {
+                picked.add(entry.channel)
+                countryCounts[cc] = cCount + 1
+                regionCounts[reg] = rCount + 1
+            }
+        }
+        // Pass 2: Allow 1 per country regardless of region cap
+        if (picked.size < limit) {
+            for (entry in combined) {
+                if (picked.size >= limit) break
+                val cc = entry.channel.country.trim().uppercase(Locale.ROOT).ifBlank { "XX" }
+                if ((countryCounts[cc] ?: 0) < 1 && pickedIds.add(entry.channel.id)) {
+                    picked.add(entry.channel)
+                    countryCounts[cc] = 1
+                }
+            }
+        }
+        // Pass 3: Fill remaining slots if pool is tiny
+        if (picked.size < limit) {
+            for (entry in combined) {
+                if (picked.size >= limit) break
+                if (pickedIds.add(entry.channel.id)) {
+                    picked.add(entry.channel)
+                }
+            }
+        }
+
+        // Track served channels per device & rotate out heavily served entries
+        val servedAt = System.currentTimeMillis()
+        var evictedAny = false
+        synchronized(devMap) {
+            for (ch in picked) {
+                devMap[ch.id] = servedAt
+            }
+            while (devMap.size > MAX_DEVICE_RECENT) {
+                val eldestKey = devMap.entries.firstOrNull()?.key ?: break
+                devMap.remove(eldestKey)
+            }
+        }
+        for (ch in picked) {
+            val entry = verifiedPool[ch.id] ?: continue
+            entry.servedCount += 1
+            entry.lastServedAtMs = servedAt
+            if (entry.servedCount >= 2 && verifiedPool.size > 40) {
+                verifiedPool.remove(ch.id)
+                evictedAny = true
+            }
+        }
+        if ((verifiedPool.size < TARGET_POOL_SIZE || evictedAny) && bgRefillRunning.compareAndSet(false, true)) {
             val targetScope = poolScope
             if (targetScope != null && targetScope.isActive) {
                 targetScope.launch(Dispatchers.IO) {
                     try {
-                        refillRound(batchSize = 8, targetRegions = normRegions.ifEmpty { nextRoundRobinRegions() })
+                        refillRound(batchSize = 10, targetRegions = normRegions.ifEmpty { nextRoundRobinRegions() })
                     } finally {
                         bgRefillRunning.set(false)
                     }
                 }
             } else {
                 bgRefillRunning.set(false)
-            }
-        }
-
-        val fastTier = matches.filter { it.latencyMs <= 900L }.shuffled()
-        val mediumTier = matches.filter { it.latencyMs > 900L }.shuffled()
-        val combined = fastTier + mediumTier
-        if (normRegions.isNotEmpty() || combined.size <= limit) {
-            return combined.take(limit).map { it.channel }
-        }
-        // Global Mix: cap per-country items so playback never starts stuck in one country.
-        val picked = ArrayList<IptvChannel>(limit)
-        val countryCounts = HashMap<String, Int>()
-        val overflow = ArrayList<IptvChannel>()
-        for (entry in combined) {
-            val cc = entry.channel.country.trim().uppercase(Locale.ROOT).ifBlank { "XX" }
-            val cnt = countryCounts[cc] ?: 0
-            if (cnt < 2) {
-                picked.add(entry.channel)
-                countryCounts[cc] = cnt + 1
-                if (picked.size >= limit) break
-            } else {
-                overflow.add(entry.channel)
-            }
-        }
-        if (picked.size < limit) {
-            for (ch in overflow) {
-                picked.add(ch)
-                if (picked.size >= limit) break
             }
         }
         return picked
@@ -366,10 +441,12 @@ class MixBackgroundPool(
     }
 
     companion object {
-        private const val TARGET_POOL_SIZE = 110
-        private const val MAX_POOL_SIZE = 220
-        private const val VERIFIED_TTL_MS = 20 * 60_000L
+        private const val TARGET_POOL_SIZE = 180
+        private const val MAX_POOL_SIZE = 320
+        private const val VERIFIED_TTL_MS = 18 * 60_000L
         private const val DEAD_TTL_MS = 30 * 60_000L
+        private const val DEVICE_RECENT_TTL_MS = 45 * 60_000L
+        private const val MAX_DEVICE_RECENT = 300
         private const val MAX_DEAD_CACHE = 4000
 
         private val AUDIO_EXT_RE = Regex("""\.(mp3|aac|aacp|ogg|oga|opus|flac|m4a|wav|wma|pls)(\?|#|$)""", RegexOption.IGNORE_CASE)

@@ -112,9 +112,6 @@ fun ProfileGateScreen(
     var pinError by remember { mutableStateOf<String?>(null) }
     var pinBusy by remember { mutableStateOf(false) }
 
-    val countries = remember(config?.facets?.countries, strings.language) {
-        buildCountryCatalog(config?.facets?.countries.orEmpty(), strings.language)
-    }
     val preferredProfileId = activeProfile?.id ?: savedProfileId
     val targetIndex = remember(profiles, preferredProfileId) {
         preferredProfileId?.let { id ->
@@ -170,6 +167,9 @@ fun ProfileGateScreen(
         BackgroundGlow()
 
         if (creating || editing != null) {
+            val countries = remember(config?.facets?.countries, strings.language) {
+                buildCountryCatalog(config?.facets?.countries.orEmpty(), strings.language)
+            }
             ProfileEditor(
                 profile = editing,
                 avatars = avatars,

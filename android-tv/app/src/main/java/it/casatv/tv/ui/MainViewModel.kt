@@ -336,6 +336,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val mixHistory = mutableListOf<Channel>()
     private var mixIndex: Int = -1
+    private val recentMixPlayedIds = java.util.Collections.synchronizedSet(linkedSetOf<String>())
     private val deadMixChannelIds = java.util.Collections.synchronizedSet(linkedSetOf<String>())
     private val runtimeAudioOnlyMixIds = java.util.Collections.synchronizedSet(linkedSetOf<String>())
     private val verifiedMixQueueLock = Any()
@@ -343,6 +344,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile
     private var lastPrewarmedMixId: String? = null
     private var mixPreloadJob: Job? = null
+
+    private fun recordMixPlayed(channelId: String) {
+        val clean = channelId.trim()
+        if (clean.isEmpty()) return
+        synchronized(recentMixPlayedIds) {
+            recentMixPlayedIds.remove(clean)
+            recentMixPlayedIds.add(clean)
+            while (recentMixPlayedIds.size > 250) {
+                val eldest = recentMixPlayedIds.firstOrNull() ?: break
+                recentMixPlayedIds.remove(eldest)
+            }
+        }
+    }
+
+    private fun buildMixExcludeIds(currentId: String? = null, includeQueued: Boolean = true): Set<String> = buildSet {
+        synchronized(mixHistory) { mixHistory.takeLast(120).forEach { add(it.id) } }
+        synchronized(recentMixPlayedIds) { recentMixPlayedIds.toList().takeLast(120).forEach { add(it) } }
+        if (includeQueued) {
+            synchronized(verifiedMixQueueLock) { verifiedMixQueue.forEach { add(it.id) } }
+        }
+        synchronized(deadMixChannelIds) { deadMixChannelIds.toList().takeLast(80).forEach { add(it) } }
+        if (!currentId.isNullOrBlank()) add(currentId)
+    }
     private var mixPoolJob: Job? = null
 
     private fun clearVerifiedMixQueue(cancelJob: Boolean = true) {
@@ -1788,11 +1812,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun consumeVerifiedNextMixChannel(): Channel? {
         val regions = _selectedMixRegions.value
         val currentId = _playback.value?.channel?.id
+        val visitedIds = synchronized(mixHistory) { mixHistory.mapTo(hashSetOf()) { it.id } }
         val chosen = synchronized(verifiedMixQueueLock) {
             var match: Channel? = null
             while (verifiedMixQueue.isNotEmpty() && match == null) {
                 val cand = verifiedMixQueue.removeFirst()
                 if (cand.id != currentId &&
+                    cand.id !in visitedIds &&
                     cand.id !in deadMixChannelIds &&
                     matchesMixRegions(cand.country, regions) &&
                     !isMixChannelExcludedAsAudioOnly(cand) &&
@@ -1811,15 +1837,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun pickRandomUnvisitedMixChannel(pool: List<Channel>): Channel? {
         if (pool.isEmpty()) return null
-        val currentId = _playback.value?.channel?.id
+        val currentCh = _playback.value?.channel
+        val currentId = currentCh?.id
+        val currentCountry = currentCh?.country?.trim()?.uppercase()
         val visitedIds = synchronized(mixHistory) { mixHistory.mapTo(hashSetOf()) { it.id } }
+        val recentSnapshot = synchronized(recentMixPlayedIds) { recentMixPlayedIds.toHashSet() }
         val eligiblePool = if (_mixIncludeAudioOnly.value) {
             pool
         } else {
             pool.filter { !isMixChannelExcludedAsAudioOnly(it) }.ifEmpty { pool }
         }
-        val fresh = eligiblePool.filter { it.id !in visitedIds && it.id !in deadMixChannelIds && it.id != currentId }
-        if (fresh.isNotEmpty()) return fresh.random()
+        val completelyFresh = eligiblePool.filter {
+            it.id !in visitedIds && it.id !in recentSnapshot && it.id !in deadMixChannelIds && it.id != currentId
+        }
+        val fresh = completelyFresh.ifEmpty {
+            eligiblePool.filter { it.id !in visitedIds && it.id !in deadMixChannelIds && it.id != currentId }
+        }
+        if (fresh.isNotEmpty()) {
+            val diffCountry = if (!currentCountry.isNullOrBlank()) {
+                fresh.filter { it.country?.trim()?.uppercase() != currentCountry }
+            } else {
+                emptyList()
+            }
+            return (diffCountry.ifEmpty { fresh }).random()
+        }
         val unvisited = eligiblePool.filter { it.id !in visitedIds && it.id != currentId }
         if (unvisited.isNotEmpty()) return unvisited.random()
         val others = eligiblePool.filter { it.id != currentId }
@@ -1875,34 +1916,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun ensureMixPoolLoaded() {
-        if (indexedMixEntries.isEmpty()) {
-            val zapSnapshot = _zapQueue.value
-            val offlineSnapshot = offlineCache.cachedData.channels
-            if (zapSnapshot.isNotEmpty() || offlineSnapshot.isNotEmpty()) {
-                viewModelScope.launch(Dispatchers.Default) {
-                    if (indexedMixEntries.isNotEmpty()) return@launch
-                    val localSeed = (zapSnapshot + offlineSnapshot)
-                        .filter { isPlayableMixLiveUrl(it.streamUrl) }
-                        .distinctBy { it.streamUrl }
-                        .shuffled()
-                    if (localSeed.isNotEmpty() && _mixChannels.value.isEmpty()) {
-                        indexedMixEntries = buildMixIndex(localSeed)
-                        _mixChannels.value = localSeed
-                        recomputeMixPickerStats()
-                        if ((_playback.value?.isMixMode == true || _showMixRegionPicker.value) && verifiedMixSize() < 3) {
-                            preverifyNextMixChannel()
-                        }
-                    }
-                }
-            }
-        }
         if (mixPoolFullLoaded || mixPoolJob?.isActive == true) return
         mixPoolJob = viewModelScope.launch(Dispatchers.IO) {
             val remote = fetchAllRemoteMixChannels()
             val combined = withContext(Dispatchers.Default) {
-                val zapSnapshot = _zapQueue.value
-                val offlineSnapshot = offlineCache.cachedData.channels
-                (remote + zapSnapshot + offlineSnapshot)
+                val sourcePool = if (remote.isNotEmpty()) remote else (_zapQueue.value + offlineCache.cachedData.channels)
+                sourcePool
                     .filter { isPlayableMixLiveUrl(it.streamUrl) }
                     .distinctBy { it.streamUrl }
                     .shuffled()
@@ -1955,13 +1974,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         mixPreloadJob = viewModelScope.launch(Dispatchers.IO) {
             val currentId = _playback.value?.channel?.id
             val visitedIds = synchronized(mixHistory) { mixHistory.mapTo(hashSetOf()) { it.id } }
-            val queuedIds = synchronized(verifiedMixQueueLock) { verifiedMixQueue.mapTo(hashSetOf()) { it.id } }
-            val exclude = buildSet {
-                addAll(visitedIds.take(40))
-                addAll(queuedIds)
-                addAll(deadMixChannelIds.take(60))
-                if (currentId != null) add(currentId)
-            }
+            val exclude = buildMixExcludeIds(currentId = currentId, includeQueued = true)
             val regs = _selectedMixRegions.value.map { it.name }.filter { it != "ALL_WORLD" }.toSet()
             val neededReady = (6 - verifiedMixSize()).coerceIn(1, 8)
             val wasEmptyHead = !hasVerifiedMixHead()
@@ -1978,7 +1991,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 synchronized(verifiedMixQueueLock) {
                     val existingIds = verifiedMixQueue.mapTo(hashSetOf()) { it.id }
                     for (ch in readyResp.items) {
-                        if (ch.id !in deadMixChannelIds && verifiedMixQueue.size < 6 && existingIds.add(ch.id)) {
+                        if (ch.id != currentId &&
+                            ch.id !in visitedIds &&
+                            ch.id !in deadMixChannelIds &&
+                            verifiedMixQueue.size < 6 &&
+                            existingIds.add(ch.id)
+                        ) {
                             verifiedMixQueue.addLast(ch)
                         }
                     }
@@ -2220,6 +2238,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun startMixWithPoolChannel(nextChannel: Channel) {
+        recordMixPlayed(nextChannel.id)
         val snapshot = synchronized(mixHistory) {
             mixHistory.add(nextChannel)
             mixIndex = mixHistory.lastIndex
@@ -2247,10 +2266,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // Always query the server's pre-verified global pool FIRST so Mix starts fast with
                 // truly random working worldwide streams rather than falling back to current-country channels.
                 val regs = _selectedMixRegions.value.map { it.name }.filter { it != "ALL_WORLD" }.toSet()
-                val exclude = buildSet {
-                    synchronized(mixHistory) { mixHistory.take(40).forEach { add(it.id) } }
-                    addAll(deadMixChannelIds.take(60))
-                }
+                val exclude = buildMixExcludeIds(currentId = null, includeQueued = false)
                 val readyResp = withContext(Dispatchers.IO) {
                     api.fetchMixReady(
                         regions = regs,
@@ -2561,21 +2577,74 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        val pool = currentMixPool()
-        val nextChannel = consumeVerifiedNextMixChannel() ?: pickRandomUnvisitedMixChannel(pool)
-            ?: return
-        val snapshot = synchronized(mixHistory) {
-            mixHistory.add(nextChannel)
-            mixIndex = mixHistory.lastIndex
-            mixHistory.toList() to mixIndex
+        val immediate = consumeVerifiedNextMixChannel()
+        if (immediate != null) {
+            recordMixPlayed(immediate.id)
+            val snapshot = synchronized(mixHistory) {
+                mixHistory.add(immediate)
+                mixIndex = mixHistory.lastIndex
+                mixHistory.toList() to mixIndex
+            }
+            setMixPlaybackChannel(
+                target = immediate,
+                queueSnapshot = snapshot.first,
+                index = snapshot.second,
+                nextToken = session.playToken + 1,
+            )
+            if (verifiedMixSize() < 5) {
+                preverifyNextMixChannel()
+            }
+            return
         }
-        setMixPlaybackChannel(
-            target = nextChannel,
-            queueSnapshot = snapshot.first,
-            index = snapshot.second,
-            nextToken = session.playToken + 1,
-        )
-        preverifyNextMixChannel()
+
+        viewModelScope.launch {
+            _mixLoading.value = true
+            try {
+                val regs = _selectedMixRegions.value.map { it.name }.filter { it != "ALL_WORLD" }.toSet()
+                val exclude = buildMixExcludeIds(currentId = session.channel.id, includeQueued = false)
+                val readyResp = withContext(Dispatchers.IO) {
+                    api.fetchMixReady(
+                        regions = regs,
+                        languages = _selectedMixLanguages.value,
+                        genres = _selectedMixGenres.value,
+                        excludeIds = exclude,
+                        includeAudioOnly = _mixIncludeAudioOnly.value,
+                        limit = 8,
+                        prewarm = _serverRelayEnabled.value,
+                    )
+                }
+                val nextChannel = if (readyResp != null && readyResp.items.isNotEmpty()) {
+                    val fresh = readyResp.items.firstOrNull { it.id !in exclude } ?: readyResp.items.first()
+                    synchronized(verifiedMixQueueLock) {
+                        val existingIds = verifiedMixQueue.mapTo(hashSetOf()) { it.id }
+                        for (extra in readyResp.items) {
+                            if (extra.id != fresh.id && extra.id !in exclude && verifiedMixQueue.size < 6 && existingIds.add(extra.id)) {
+                                verifiedMixQueue.addLast(extra)
+                            }
+                        }
+                    }
+                    fresh
+                } else {
+                    pickRandomUnvisitedMixChannel(currentMixPool())
+                } ?: return@launch
+                recordMixPlayed(nextChannel.id)
+                val snapshot = synchronized(mixHistory) {
+                    mixHistory.add(nextChannel)
+                    mixIndex = mixHistory.lastIndex
+                    mixHistory.toList() to mixIndex
+                }
+                val latestSession = _playback.value ?: return@launch
+                setMixPlaybackChannel(
+                    target = nextChannel,
+                    queueSnapshot = snapshot.first,
+                    index = snapshot.second,
+                    nextToken = latestSession.playToken + 1,
+                )
+                preverifyNextMixChannel()
+            } finally {
+                _mixLoading.value = false
+            }
+        }
     }
 
     fun playChannelAtQueueIndex(targetIndex: Int) {

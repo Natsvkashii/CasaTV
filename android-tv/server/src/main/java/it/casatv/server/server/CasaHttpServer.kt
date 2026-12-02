@@ -1079,6 +1079,7 @@ class CasaHttpServer(
                     excludeIds = exclude,
                     includeAudioOnly = includeAudio,
                     limit = limit,
+                    deviceId = deviceId,
                 )
             }
             var prewarmedId = ""
