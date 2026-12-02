@@ -2081,53 +2081,52 @@ class ServerDatabase private constructor(context: Context) :
     }
 
     private fun refreshCatalogStatsSync(): CatalogStatsCache {
-        return synchronized(bgAnalyticsLock) {
-            synchronized(statsComputeLock) {
+        return synchronized(statsComputeLock) {
             statsCache?.let { return it }
             val startedMs = System.currentTimeMillis()
             val db = readableDatabase
             var freshStats: CatalogStatsCache? = null
             for (attempt in 0..1) {
                 val genBefore = statsGeneration.get()
-                val enabledWhere = enabledChannelWhere()
-                var liveStreams = 0
-                var movies = 0
-                var series = 0
-                var other = 0
-                db.rawQuery("SELECT c.content_type, COUNT(*) FROM channels c WHERE $enabledWhere GROUP BY c.content_type", null).use { c ->
-                    while (c.moveToNext()) {
-                        val ct = c.getString(0).orEmpty().trim().lowercase(Locale.ROOT)
-                        val cnt = c.getInt(1)
-                        when (ct) {
-                            "movie" -> movies += cnt
-                            "series" -> series += cnt
-                            "live", "" -> liveStreams += cnt
-                            else -> other += cnt
-                        }
-                    }
+                val hasDisabled = hasDisabledPlaylists()
+                val useCanon = liveCanonReady
+                val disabledFilter = if (hasDisabled) {
+                    "AND c.playlist_id NOT IN (SELECT id FROM playlists WHERE enabled = 0)"
+                } else {
+                    ""
                 }
-                val totalStreams = liveStreams + movies + series + other
-                val useCanon = liveCanonReady && !hasDisabledPlaylists()
                 val liveFilterWhere = if (vodClassifyReady) {
                     "c.content_type = 'live'"
                 } else {
                     "(c.content_type NOT IN ('movie', 'series') AND c.url NOT LIKE '%/movie/%' AND c.url NOT LIKE '%/series/%')"
                 }
 
-                val uniqueLiveCount = if (useCanon) {
-                    db.rawQuery("SELECT COUNT(*) FROM live_canonical_map WHERE is_primary = 1", null).use {
+                // Phase 1 (<1s when liveCanonReady): populate live channels, countries, languages, categories immediately
+                val playlistTotalSum = runCatching {
+                    db.rawQuery("SELECT COALESCE(SUM(channel_count), 0) FROM playlists WHERE enabled = 1", null).use {
                         if (it.moveToFirst()) it.getInt(0) else 0
-                    }.let { if (it > 0) it else liveStreams }
+                    }
+                }.getOrDefault(0)
+
+                val uniqueLiveCount = if (useCanon) {
+                    val q = if (hasDisabled) {
+                        "SELECT COUNT(*) FROM live_canonical_map m INNER JOIN channels c ON c.id = m.channel_id WHERE m.is_primary = 1 $disabledFilter"
+                    } else {
+                        "SELECT COUNT(*) FROM live_canonical_map WHERE is_primary = 1"
+                    }
+                    db.rawQuery(q, null).use {
+                        if (it.moveToFirst()) it.getInt(0) else 0
+                    }.let { if (it > 0) it else playlistTotalSum }
                 } else {
-                    if (totalStreams > 0) triggerBackgroundLiveCanonicalRebuild()
-                    liveStreams
+                    if (playlistTotalSum > 0) triggerBackgroundLiveCanonicalRebuild()
+                    playlistTotalSum
                 }
 
                 val countryCounts = LinkedHashMap<String, Int>()
                 val countrySql = if (useCanon) {
-                    "SELECT c.country, COUNT(*) FROM live_canonical_map m INNER JOIN channels c ON c.id = m.channel_id WHERE m.is_primary = 1 AND c.country != '' AND $enabledWhere GROUP BY c.country"
+                    "SELECT c.country, COUNT(*) FROM live_canonical_map m INNER JOIN channels c ON c.id = m.channel_id WHERE m.is_primary = 1 AND c.country != '' $disabledFilter GROUP BY c.country"
                 } else {
-                    "SELECT c.country, COUNT(*) FROM channels c WHERE c.country != '' AND $liveFilterWhere AND $enabledWhere GROUP BY c.country"
+                    "SELECT c.country, COUNT(*) FROM channels c WHERE c.country != '' AND $liveFilterWhere $disabledFilter GROUP BY c.country"
                 }
                 db.rawQuery(countrySql, null).use { cursor ->
                     while (cursor.moveToNext()) {
@@ -2142,9 +2141,9 @@ class ServerDatabase private constructor(context: Context) :
                     .map { it.key to it.value }
 
                 val langSql = if (useCanon) {
-                    "SELECT c.language, COUNT(*) FROM live_canonical_map m INNER JOIN channels c ON c.id = m.channel_id WHERE m.is_primary = 1 AND c.language != '' AND $enabledWhere GROUP BY c.language"
+                    "SELECT c.language, COUNT(*) FROM live_canonical_map m INNER JOIN channels c ON c.id = m.channel_id WHERE m.is_primary = 1 AND c.language != '' $disabledFilter GROUP BY c.language"
                 } else {
-                    "SELECT c.language, COUNT(*) FROM channels c WHERE c.language != '' AND $liveFilterWhere AND $enabledWhere GROUP BY c.language"
+                    "SELECT c.language, COUNT(*) FROM channels c WHERE c.language != '' AND $liveFilterWhere $disabledFilter GROUP BY c.language"
                 }
                 val byLang = db.rawQuery(langSql, null).use { cursor ->
                     buildList {
@@ -2156,9 +2155,9 @@ class ServerDatabase private constructor(context: Context) :
                 }
 
                 val catSql = if (useCanon) {
-                    "SELECT c.category, COUNT(*) FROM live_canonical_map m INNER JOIN channels c ON c.id = m.channel_id WHERE m.is_primary = 1 AND $enabledWhere GROUP BY c.category"
+                    "SELECT c.category, COUNT(*) FROM live_canonical_map m INNER JOIN channels c ON c.id = m.channel_id WHERE m.is_primary = 1 $disabledFilter GROUP BY c.category"
                 } else {
-                    "SELECT c.category, COUNT(*) FROM channels c WHERE $liveFilterWhere AND $enabledWhere GROUP BY c.category"
+                    "SELECT c.category, COUNT(*) FROM channels c WHERE $liveFilterWhere $disabledFilter GROUP BY c.category"
                 }
                 val byCategory = db.rawQuery(catSql, null).use { cursor ->
                     buildList {
@@ -2168,9 +2167,89 @@ class ServerDatabase private constructor(context: Context) :
                     }.sortedByDescending { it.second }
                 }
 
+                val phase1Ms = System.currentTimeMillis() - startedMs
+                if (staleStatsCache == null && uniqueLiveCount > 0) {
+                    staleStatsCache = CatalogStatsCache(
+                        channelCount = uniqueLiveCount,
+                        liveStreamCount = maxOf(uniqueLiveCount, playlistTotalSum),
+                        movieCount = 0,
+                        seriesCount = 0,
+                        totalStreamCount = maxOf(uniqueLiveCount, playlistTotalSum),
+                        countryCount = byCountry.size,
+                        byCountry = byCountry,
+                        byLanguage = byLang,
+                        byCategory = byCategory,
+                    )
+                    lastKnownChannelCount = uniqueLiveCount
+                }
+                Log.i(
+                    "CasaDB",
+                    "Catalog stats phase 1 in ${phase1Ms}ms (liveChannels=$uniqueLiveCount, countries=${byCountry.size}, vodCanonReady=$vodCanonReady, vodGlobalIndexesReady=$vodGlobalIndexesReady)",
+                )
+
+                // Phase 2: movies, series, and live streams without full 19M-row live scan
+                var movies = 0
+                var series = 0
+
+                // Source A (<50ms): vod_canonical_catalog (even while incremental)
+                runCatching {
+                    db.rawQuery("SELECT content_type, COUNT(*) FROM vod_canonical_catalog GROUP BY content_type", null).use { c ->
+                        while (c.moveToNext()) {
+                            val ct = c.getString(0).orEmpty().trim().lowercase(Locale.ROOT)
+                            val cnt = c.getInt(1)
+                            when (ct) {
+                                "movie" -> movies += cnt
+                                "series" -> series += cnt
+                            }
+                        }
+                    }
+                }
+
+                // Source B (<5ms fallback): persisted VOD category / country sums
+                if (movies == 0) {
+                    movies = maxOf(
+                        loadVodMetaPairs("vod_cats_movie").sumOf { it.second },
+                        loadVodMetaPairs("vod_countries_movie").sumOf { it.second },
+                    )
+                }
+                if (series == 0) {
+                    series = maxOf(
+                        loadVodMetaPairs("vod_cats_series").sumOf { it.second },
+                        loadVodMetaPairs("vod_countries_series").sumOf { it.second },
+                    )
+                }
+
+                // Source C: targeted indexed counts for movie/series only if global VOD indexes are ready
+                if (movies == 0 && series == 0 && vodGlobalIndexesReady) {
+                    runCatching {
+                        db.rawQuery("SELECT COUNT(*) FROM channels WHERE content_type = 'movie'", null).use {
+                            if (it.moveToFirst()) movies = it.getInt(0)
+                        }
+                        db.rawQuery("SELECT COUNT(*) FROM channels WHERE content_type = 'series'", null).use {
+                            if (it.moveToFirst()) series = it.getInt(0)
+                        }
+                    }
+                }
+
+                val rawLiveMap = if (useCanon) {
+                    runCatching {
+                        db.rawQuery("SELECT COUNT(*) FROM live_canonical_map", null).use {
+                            if (it.moveToFirst()) it.getInt(0) else 0
+                        }
+                    }.getOrDefault(0)
+                } else {
+                    0
+                }
+                val liveStreams = maxOf(
+                    uniqueLiveCount,
+                    rawLiveMap,
+                    (playlistTotalSum - movies - series).coerceAtLeast(0),
+                )
+                val totalStreams = maxOf(liveStreams + movies + series, playlistTotalSum, uniqueLiveCount)
+
                 val candidate = CatalogStatsCache(
                     channelCount = uniqueLiveCount,
-                    liveStreamCount = liveStreams,
+                    liveStreamCount = maxOf(liveStreams, uniqueLiveCount),
                     movieCount = movies,
                     seriesCount = series,
                     totalStreamCount = totalStreams,
@@ -2187,19 +2266,18 @@ class ServerDatabase private constructor(context: Context) :
                     }
                     staleStatsCache = candidate
                     lastStatsRefreshCompletedAtMs = System.currentTimeMillis()
-                    if (totalStreams > 0 && statsGeneration.get() == genBefore) {
+                    if (totalStreams > 0 || uniqueLiveCount > 0) {
                         savePersistedCatalogStats(candidate)
                     }
                     val elapsedMs = System.currentTimeMillis() - startedMs
                     Log.i(
                         "CasaDB",
-                        "Catalog stats refreshed in ${elapsedMs}ms (liveChannels=$uniqueLiveCount, liveStreams=$liveStreams, movies=$movies, series=$series, countries=${byCountry.size})",
+                        "Catalog stats refreshed in ${elapsedMs}ms (phase1=${phase1Ms}ms, liveChannels=$uniqueLiveCount, liveStreams=${candidate.liveStreamCount}, movies=$movies, series=$series, countries=${byCountry.size})",
                     )
                     break
                 }
             }
             freshStats!!
-            }
         }
     }
 
@@ -2309,12 +2387,28 @@ class ServerDatabase private constructor(context: Context) :
             )
         }
         triggerBackgroundStatsRefresh()
+        val quickLive = if (liveCanonReady) {
+            runCatching {
+                readableDatabase.rawQuery("SELECT COUNT(*) FROM live_canonical_map WHERE is_primary = 1", null).use {
+                    if (it.moveToFirst()) it.getInt(0) else 0
+                }
+            }.getOrDefault(0)
+        } else {
+            0
+        }
+        val playlistSum = runCatching {
+            readableDatabase.rawQuery("SELECT COALESCE(SUM(channel_count), 0) FROM playlists WHERE enabled = 1", null).use {
+                if (it.moveToFirst()) it.getInt(0) else 0
+            }
+        }.getOrDefault(0)
+        val liveFallback = quickLive.takeIf { it > 0 } ?: lastKnownChannelCount
+        val totalFallback = maxOf(liveFallback, playlistSum)
         return CatalogStatsSummary(
-            liveChannels = lastKnownChannelCount,
-            liveStreams = lastKnownChannelCount,
+            liveChannels = liveFallback,
+            liveStreams = maxOf(liveFallback, playlistSum),
             movies = 0,
             series = 0,
-            totalItems = lastKnownChannelCount,
+            totalItems = totalFallback,
             countries = 0,
             byCountry = emptyList(),
             byLanguage = emptyList(),
@@ -3891,7 +3985,7 @@ class ServerDatabase private constructor(context: Context) :
     private fun computeVodCountryCountsSql(normType: String): Map<String, Int> {
         val db = readableDatabase
         val clauses = ArrayList<String>(3)
-        clauses += enabledChannelWhere()
+        if (hasDisabledPlaylists()) clauses += "c.playlist_id NOT IN (SELECT id FROM playlists WHERE enabled = 0)"
         contentTypeClause(normType)?.let { clauses += it }
         val whereSql = clauses.joinToString(" AND ")
         val map = LinkedHashMap<String, Int>()
@@ -3991,7 +4085,7 @@ class ServerDatabase private constructor(context: Context) :
     private fun computeVodCategoriesSql(normType: String): List<Pair<String, Int>> {
         val db = readableDatabase
         val clauses = ArrayList<String>(3)
-        clauses += enabledChannelWhere()
+        if (hasDisabledPlaylists()) clauses += "c.playlist_id NOT IN (SELECT id FROM playlists WHERE enabled = 0)"
         contentTypeClause(normType)?.let { clauses += it }
         val whereSql = clauses.joinToString(" AND ")
         return db.rawQuery(
