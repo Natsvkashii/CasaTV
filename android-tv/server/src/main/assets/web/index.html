@@ -6,7 +6,7 @@
     <meta name="theme-color" content="#000000" id="meta-theme-color" />
     <title>CasaTV</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="/styles.css?v=26.12.002" />
+    <link rel="stylesheet" href="/styles.css?v=26.12.003" />
   </head>
   <body>
     <div class="app-shell">
@@ -89,9 +89,11 @@
 
       <!-- Main Screen Viewport -->
       <main class="main-stage" id="app" tabindex="-1">
-        <div class="loading-box">
-          <div class="spinner"></div>
-          <p>Carico CasaTV…</p>
+        <div class="loading-box casatv-loader-wrap">
+          <canvas class="casatv-loader-canvas" data-casatv-loader="zapping" width="216" height="216"></canvas>
+          <div class="casatv-loader-label">
+            <span>CARICAMENTO</span><span class="casatv-dots" data-casatv-dots><span class="casatv-dot">.</span><span class="casatv-dot">.</span><span class="casatv-dot">.</span></span>
+          </div>
         </div>
       </main>
 
@@ -158,16 +160,16 @@
           <p class="player-rec-hold-msg" id="player-rec-hold-msg">Continua a tenere premuto per registrare (salvata per 7 giorni)</p>
         </div>
 
-        <!-- Buffering / Tuning Spinner -->
+        <!-- Buffering / Tuning Antenna Signal Loader -->
         <div class="player-tuning" id="player-loading" hidden>
-          <div class="spinner"></div>
+          <canvas class="casatv-loader-canvas" data-casatv-loader="seeking" width="220" height="220"></canvas>
           <p id="player-tuning-label">Sintonizzazione…</p>
         </div>
 
-        <!-- Stream Error Overlay -->
+        <!-- Stream Error Overlay (No Signal Analog Static) -->
         <div class="player-error-screen" id="player-error" hidden>
           <div class="player-error-box">
-            <span class="player-err-badge">!</span>
+            <canvas class="casatv-loader-canvas" data-casatv-loader="nosignal" width="236" height="236"></canvas>
             <h3 id="player-error-title">Flusso non disponibile</h3>
             <p id="player-error-msg">Impossibile riprodurre questo canale al momento.</p>
             <div class="player-error-actions">
@@ -564,7 +566,59 @@
       </div>
     </div>
 
+    <!-- Profile PIN Entry / One-Time Setup Prompt Modal -->
+    <div class="modal profile-pin-modal-layer" id="profile-pin-modal" hidden>
+      <div class="modal-backdrop" id="profile-pin-backdrop"></div>
+      <div class="modal-card profile-pin-dialog" role="dialog" aria-modal="true" aria-labelledby="pin-modal-title">
+        <div id="pin-prompt-view" hidden>
+          <div class="pin-lock-icon">🔒</div>
+          <h2 id="pin-prompt-title">Proteggere il profilo con PIN?</h2>
+          <p id="pin-prompt-sub"></p>
+          <div class="pin-prompt-actions">
+            <button type="button" class="casa-btn ghost" id="btn-pin-skip">Salta</button>
+            <button type="button" class="casa-btn primary" id="btn-pin-setup">Imposta PIN</button>
+          </div>
+        </div>
+        <div id="pin-keypad-view" hidden>
+          <div class="pin-lock-icon">🔒</div>
+          <h2 id="pin-modal-title">Inserisci il PIN</h2>
+          <p id="pin-modal-sub"></p>
+          <div class="pin-dots-row" id="pin-dots-row">
+            <span class="pin-dot"></span>
+            <span class="pin-dot"></span>
+            <span class="pin-dot"></span>
+            <span class="pin-dot"></span>
+          </div>
+          <p class="pin-error-text" id="pin-error-text" hidden></p>
+          <div class="pin-keypad-grid" id="pin-keypad-grid">
+            <button type="button" class="pin-key" data-pin-key="1">1</button>
+            <button type="button" class="pin-key" data-pin-key="2">2</button>
+            <button type="button" class="pin-key" data-pin-key="3">3</button>
+            <button type="button" class="pin-key" data-pin-key="4">4</button>
+            <button type="button" class="pin-key" data-pin-key="5">5</button>
+            <button type="button" class="pin-key" data-pin-key="6">6</button>
+            <button type="button" class="pin-key" data-pin-key="7">7</button>
+            <button type="button" class="pin-key" data-pin-key="8">8</button>
+            <button type="button" class="pin-key" data-pin-key="9">9</button>
+            <button type="button" class="pin-key is-action" data-pin-key="back">⌫</button>
+            <button type="button" class="pin-key" data-pin-key="0">0</button>
+            <button type="button" class="pin-key is-action" data-pin-key="cancel">✕</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 4-Act Startup Splash Overlay -->
+    <div class="startup-splash" id="startup-splash" hidden>
+      <div class="startup-splash-inner">
+        <div class="startup-splash-stage" id="startup-splash-stage">
+          <canvas id="startup-splash-canvas" width="560" height="560"></canvas>
+        </div>
+        <div class="startup-splash-wordmark" id="startup-splash-wordmark">CasaTV</div>
+      </div>
+    </div>
+
     <script src="/vendor/hls.min.js"></script>
-    <script type="module" src="/app.js?v=26.12.002"></script>
+    <script type="module" src="/app.js?v=26.12.003"></script>
   </body>
 </html>

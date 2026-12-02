@@ -1,9 +1,10 @@
 /* CasaTV Web App — Unified PC, Tablet & Smartphone Client matching Android TV & Mobile */
 
 import { WORLD_MAP_GRATICULE, WORLD_MAP_REGIONS } from './world-map-data.js?v=26.11.025';
+import { startWebLoadersDriver, createZappingLoaderHtml, runWebStartupSplash } from './tv-animations.js?v=26.12.003';
 
 const GITHUB_REPO = 'Natsvkashii/CasaTV';
-const WEB_APP_VERSION = '26.12.002';
+const WEB_APP_VERSION = '26.12.003';
 const LOW_RAM_WEB =
   typeof navigator !== 'undefined' &&
   Number(navigator.deviceMemory || 0) > 0 &&
@@ -2387,7 +2388,7 @@ function renderCurrentScreen() {
   // Global search view overrides tabs cleanly (matching TvModeScreen)
   if (state.searchQuery.trim()) {
     if (state.searchLoading && !state.searchResults.length) {
-      root.innerHTML = `<div class="loading-box"><div class="spinner"></div><p>${t('Cerco tra i canali…', 'Searching channels…', 'Buscando canales…')}</p></div>`;
+      root.innerHTML = createZappingLoaderHtml(t('Cerco tra i canali…', 'Searching channels…', 'Buscando canales…'));
       return;
     }
     if (!state.searchLoading && !state.searchResults.length) {
@@ -2472,7 +2473,7 @@ function renderCurrentScreen() {
 
   if (state.page === 'favorites') {
     if (state.favoritesLoading && !state.favorites.length) {
-      root.innerHTML = `<div class="loading-box"><div class="spinner"></div><p>${t('Carico i preferiti…', 'Loading favorites…')}</p></div>`;
+      root.innerHTML = createZappingLoaderHtml(t('Carico i preferiti…', 'Loading favorites…'));
       return;
     }
     if (!state.favorites.length) {
@@ -2549,7 +2550,7 @@ function renderCurrentScreen() {
 
   // Default: Canali view
   if (state.channelsLoading && !state.channels.length) {
-    root.innerHTML = `<div class="loading-box"><div class="spinner"></div><p>${t('Carico i canali del paese…', 'Loading country channels…')}</p></div>`;
+    root.innerHTML = createZappingLoaderHtml(t('Carico i canali del paese…', 'Loading country channels…'));
     return;
   }
   if (!state.channels.length) {
@@ -2664,7 +2665,7 @@ function renderVodScreen(root) {
     : '';
 
   if (state.vodLoading && !state.vodItems.length) {
-    root.innerHTML = `${toolbarHtml}${continueHtml}<div class="loading-box"><div class="spinner"></div><p>${t('Carico Film e Serie…', 'Loading Movies & Series…')}</p></div>`;
+    root.innerHTML = `${toolbarHtml}${continueHtml}${createZappingLoaderHtml(t('Carico Film e Serie…', 'Loading Movies & Series…'))}`;
   } else if (!state.vodItems.length) {
     root.innerHTML = `${toolbarHtml}${continueHtml}
       <div class="empty-box">
@@ -2792,33 +2793,172 @@ function navigate(page) {
   renderCurrentScreen();
 }
 
-/* ---------------- Profile Gate Modal ("Chi sta guardando?") ---------------- */
-function openProfileGate(allowCancel = true) {
+/* ---------------- Profile Gate Screen ("Chi sta guardando?") ---------------- */
+function openProfileGate(allowCancel = true, { fromSplash = false } = {}) {
   const modal = $('#profile-modal');
   if (!modal) return;
+  const dialog = $('.profile-gate-dialog', modal);
   state.profileManaging = false;
   state.profileEditing = null;
   renderProfileGateView(allowCancel);
+  if (dialog) {
+    if (fromSplash) {
+      dialog.style.opacity = '0';
+      dialog.style.transform = 'scale(0.91)';
+    } else {
+      dialog.style.opacity = '1';
+      dialog.style.transform = 'scale(1)';
+    }
+  }
   modal.hidden = false;
-  requestAnimationFrame(() => {
-    const preferredId = state.activeProfile?.id || localStorage.getItem('casatv_profile_id');
-    const first =
-      (preferredId && $(`#modal-profiles-grid .profile-tile[data-prof-id="${CSS.escape(preferredId)}"]`)) ||
-      $('#modal-profiles-grid .profile-tile');
-    first?.focus();
-    setTimeout(() => {
-      if (!modal.hidden && !state.profileEditing && document.activeElement !== first) {
-        first?.focus();
-      }
-    }, 90);
-  });
+  if (!fromSplash) {
+    requestAnimationFrame(() => {
+      const preferredId = state.activeProfile?.id || localStorage.getItem('casatv_profile_id');
+      const first =
+        (preferredId && $(`#modal-profiles-grid .profile-tile[data-prof-id="${CSS.escape(preferredId)}"]`)) ||
+        $('#modal-profiles-grid .profile-tile');
+      first?.focus();
+    });
+  }
 }
 
 function closeProfileGate() {
   const modal = $('#profile-modal');
   if (!modal) return;
+  const dialog = $('.profile-gate-dialog', modal);
+  if (dialog) {
+    dialog.style.opacity = '';
+    dialog.style.transform = '';
+  }
   modal.hidden = true;
   sessionStorage.setItem('casatv_profile_picked', '1');
+}
+
+let activePinKeyHandler = null;
+
+function closeProfilePinModal() {
+  const modal = $('#profile-pin-modal');
+  if (modal) modal.hidden = true;
+  if (activePinKeyHandler) {
+    window.removeEventListener('keydown', activePinKeyHandler, true);
+    activePinKeyHandler = null;
+  }
+}
+
+function openProfilePinKeypad({ title, subtitle, onPinComplete, onCancel }) {
+  const modal = $('#profile-pin-modal');
+  const promptView = $('#pin-prompt-view');
+  const keypadView = $('#pin-keypad-view');
+  if (!modal || !promptView || !keypadView) return;
+  promptView.hidden = true;
+  keypadView.hidden = false;
+  $('#pin-modal-title').textContent = title;
+  $('#pin-modal-sub').textContent = subtitle;
+  const errEl = $('#pin-error-text');
+  errEl.hidden = true;
+  errEl.textContent = '';
+
+  let pin = '';
+  let busy = false;
+  const dots = $$('#pin-dots-row .pin-dot');
+  const renderDots = () => {
+    dots.forEach((dot, idx) => dot.classList.toggle('is-filled', idx < pin.length));
+  };
+  renderDots();
+
+  const submitPin = async (code) => {
+    busy = true;
+    errEl.hidden = true;
+    try {
+      const errMsg = await onPinComplete(code);
+      if (errMsg) {
+        pin = '';
+        renderDots();
+        errEl.textContent = errMsg;
+        errEl.hidden = false;
+      }
+    } finally {
+      busy = false;
+    }
+  };
+
+  const appendDigit = (ch) => {
+    if (busy || pin.length >= 4) return;
+    pin += ch;
+    renderDots();
+    if (pin.length === 4) submitPin(pin);
+  };
+
+  const cancel = () => {
+    if (busy) return;
+    closeProfilePinModal();
+    onCancel?.();
+  };
+
+  $$('#pin-keypad-grid .pin-key').forEach((btn) => {
+    btn.onclick = () => {
+      const key = btn.dataset.pinKey;
+      if (key === 'cancel') cancel();
+      else if (key === 'back') {
+        if (!busy && pin.length > 0) {
+          pin = pin.slice(0, -1);
+          renderDots();
+        }
+      } else if (/^[0-9]$/.test(key)) {
+        appendDigit(key);
+      }
+    };
+  });
+
+  $('#profile-pin-backdrop').onclick = cancel;
+  if (activePinKeyHandler) window.removeEventListener('keydown', activePinKeyHandler, true);
+  activePinKeyHandler = (e) => {
+    if (modal.hidden) return;
+    if (/^[0-9]$/.test(e.key)) {
+      e.preventDefault();
+      e.stopPropagation();
+      appendDigit(e.key);
+    } else if (e.key === 'Backspace') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!busy && pin.length > 0) {
+        pin = pin.slice(0, -1);
+        renderDots();
+      }
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      cancel();
+    }
+  };
+  window.addEventListener('keydown', activePinKeyHandler, true);
+  modal.hidden = false;
+}
+
+function openProfilePinSetupPrompt(prof, { onChoosePin, onSkip }) {
+  const modal = $('#profile-pin-modal');
+  const promptView = $('#pin-prompt-view');
+  const keypadView = $('#pin-keypad-view');
+  if (!modal || !promptView || !keypadView) return;
+  keypadView.hidden = true;
+  promptView.hidden = false;
+  $('#pin-prompt-title').textContent = t('Proteggere il profilo con PIN?', 'Protect profile with PIN?', '¿Proteger el perfil con PIN?');
+  $('#pin-prompt-sub').textContent = t(
+    `Puoi impostare un PIN di 4 numeri per accedere a "${prof.name}". Se salti questo passaggio, potrai sempre configurarlo dalle Impostazioni.`,
+    `You can set a 4-digit PIN to access "${prof.name}". If you skip this step, you can always set it up in Settings.`,
+  );
+  $('#btn-pin-skip').textContent = t('Salta', 'Skip', 'Omitir');
+  $('#btn-pin-setup').textContent = t('Imposta PIN', 'Set PIN', 'Configurar PIN');
+  $('#btn-pin-skip').onclick = () => {
+    closeProfilePinModal();
+    onSkip?.();
+  };
+  $('#btn-pin-setup').onclick = () => onChoosePin?.();
+  $('#profile-pin-backdrop').onclick = () => {
+    closeProfilePinModal();
+    onSkip?.();
+  };
+  modal.hidden = false;
 }
 
 function renderProfileGateView(allowCancel = true) {
@@ -2844,7 +2984,10 @@ function renderProfileGateView(allowCancel = true) {
       .map(
         (p, idx) => `
       <button type="button" class="profile-tile ${idx === focusIdx ? 'is-primary-focus' : ''}" data-prof-id="${esc(p.id)}">
-        <div class="profile-tile-circle">${renderProfileAvatar(p.avatar, p.name, 72)}</div>
+        <div class="profile-tile-circle">
+          ${renderProfileAvatar(p.avatar, p.name, 82)}
+          ${p.hasPin ? `<span class="profile-lock-badge" title="PIN">${SVG_ICONS.lock}</span>` : ''}
+        </div>
         <strong>${esc(p.name)}</strong>
         <small class="${state.profileManaging ? 'is-edit' : ''}">${state.profileManaging ? t('Modifica', 'Edit', 'Editar') : `${flagHtml(p.country, 'sm')} ${esc((p.language || 'it').toUpperCase())}`}</small>
       </button>
@@ -2885,9 +3028,49 @@ function renderProfileGateView(allowCancel = true) {
         }
         state.profileEditing = prof;
         renderProfileGateView(allowCancel);
+      } else if (prof.hasPin) {
+        openProfilePinKeypad({
+          title: t('Inserisci il PIN', 'Enter PIN', 'Introduce el PIN'),
+          subtitle: t(`Inserisci il PIN a 4 cifre per "${prof.name}"`, `Enter 4-digit PIN for "${prof.name}"`),
+          onPinComplete: async (pin) => {
+            try {
+              await api(`/api/profiles/${encodeURIComponent(prof.id)}/verify-pin`, { method: 'POST', body: { pin } });
+              closeProfilePinModal();
+              selectActiveProfile(prof);
+              return null;
+            } catch (err) {
+              return err.message || t('PIN errato', 'Incorrect PIN');
+            }
+          },
+        });
+      } else if (!prof.isGuest && !prof.pinPromptDismissed) {
+        openProfilePinSetupPrompt(prof, {
+          onSkip: () => {
+            prof.pinPromptDismissed = true;
+            api(`/api/profiles/${encodeURIComponent(prof.id)}/pin-prompt-dismissed`, { method: 'POST', body: {} }).catch(() => {});
+            selectActiveProfile(prof);
+          },
+          onChoosePin: () => {
+            openProfilePinKeypad({
+              title: t('Crea PIN a 4 cifre', 'Create 4-digit PIN', 'Crea PIN de 4 dígitos'),
+              subtitle: t(`Scegli un PIN per "${prof.name}"`, `Choose a PIN for "${prof.name}"`),
+              onPinComplete: async (newPin) => {
+                try {
+                  const updated = await api(`/api/profiles/${encodeURIComponent(prof.id)}/pin`, { method: 'POST', body: { pin: newPin } });
+                  state.profiles = state.profiles.map((item) => (item.id === updated.id ? updated : item));
+                  closeProfilePinModal();
+                  toast(t('PIN profilo salvato', 'Profile PIN saved'));
+                  selectActiveProfile(updated);
+                  return null;
+                } catch (err) {
+                  return err.message || t('Errore salvataggio PIN', 'Failed to save PIN');
+                }
+              },
+            });
+          },
+        });
       } else {
-        await selectActiveProfile(prof);
-        closeProfileGate();
+        selectActiveProfile(prof);
       }
     });
   });
@@ -2905,11 +3088,24 @@ async function selectActiveProfile(prof) {
     state.tvCountry = prof.country;
     localStorage.setItem('casatv_tv_country', prof.country);
   }
+  state.page = 'channels';
+  if (window.location.hash !== '#/channels') {
+    history.replaceState(null, '', '#/channels');
+  }
+  state.channels = [];
+  state.channelsTotal = 0;
+  state.channelsFallback = false;
+  state.channelsLoading = true;
+  state.favorites = [];
+  closeProfileGate();
   updateShellChrome();
-  await loadServerConfig().catch(() => {});
-  await loadChannels({ reset: true });
-  await loadFavorites();
   renderCurrentScreen();
+  try {
+    await loadServerConfig().catch(() => {});
+    await Promise.all([loadChannels({ reset: true }), loadFavorites()]);
+  } catch (_) {
+    // Channel errors are handled inside loadChannels()
+  }
 }
 
 function renderProfileEditor() {
@@ -3981,7 +4177,7 @@ async function openSeriesModal(channel) {
   state.seriesDetail = null;
   $('#series-modal-title').textContent = channel.seriesTitle || channel.name;
   $('#series-modal-sub').textContent = t('Caricamento episodi…', 'Loading episodes…', 'Cargando episodios…');
-  $('#series-episodes-list').innerHTML = `<div class="loading-box"><div class="spinner"></div></div>`;
+  $('#series-episodes-list').innerHTML = createZappingLoaderHtml();
   $('#series-season-select').innerHTML = '';
   $('#series-hero-poster').innerHTML = channel.logo
     ? `<img src="${esc(channel.logo)}" alt="" />`
@@ -4216,7 +4412,7 @@ async function openRecordingsModal() {
   const listEl = $('#recordings-list');
   if (!modal || !listEl) return;
   modal.hidden = false;
-  listEl.innerHTML = `<div class="loading-box"><div class="spinner"></div></div>`;
+  listEl.innerHTML = createZappingLoaderHtml();
   try {
     const data = await api('/api/recordings');
     state.recordings = data?.items || [];
@@ -6129,6 +6325,21 @@ function renderSettingsProfile(detail, p) {
         </div>
         <button type="button" class="casa-btn ghost" id="btn-set-country">${t('Cambia paese', 'Change country', 'Cambiar país')}</button>
       </div>
+      ${!p.isGuest && p.id !== 'guest' ? `
+      <div class="setting-row">
+        <div>
+          <span class="setting-label" style="display:block">${t('PIN PROFILO', 'PROFILE PIN', 'PIN DE PERFIL')}</span>
+          <strong style="font-size:14px;color:${p.hasPin ? 'var(--accent)' : 'var(--muted)'}">
+            ${p.hasPin ? t('PIN a 4 numeri attivo', '4-digit PIN active') : t('Nessun PIN configurato', 'No PIN configured')}
+          </strong>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="casa-btn ghost" id="btn-set-pin">
+            ${p.hasPin ? t('Cambia PIN', 'Change PIN', 'Cambiar PIN') : t('Imposta PIN', 'Set PIN', 'Configurar PIN')}
+          </button>
+          ${p.hasPin ? `<button type="button" class="casa-btn ghost" id="btn-remove-pin">${t('Rimuovi PIN', 'Remove PIN', 'Quitar PIN')}</button>` : ''}
+        </div>
+      </div>` : ''}
     </section>
 
     <section class="settings-card">
@@ -6198,6 +6409,80 @@ function renderSettingsProfile(detail, p) {
 
   $('#btn-set-switch-prof')?.addEventListener('click', () => openProfileGate(true));
   $('#btn-set-country')?.addEventListener('click', openCountryModal);
+  $('#btn-set-pin')?.addEventListener('click', () => {
+    const prof = state.activeProfile;
+    if (!prof || prof.id === 'guest') return;
+    if (!prof.hasPin) {
+      openProfilePinKeypad({
+        title: t('Imposta PIN profilo', 'Set profile PIN'),
+        subtitle: t(`Scegli un PIN di 4 numeri per "${prof.name}"`, `Choose a 4-digit PIN for "${prof.name}"`),
+        onPinComplete: async (newPin) => {
+          try {
+            const updated = await api(`/api/profiles/${encodeURIComponent(prof.id)}/pin`, { method: 'POST', body: { pin: newPin } });
+            state.activeProfile = updated;
+            state.profiles = state.profiles.map((x) => (x.id === updated.id ? updated : x));
+            closeProfilePinModal();
+            toast(t('PIN profilo salvato', 'Profile PIN saved'));
+            renderCurrentScreen();
+            return null;
+          } catch (err) {
+            return err.message || t('Errore salvataggio PIN', 'Failed to save PIN');
+          }
+        },
+      });
+    } else {
+      openProfilePinKeypad({
+        title: t('PIN attuale', 'Current PIN'),
+        subtitle: t(`Inserisci il PIN attuale di "${prof.name}"`, `Enter current PIN for "${prof.name}"`),
+        onPinComplete: async (curPin) => {
+          try {
+            await api(`/api/profiles/${encodeURIComponent(prof.id)}/verify-pin`, { method: 'POST', body: { pin: curPin } });
+            openProfilePinKeypad({
+              title: t('Nuovo PIN', 'New PIN'),
+              subtitle: t('Inserisci il nuovo PIN di 4 numeri', 'Enter new 4-digit PIN'),
+              onPinComplete: async (newPin) => {
+                try {
+                  const updated = await api(`/api/profiles/${encodeURIComponent(prof.id)}/pin`, { method: 'POST', body: { pin: newPin, currentPin: curPin } });
+                  state.activeProfile = updated;
+                  state.profiles = state.profiles.map((x) => (x.id === updated.id ? updated : x));
+                  closeProfilePinModal();
+                  toast(t('PIN profilo aggiornato', 'Profile PIN updated'));
+                  renderCurrentScreen();
+                  return null;
+                } catch (err) {
+                  return err.message || t('Errore aggiornamento PIN', 'Failed to update PIN');
+                }
+              },
+            });
+            return null;
+          } catch (err) {
+            return err.message || t('PIN attuale errato', 'Incorrect PIN');
+          }
+        },
+      });
+    }
+  });
+  $('#btn-remove-pin')?.addEventListener('click', () => {
+    const prof = state.activeProfile;
+    if (!prof || !prof.hasPin) return;
+    openProfilePinKeypad({
+      title: t('Rimuovi PIN', 'Remove PIN'),
+      subtitle: t('Inserisci il PIN attuale per rimuoverlo', 'Enter current PIN to remove it'),
+      onPinComplete: async (curPin) => {
+        try {
+          const updated = await api(`/api/profiles/${encodeURIComponent(prof.id)}/pin`, { method: 'POST', body: { pin: '', currentPin: curPin } });
+          state.activeProfile = updated;
+          state.profiles = state.profiles.map((x) => (x.id === updated.id ? updated : x));
+          closeProfilePinModal();
+          toast(t('PIN profilo rimosso', 'Profile PIN removed'));
+          renderCurrentScreen();
+          return null;
+        } catch (err) {
+          return err.message || t('PIN attuale errato', 'Incorrect PIN');
+        }
+      },
+    });
+  });
   $('#btn-theme-light')?.addEventListener('click', () => {
     applyTheme('light');
     renderCurrentScreen();
@@ -7848,10 +8133,56 @@ function setupModalScrollContainment() {
 
 /* ---------------- App Boot ---------------- */
 async function bootData() {
+  const needsGate = !sessionStorage.getItem('casatv_profile_picked');
+  let preloadReady = false;
+  let splashFinished = false;
+
+  if (needsGate) {
+    runWebStartupSplash({
+      overlayEl: $('#startup-splash'),
+      canvasEl: $('#startup-splash-canvas'),
+      wordmarkEl: $('#startup-splash-wordmark'),
+      stageEl: $('#startup-splash-stage'),
+      getProfiles: () => state.profiles,
+      isReady: () => preloadReady,
+      onZoomProgress: (z) => {
+        const dialog = $('#profile-modal .profile-gate-dialog');
+        if (!dialog || $('#profile-modal').hidden) return;
+        const revealT = Math.max(0, Math.min(1, (z - 0.36) / 0.52));
+        const eased = 1 - Math.pow(1 - revealT, 3);
+        dialog.style.opacity = String(eased);
+        dialog.style.transform = `scale(${(0.91 + 0.09 * eased).toFixed(4)})`;
+      },
+      onFinished: () => {
+        splashFinished = true;
+        const modal = $('#profile-modal');
+        const dialog = $('#profile-modal .profile-gate-dialog');
+        if (dialog) {
+          dialog.style.opacity = '1';
+          dialog.style.transform = 'scale(1)';
+        }
+        if (modal && !modal.hidden) {
+          const preferredId = state.activeProfile?.id || localStorage.getItem('casatv_profile_id');
+          const first =
+            (preferredId && $(`#modal-profiles-grid .profile-tile[data-prof-id="${CSS.escape(preferredId)}"]`)) ||
+            $('#modal-profiles-grid .profile-tile');
+          first?.focus();
+        }
+      },
+    });
+  }
+
   try {
     await Promise.all([loadServerConfig(), loadProfiles(), checkAdminAuthStatus()]);
+    preloadReady = true;
     updateShellChrome();
-    await Promise.all([loadChannels({ reset: true }), loadFavorites()]);
+    if (needsGate && state.profiles.length > 0 && !splashFinished) {
+      openProfileGate(false, { fromSplash: true });
+    } else if (needsGate && state.profiles.length > 0) {
+      openProfileGate(false);
+    } else {
+      await Promise.all([loadChannels({ reset: true }), loadFavorites()]);
+    }
     if (state.adminUnlocked) {
       await refreshSystemStatus();
     }
@@ -7860,10 +8191,9 @@ async function bootData() {
       if (state.page === 'settings' && state.adminUnlocked) refreshSystemStatus();
     }, 15000);
     checkGitHubUpdates(false);
-    if (!sessionStorage.getItem('casatv_profile_picked') && state.profiles.length > 0) {
-      openProfileGate(false);
-    }
   } catch (err) {
+    const splash = $('#startup-splash');
+    if (splash) splash.hidden = true;
     state.serverDisconnected = true;
     updateShellChrome();
     $('#app').innerHTML = `
@@ -7876,6 +8206,7 @@ async function bootData() {
   }
 }
 
+startWebLoadersDriver();
 bindGlobalEvents();
 const initialHash = window.location.hash.replace(/^#\/?/, '');
 if (initialHash === 'favorites' || initialHash === 'settings' || initialHash === 'vod') state.page = initialHash;
