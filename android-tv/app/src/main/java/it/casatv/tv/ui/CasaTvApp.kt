@@ -125,11 +125,11 @@ fun CasaTvApp(vm: MainViewModel) {
                     .graphicsLayer {
                         if (showStartupIntro) {
                             val z = introZoomProgress.floatValue
-                            val revealT = ((z - 0.36f) / 0.52f).coerceIn(0f, 1f)
+                            val revealT = ((z - 0.30f) / 0.55f).coerceIn(0f, 1f)
                             val eased = 1f - (1f - revealT) * (1f - revealT) * (1f - revealT)
-                            alpha = eased
-                            scaleX = 0.91f + 0.09f * eased
-                            scaleY = 0.91f + 0.09f * eased
+                            alpha = if (underlyingMounted) (0.01f + 0.99f * eased) else 0f
+                            scaleX = 0.93f + 0.07f * eased
+                            scaleY = 0.93f + 0.07f * eased
                         } else {
                             alpha = 1f
                             scaleX = 1f

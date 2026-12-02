@@ -92,10 +92,11 @@ private fun computeMobileAntBounceDeg(act1T: Float): Float = when {
 private fun computeMobileZoomRawT(elapsedSec: Float, zoomStartSec: Float): Float =
     if (zoomStartSec >= 0f) clamp01((elapsedSec - zoomStartSec) / M_ACT4_ZOOM_DURATION_SEC) else 0f
 
-private fun computeMobileZoomFactor(zoomRawT: Float): Float = when {
-    zoomRawT <= 0f -> 1f
-    zoomRawT < 0.11f -> 1f - 0.045f * sin((zoomRawT / 0.11f) * PI).toFloat()
-    else -> 1f + 15.5f * clamp01((zoomRawT - 0.11f) / 0.89f).pow(2.6f)
+private fun computeMobileZoomFactor(zoomRawT: Float): Float {
+    val t = clamp01(zoomRawT)
+    if (t <= 0f) return 1f
+    val curve = 0.18f * t + 0.82f * t.pow(2.2f)
+    return 1f + 15.5f * curve
 }
 
 private fun computeMobileOverlayAlpha(elapsedNs: Long, zoomStartSec: Float): Float {
@@ -227,7 +228,7 @@ fun MobileStartupSplash(
                         val bodyScale = computeMobileBodyScale(act1T)
                         val zoomRawT = computeMobileZoomRawT(elapsedSec, zapState.zoomStartSec)
                         val zoomFactor = computeMobileZoomFactor(zoomRawT)
-                        val zoomCenterT = clamp01((zoomRawT - 0.11f) / 0.89f)
+                        val zoomCenterT = easeOutCubic(clamp01(zoomRawT / 0.65f))
 
                         val tvPx = size.width
                         val unit = tvPx / 512f

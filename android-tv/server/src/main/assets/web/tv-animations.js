@@ -728,12 +728,10 @@ export function runWebStartupSplash({
     const zoomRawT = zoomStartSec >= 0 ? clamp01((accumSec - zoomStartSec) / ACT4_ZOOM_DURATION_SEC) : 0;
     const zoomFactor = zoomRawT <= 0
       ? 1
-      : zoomRawT < 0.10
-        ? 1 - 0.04 * Math.sin((zoomRawT / 0.10) * Math.PI)
-        : 1 + 8.5 * easeInOutCubic(clamp01((zoomRawT - 0.10) / 0.90));
-    const zoomCenterT = clamp01((zoomRawT - 0.10) / 0.90);
+      : 1 + 8.5 * (0.18 * zoomRawT + 0.82 * Math.pow(zoomRawT, 2.15));
+    const zoomCenterT = easeOutCubic(clamp01(zoomRawT / 0.65));
 
-    const overlayAlpha = zoomRawT > 0.42 ? 1 - easeInOutCubic(clamp01((zoomRawT - 0.42) / 0.48)) : 1;
+    const overlayAlpha = zoomRawT > 0.35 ? 1 - easeInOutCubic(clamp01((zoomRawT - 0.35) / 0.52)) : 1;
     const wordmarkAlpha = zoomRawT > 0
       ? Math.max(0, 1 - zoomRawT * 4)
       : accumSec < ACT2_END_SEC
@@ -824,7 +822,7 @@ export function runWebStartupSplash({
             }
           }
         } else {
-          const showProfiles = zoomStartSec >= 0 || (Boolean(isReady?.()) && accumSec >= MIN_BEFORE_ZOOM_SEC - 0.30 && staticRemainingSec <= 0);
+          const showProfiles = zoomStartSec >= 0 || (Boolean(isReady?.()) && accumSec >= MIN_BEFORE_ZOOM_SEC - 0.12 && staticRemainingSec <= 0);
           if (staticRemainingSec > 0 && zoomStartSec < 0) {
             drawZapStaticFlash(ctx, crtLeft, crtTop, crtW, crtH, u, accumSec);
           } else if (showProfiles) {

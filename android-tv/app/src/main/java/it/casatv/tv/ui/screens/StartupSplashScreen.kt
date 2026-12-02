@@ -116,15 +116,16 @@ private fun computeAntBounceDeg(act1T: Float): Float = when {
 private fun computeZoomRawT(elapsedSec: Float, zoomStartSec: Float): Float =
     if (zoomStartSec >= 0f) clamp01((elapsedSec - zoomStartSec) / ACT4_ZOOM_DURATION_SEC) else 0f
 
-private fun computeZoomFactor(zoomRawT: Float): Float = when {
-    zoomRawT <= 0f -> 1f
-    zoomRawT < 0.10f -> 1f - 0.04f * sin((zoomRawT / 0.10f) * PI).toFloat()
-    else -> 1f + 8.5f * easeInOutCubic(clamp01((zoomRawT - 0.10f) / 0.90f))
+private fun computeZoomFactor(zoomRawT: Float): Float {
+    val t = clamp01(zoomRawT)
+    if (t <= 0f) return 1f
+    val curve = 0.18f * t + 0.82f * t.pow(2.15f)
+    return 1f + 8.5f * curve
 }
 
 private fun computeOverlayAlpha(elapsedNs: Long, zoomStartSec: Float): Float {
     val zoomRawT = computeZoomRawT(elapsedNs / 1_000_000_000f, zoomStartSec)
-    return if (zoomRawT > 0.42f) 1f - easeInOutCubic(clamp01((zoomRawT - 0.42f) / 0.48f)) else 1f
+    return if (zoomRawT > 0.35f) 1f - easeInOutCubic(clamp01((zoomRawT - 0.35f) / 0.52f)) else 1f
 }
 
 private fun computeWordmarkAlpha(elapsedNs: Long, zoomStartSec: Float): Float {
@@ -197,6 +198,7 @@ fun StartupSplashScreen(
             var avgFrameMs = 16.6f
             var warmupFrames = 0
             var revealedUnderlying = false
+            var profilesPreviewReady = false
             var done = false
         }
     }
@@ -224,12 +226,15 @@ fun StartupSplashScreen(
                 val frameMs = rawDtNs / 1_000_000f
                 zapState.avgFrameMs = zapState.avgFrameMs * 0.90f + frameMs * 0.10f
 
-                if (!zapState.revealedUnderlying &&
-                    (latestReady || elapsedSec >= MAX_WAIT_PRELOAD_SEC - 0.35f) &&
-                    elapsedSec >= MIN_BEFORE_ZOOM_SEC - 0.35f
-                ) {
+                if (!zapState.revealedUnderlying && elapsedSec >= ACT2_END_SEC + 0.10f) {
                     zapState.revealedUnderlying = true
                     latestRevealUnderlying()
+                }
+                if (!zapState.profilesPreviewReady &&
+                    (latestReady || elapsedSec >= MAX_WAIT_PRELOAD_SEC - 0.12f) &&
+                    elapsedSec >= MIN_BEFORE_ZOOM_SEC - 0.12f
+                ) {
+                    zapState.profilesPreviewReady = true
                 }
 
                 if (elapsedSec >= ACT2_END_SEC && zapState.zoomStartSec < 0f) {
@@ -303,7 +308,7 @@ fun StartupSplashScreen(
                         val bodyScale = computeBodyScale(act1T)
                         val zoomRawT = computeZoomRawT(elapsedSec, zapState.zoomStartSec)
                         val zoomFactor = computeZoomFactor(zoomRawT)
-                        val zoomCenterT = clamp01((zoomRawT - 0.11f) / 0.89f)
+                        val zoomCenterT = easeOutCubic(clamp01(zoomRawT / 0.65f))
 
                         val tvPx = size.width
                         val unit = tvPx / 512f
@@ -523,7 +528,7 @@ fun StartupSplashScreen(
                             } else {
                                 // Act III & IV: Live minimal channels -> dynamic profiles preview -> full-color zoom
                                 val showProfilesScene = zapState.zoomStartSec >= 0f ||
-                                    (zapState.revealedUnderlying && zapState.staticRemainingSec <= 0f)
+                                    (zapState.profilesPreviewReady && zapState.staticRemainingSec <= 0f)
                                 if (zapState.staticRemainingSec > 0f && zapState.zoomStartSec < 0f) {
                                     drawStaticNoise(
                                         left = crtLeft,
