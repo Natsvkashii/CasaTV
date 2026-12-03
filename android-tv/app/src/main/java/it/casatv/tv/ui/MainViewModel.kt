@@ -3749,6 +3749,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun humanError(error: Exception): String = when (error) {
         is ApiException -> error.message ?: localize(language, "Errore del server", "Server error", "Error del servidor")
+        is java.net.SocketTimeoutException -> localize(
+            language,
+            "La richiesta ha impiegato troppo tempo. Riprova tra qualche secondo.",
+            "The request timed out. Please try again in a few seconds.",
+            "La solicitud tardó demasiado. Inténtalo de nuevo en unos segundos.",
+        )
         is IOException -> localize(
             language,
             "Server non raggiungibile. Controlla che CasaTV sia acceso e sulla stessa rete.",

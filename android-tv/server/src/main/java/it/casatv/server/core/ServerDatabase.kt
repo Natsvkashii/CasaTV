@@ -2708,6 +2708,42 @@ class ServerDatabase private constructor(context: Context) :
                 )
             }
             if (favoriteOnlyProfileId.isNullOrBlank()) {
+                val singleCategoryList = when {
+                    !category.isNullOrBlank() -> listOf(category)
+                    else -> categories.map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted().take(60)
+                }
+                val useSingleNameOrder = sortByName && canStreamOrderFromIndex && singleCategoryList.isEmpty()
+                val singleWhereSql: String
+                val singleBaseArgs: List<String>
+                if (singleCategoryList.isNotEmpty()) {
+                    val sClauses = ArrayList<String>(6)
+                    val sArgs = ArrayList<String>(24)
+                    sClauses += enabledChannelWhere()
+                    contentTypeClause(contentType)?.let { sClauses += it }
+                    if (!country.isNullOrBlank()) {
+                        sClauses += "c.country = ?"
+                        sArgs += country.trim().uppercase(java.util.Locale.ROOT)
+                    }
+                    if (cleanLangCountries.isNotEmpty() || cleanLangCats.isNotEmpty()) {
+                        val parts = ArrayList<String>(2)
+                        if (cleanLangCountries.isNotEmpty()) {
+                            val ph = cleanLangCountries.joinToString(",") { "?" }
+                            parts += "c.country IN ($ph)"
+                            sArgs.addAll(cleanLangCountries)
+                        }
+                        if (cleanLangCats.isNotEmpty()) {
+                            val ph = cleanLangCats.joinToString(",") { "?" }
+                            parts += "c.category IN ($ph)"
+                            sArgs.addAll(cleanLangCats)
+                        }
+                        sClauses += "(${parts.joinToString(" OR ")})"
+                    }
+                    singleWhereSql = sClauses.joinToString(" AND ")
+                    singleBaseArgs = joinArgs + sArgs
+                } else {
+                    singleWhereSql = whereSql
+                    singleBaseArgs = allArgs
+                }
                 val sessionKey = buildString {
                     append("single|ct=").append(contentType.orEmpty())
                     append("|c=").append(country.orEmpty())
@@ -2715,19 +2751,20 @@ class ServerDatabase private constructor(context: Context) :
                     append("|cats=").append(categories.sorted().joinToString(","))
                     append("|lc=").append(cleanLangCountries.joinToString(","))
                     append("|lg=").append(cleanLangCats.joinToString(","))
-                    append("|s=").append(if (sortByName && canStreamOrderFromIndex) "name" else "num")
+                    append("|s=").append(if (useSingleNameOrder) "name" else if (singleCategoryList.isNotEmpty()) "cat" else "num")
                 }
                 val session = getOrCreateVodPageSession(sessionKey) {
                     VodPageSession(
                         generation = statsGeneration.get(),
-                        sortByName = sortByName,
-                        canStreamOrderFromIndex = canStreamOrderFromIndex,
+                        sortByName = useSingleNameOrder,
+                        canStreamOrderFromIndex = useSingleNameOrder,
                         singleCur = VodKeysetCursor(
                             db = db,
                             selectPrefix = "SELECT $selectCols FROM channels c $joinSql",
-                            whereSql = whereSql,
-                            baseArgs = allArgs,
-                            sortByName = sortByName && canStreamOrderFromIndex,
+                            whereSql = singleWhereSql,
+                            baseArgs = singleBaseArgs,
+                            sortByName = useSingleNameOrder,
+                            categoryList = singleCategoryList,
                         ),
                     )
                 }
@@ -3727,6 +3764,7 @@ class ServerDatabase private constructor(context: Context) :
         private val baseArgs: List<String>,
         private val sortByName: Boolean,
         private val batchSize: Int = 250,
+        private val categoryList: List<String> = emptyList(),
     ) {
         private var buf: List<IptvChannel> = emptyList()
         private var idx: Int = 0
@@ -3735,11 +3773,50 @@ class ServerDatabase private constructor(context: Context) :
         private var hasPos: Boolean = false
         private var lastName: String = ""
         private var lastNumber: Int = 0
+        private var catIdx: Int = 0
+        private var currentCatDone: Boolean = false
         private var skipAfterName: String? = null
         var streakKey: String = ""
         val streakNames = ArrayList<String>(8)
 
-        fun peek(): IptvChannel? {
+        fun peek(deadlineMs: Long = Long.MAX_VALUE): IptvChannel? {
+            if (categoryList.isNotEmpty()) {
+                while (idx >= buf.size && !exhausted) {
+                    if (currentCatDone) {
+                        catIdx++
+                        currentCatDone = false
+                        hasPos = false
+                        lastNumber = 0
+                    }
+                    if (System.currentTimeMillis() >= deadlineMs) return null
+                    if (catIdx >= categoryList.size) {
+                        exhausted = true
+                        break
+                    }
+                    val currentCat = categoryList[catIdx]
+                    val args = ArrayList<String>(baseArgs.size + 3)
+                    args.addAll(baseArgs)
+                    args += currentCat
+                    val sql = if (hasPos) {
+                        args += lastNumber.toString()
+                        args += batchSize.toString()
+                        "$selectPrefix WHERE ($whereSql) AND c.category = ? AND c.number > ? ORDER BY c.number ASC LIMIT ?"
+                    } else {
+                        args += batchSize.toString()
+                        "$selectPrefix WHERE ($whereSql) AND c.category = ? ORDER BY c.number ASC LIMIT ?"
+                    }
+                    val rows = db.rawQuery(sql, args.toTypedArray()).use { c -> c.mapAll(::readChannel) }
+                    if (rows.size < batchSize) {
+                        currentCatDone = true
+                    }
+                    if (rows.isNotEmpty()) {
+                        buf = rows
+                        idx = 0
+                        break
+                    }
+                }
+                return if (idx < buf.size) buf[idx] else null
+            }
             if (idx >= buf.size && !exhausted) {
                 val args = ArrayList<String>(baseArgs.size + 4)
                 args.addAll(baseArgs)
@@ -3778,8 +3855,8 @@ class ServerDatabase private constructor(context: Context) :
             return if (idx < buf.size) buf[idx] else null
         }
 
-        fun pop(): IptvChannel? {
-            val v = peek() ?: return null
+        fun pop(deadlineMs: Long = Long.MAX_VALUE): IptvChannel? {
+            val v = peek(deadlineMs) ?: return null
             idx++
             hasPos = true
             lastName = v.name
@@ -3824,20 +3901,24 @@ class ServerDatabase private constructor(context: Context) :
                 val maxRowsThisCall = 24_000
                 val timeBudgetMs = 4_000L
                 val startedMs = System.currentTimeMillis()
+                val deadlineMs = startedMs + timeBudgetMs
                 var scannedThisCall = 0
                 val useNameOrder = sortByName && canStreamOrderFromIndex
                 while (items.size < targetCount && !exhausted && scannedThisCall < maxRowsThisCall) {
-                    if (scannedThisCall >= 1_000 && System.currentTimeMillis() - startedMs >= timeBudgetMs) {
+                    if (System.currentTimeMillis() >= deadlineMs) {
                         break
                     }
                     val chosenCur: VodKeysetCursor?
                     val next: IptvChannel?
                     if (singleCur != null) {
                         chosenCur = singleCur
-                        next = singleCur.pop()
+                        next = singleCur.pop(deadlineMs)
                     } else if (movieCur != null && seriesCur != null) {
-                        val m = movieCur.peek()
-                        val s = seriesCur.peek()
+                        val m = movieCur.peek(deadlineMs)
+                        val s = seriesCur.peek(deadlineMs)
+                        if (System.currentTimeMillis() >= deadlineMs && (m == null || s == null)) {
+                            break
+                        }
                         if (m == null && s == null) {
                             chosenCur = null
                             next = null
@@ -3852,14 +3933,16 @@ class ServerDatabase private constructor(context: Context) :
                                 else -> m.number <= s.number
                             }
                             chosenCur = if (takeMovie) movieCur else seriesCur
-                            next = chosenCur.pop()
+                            next = chosenCur.pop(deadlineMs)
                         }
                     } else {
                         chosenCur = null
                         next = null
                     }
                     if (next == null || chosenCur == null) {
-                        exhausted = true
+                        if (System.currentTimeMillis() < deadlineMs) {
+                            exhausted = true
+                        }
                         break
                     }
                     scannedThisCall++
@@ -3947,14 +4030,9 @@ class ServerDatabase private constructor(context: Context) :
         val baseClauses = ArrayList<String>(6)
         val baseArgs = ArrayList<String>(24)
         baseClauses += enabledChannelWhere()
-        val sortedCats = categories.map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted().take(60)
-        if (!category.isNullOrBlank()) {
-            baseClauses += "c.category = ?"
-            baseArgs += category
-        } else if (sortedCats.isNotEmpty()) {
-            val ph = sortedCats.joinToString(",") { "?" }
-            baseClauses += "c.category IN ($ph)"
-            baseArgs.addAll(sortedCats)
+        val categoryList = when {
+            !category.isNullOrBlank() -> listOf(category)
+            else -> categories.map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted().take(60)
         }
         if (!country.isNullOrBlank()) {
             baseClauses += "c.country = ?"
@@ -3976,24 +4054,24 @@ class ServerDatabase private constructor(context: Context) :
             }
             baseClauses += "(${parts.joinToString(" OR ")})"
         }
-        val useNameOrder = sortByName && canStreamOrderFromIndex && orderSql.isNotBlank()
+        val useNameOrder = sortByName && canStreamOrderFromIndex && orderSql.isNotBlank() && categoryList.isEmpty()
         val movieWhere = (listOfNotNull(contentTypeClause("movie")) + baseClauses).joinToString(" AND ")
         val seriesWhere = (listOfNotNull(contentTypeClause("series")) + baseClauses).joinToString(" AND ")
         val sessionKey = buildString {
             append("merged|c=").append(country.orEmpty())
             append("|cat=").append(category.orEmpty())
-            append("|cats=").append(sortedCats.joinToString(","))
+            append("|cats=").append(categoryList.joinToString(","))
             append("|lc=").append(cleanLangCountries.joinToString(","))
             append("|lg=").append(cleanLangCats.joinToString(","))
-            append("|s=").append(if (useNameOrder) "name" else "num")
+            append("|s=").append(if (useNameOrder) "name" else if (categoryList.isNotEmpty()) "cat" else "num")
         }
         val session = getOrCreateVodPageSession(sessionKey) {
             VodPageSession(
                 generation = statsGeneration.get(),
                 sortByName = useNameOrder,
                 canStreamOrderFromIndex = useNameOrder,
-                movieCur = VodKeysetCursor(db, "SELECT c.* FROM channels c", movieWhere, baseArgs, useNameOrder),
-                seriesCur = VodKeysetCursor(db, "SELECT c.* FROM channels c", seriesWhere, baseArgs, useNameOrder),
+                movieCur = VodKeysetCursor(db, "SELECT c.* FROM channels c", movieWhere, baseArgs, useNameOrder, categoryList = categoryList),
+                seriesCur = VodKeysetCursor(db, "SELECT c.* FROM channels c", seriesWhere, baseArgs, useNameOrder, categoryList = categoryList),
             )
         }
         return session.fetchPage(offset = offset, limit = limit)
