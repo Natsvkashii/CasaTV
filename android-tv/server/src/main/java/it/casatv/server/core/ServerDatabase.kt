@@ -824,15 +824,6 @@ class ServerDatabase private constructor(context: Context) :
     fun ensurePerformanceIndexes() = synchronized(writeLock) {
         val t0 = System.currentTimeMillis()
         val db = writableDatabase
-        for (redundantIdx in listOf("idx_channels_country", "idx_channels_category", "idx_channels_language")) {
-            val tIdx = System.currentTimeMillis()
-            runCatching {
-                db.execSQL("DROP INDEX IF EXISTS $redundantIdx")
-                android.util.Log.i("CasaImport", "Dropped redundant index $redundantIdx in ${System.currentTimeMillis() - tIdx} ms")
-            }.onFailure {
-                android.util.Log.w("CasaImport", "Failed dropping $redundantIdx: ${it.message}")
-            }
-        }
         runCatching {
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_pc_playlist_position ON playlist_channels(playlist_id, position, channel_id)")
         }
@@ -6194,6 +6185,73 @@ class ServerDatabase private constructor(context: Context) :
             }
         }
         return count
+    }
+
+    fun skipCappedXtreamHostsInQueue(maxPerHost: Int): Int {
+        if (maxPerHost <= 0) return 0
+        val candidateHosts = ArrayList<String>()
+        readableDatabase.rawQuery(
+            """
+            SELECT DISTINCT LOWER(host)
+            FROM autonomous_link_queue
+            WHERE status IN ('pending', 'retry_wait')
+              AND host IS NOT NULL AND host != ''
+              AND LOWER(url) LIKE '%get.php%'
+            """.trimIndent(),
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                val h = c.getString(0).orEmpty().trim()
+                if (h.isNotEmpty()) candidateHosts.add(h)
+            }
+        }
+        if (candidateHosts.isEmpty()) return 0
+
+        val capped = ArrayList<Pair<String, Int>>()
+        for (h in candidateHosts) {
+            val active = countActiveOrImportingPlaylistsForHost(h)
+            if (active >= maxPerHost) {
+                capped.add(h to active)
+            }
+        }
+        if (capped.isEmpty()) return 0
+
+        val nowSec = System.currentTimeMillis() / 1000L
+        var totalUpdated = 0
+        synchronized(writeLock) {
+            val db = writableDatabase
+            db.beginTransaction()
+            try {
+                db.compileStatement(
+                    """
+                    UPDATE autonomous_link_queue
+                    SET status = 'duplicate',
+                        last_error = ?,
+                        next_attempt_at = 0,
+                        updated_at = ?
+                    WHERE status IN ('pending', 'retry_wait')
+                      AND LOWER(host) = ?
+                      AND LOWER(url) LIKE '%get.php%'
+                    """.trimIndent(),
+                ).use { st ->
+                    for ((host, activeCount) in capped) {
+                        val reason = "Host già coperto da $activeCount playlist attive ($host · max $maxPerHost mirror)".take(280)
+                        st.clearBindings()
+                        st.bindString(1, reason)
+                        st.bindLong(2, nowSec)
+                        st.bindString(3, host)
+                        totalUpdated += st.executeUpdateDelete()
+                    }
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        }
+        if (totalUpdated > 0) {
+            Log.i("CasaAutoSource", "Batch-skipped $totalUpdated redundant Xtream links across ${capped.size} already-covered hosts")
+        }
+        return totalUpdated
     }
 
     fun pickNextDueAutonomousLinks(

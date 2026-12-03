@@ -145,6 +145,8 @@ class AutonomousSourceManager private constructor(context: Context) {
 
     private suspend fun runWorkerTick() {
         if (isPlaybackBusy()) return
+        runCatching { db.skipCappedXtreamHostsInQueue(MAX_HEALTHY_PLAYLISTS_PER_XTREAM_HOST) }
+            .onFailure { Log.w(TAG, "skipCappedXtreamHostsInQueue failed: ${it.message}") }
         val importEngine = PlaylistImportEngine.get(app)
         if (importEngine.pendingQueueCount() >= MAX_IMPORT_BACKPRESSURE) return
 

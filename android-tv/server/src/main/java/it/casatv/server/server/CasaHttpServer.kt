@@ -4511,7 +4511,7 @@ class CasaHttpServer(
 
     companion object {
         /** TV app version this server is built for; shown by the update check. */
-        const val TV_LATEST_VERSION = BuildConfig.VERSION_NAME
+        const val TV_LATEST_VERSION = "26.12.010"
     }
 }
 
