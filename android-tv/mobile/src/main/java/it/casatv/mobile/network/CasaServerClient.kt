@@ -593,6 +593,27 @@ class CasaServerClient {
         }
     }
 
+    suspend fun sendDiagnosticEvents(
+        baseUrl: String,
+        eventsPayloadJson: String,
+        deviceId: String,
+        deviceName: String,
+        appVersion: String,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val cleanBase = baseUrl.trim().trimEnd('/')
+        if (cleanBase.isEmpty()) return@withContext false
+        runCatching {
+            val req = Request.Builder()
+                .url("$cleanBase/api/diagnostics/events")
+                .header("X-Device-Id", deviceId)
+                .header("X-Device-Name", deviceName)
+                .header("X-App-Version", appVersion)
+                .post(eventsPayloadJson.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            executeCall(req) { it.isSuccessful }
+        }.getOrDefault(false)
+    }
+
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }

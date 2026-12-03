@@ -50,6 +50,29 @@ object DiagnosticCodes {
     const val SRV_LOW_WARMUP_FAIL = "SRV_LOW_WARMUP_FAIL"
     const val SRV_SEG_404 = "SRV_SEG_404"
     const val SRV_WATCHDOG_RESTART = "SRV_WATCHDOG_RESTART"
+    const val SRV_SLOW_HTTP = "SRV_SLOW_HTTP"
+    const val SRV_HTTP_5XX = "SRV_HTTP_5XX"
+    const val SRV_LOCK_WAIT = "SRV_LOCK_WAIT"
+    const val CRASH_FATAL = "CRASH_FATAL"
+    const val SRV_METRICS_SNAP = "SRV_METRICS_SNAP"
+    const val SRV_DISK_LOW = "SRV_DISK_LOW"
+    const val SRV_WAL_LARGE = "SRV_WAL_LARGE"
+    const val SRV_REC_START = "SRV_REC_START"
+    const val SRV_REC_DONE = "SRV_REC_DONE"
+    const val SRV_REC_FAIL = "SRV_REC_FAIL"
+    const val SRV_REMUX_ERR = "SRV_REMUX_ERR"
+    const val PLAY_START_SLOW = "PLAY_START_SLOW"
+    const val PLAY_FAILOVER_EXHAUSTED = "PLAY_FAILOVER_EXHAUSTED"
+    const val TV_SUB_ERR = "TV_SUB_ERR"
+    const val MOB_PLAYBACK_ERR = "MOB_PLAYBACK_ERR"
+    const val MOB_BUF_SHORT = "MOB_BUF_SHORT"
+    const val MOB_BUF_TIMEOUT = "MOB_BUF_TIMEOUT"
+    const val WEB_JS_ERROR = "WEB_JS_ERROR"
+    const val WEB_PROMISE_ERR = "WEB_PROMISE_ERR"
+    const val WEB_API_SLOW = "WEB_API_SLOW"
+    const val WEB_API_ERR = "WEB_API_ERR"
+    const val WEB_PLAYER_ERR = "WEB_PLAYER_ERR"
+    const val WEB_PLAYER_STALL = "WEB_PLAYER_STALL"
 
     fun codeCatalog(): Map<String, Pair<String, String>> = linkedMapOf(
         TV_HTTP_404 to ("warn" to "Segmento o playlist HLS non trovato (HTTP 404/410)"),
@@ -87,6 +110,29 @@ object DiagnosticCodes {
         SRV_LOW_WARMUP_FAIL to ("warn" to "Warmup variante leggera video_low.m3u8 fallito"),
         SRV_SEG_404 to ("warn" to "Richiesta client a segmento/playlist relay restituita con HTTP 404"),
         SRV_WATCHDOG_RESTART to ("error" to "Riavvio automatico del server HTTP da Watchdog"),
+        SRV_SLOW_HTTP to ("warn" to "Richiesta HTTP lenta (>= 1.5s) sul server"),
+        SRV_HTTP_5XX to ("error" to "Errore HTTP 5xx o eccezione interna lato server"),
+        SRV_LOCK_WAIT to ("warn" to "Contesa prolungata su writeLock SQLite (>= 1s)"),
+        CRASH_FATAL to ("error" to "Crash non gestito dell'app recuperato al riavvio successivo"),
+        SRV_METRICS_SNAP to ("info" to "Snapshot periodico risorse (disco, DB, WAL, RAM, coda import)"),
+        SRV_DISK_LOW to ("error" to "Spazio libero su disco inferiore alla soglia di sicurezza (< 15 GB)"),
+        SRV_WAL_LARGE to ("warn" to "File SQLite -wal molto grande (> 1 GB)"),
+        SRV_REC_START to ("info" to "Avvio registrazione DVR sul server"),
+        SRV_REC_DONE to ("info" to "Registrazione DVR completata"),
+        SRV_REC_FAIL to ("error" to "Registrazione DVR fallita o interrotta"),
+        SRV_REMUX_ERR to ("error" to "Errore remux HLS VOD (MKV/AVI/MOV)"),
+        PLAY_START_SLOW to ("warn" to "Tempo di avvio riproduzione elevato (TTFF >= 4s)"),
+        PLAY_FAILOVER_EXHAUSTED to ("error" to "Tutte le sorgenti candidate esaurite in failover"),
+        TV_SUB_ERR to ("warn" to "Errore caricamento/rendering sottotitoli su TV"),
+        MOB_PLAYBACK_ERR to ("error" to "Errore riproduzione ExoPlayer su app Mobile"),
+        MOB_BUF_SHORT to ("warn" to "Pausa di buffering su app Mobile (>= 2.5s)"),
+        MOB_BUF_TIMEOUT to ("error" to "Buffering prolungato su app Mobile (>= 15s)"),
+        WEB_JS_ERROR to ("error" to "Errore JavaScript non gestito nella Web UI"),
+        WEB_PROMISE_ERR to ("error" to "Promise rifiutata non gestita nella Web UI"),
+        WEB_API_SLOW to ("warn" to "Chiamata API lenta (>= 3s) dalla Web UI"),
+        WEB_API_ERR to ("error" to "Errore HTTP 5xx o di rete su chiamata API Web UI"),
+        WEB_PLAYER_ERR to ("error" to "Errore player video/HLS nella Web UI"),
+        WEB_PLAYER_STALL to ("warn" to "Stallo/buffering prolungato player nella Web UI"),
     )
 }
 
@@ -153,6 +199,28 @@ data class DiagnosticDeviceStat(
     val lastTsMs: Long,
 )
 
+data class DiagnosticSlowEndpointStat(
+    val endpoint: String,
+    val count: Int,
+    val avgMs: Long,
+    val maxMs: Long,
+)
+
+data class DiagnosticHostStat(
+    val host: String,
+    val errorCount: Int,
+    val warnCount: Int,
+    val topCode: String,
+)
+
+data class DiagnosticMetricsPoint(
+    val tsMs: Long,
+    val diskFreeGb: Double,
+    val dbGb: Double,
+    val walMb: Double,
+    val rssMb: Double,
+)
+
 data class DiagnosticSummary(
     val retentionDays: Int,
     val totalCount: Int,
@@ -162,6 +230,9 @@ data class DiagnosticSummary(
     val topCodes: List<DiagnosticCodeStat>,
     val topChannels: List<DiagnosticChannelStat>,
     val byDevice: List<DiagnosticDeviceStat>,
+    val slowEndpoints: List<DiagnosticSlowEndpointStat> = emptyList(),
+    val unstableHosts: List<DiagnosticHostStat> = emptyList(),
+    val metricsHistory: List<DiagnosticMetricsPoint> = emptyList(),
 )
 
 class ServerDiagnosticLogger private constructor(context: Context) {

@@ -8,9 +8,33 @@ import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import coil.request.CachePolicy
 import okhttp3.OkHttpClient
+import org.json.JSONObject
+import java.io.File
 import java.util.concurrent.TimeUnit
 
 class CasaTvMobileApplication : Application(), ImageLoaderFactory {
+    override fun onCreate() {
+        super.onCreate()
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                val rt = Runtime.getRuntime()
+                val obj = JSONObject().apply {
+                    put("tsMs", System.currentTimeMillis())
+                    put("thread", thread.name)
+                    put("exception", throwable.javaClass.name)
+                    put("message", throwable.message.orEmpty().take(500))
+                    put("stackTrace", throwable.stackTraceToString().take(2500))
+                    put("heapUsedMb", (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024))
+                    put("heapMaxMb", rt.maxMemory() / (1024 * 1024))
+                    put("appVersion", BuildConfig.VERSION_NAME)
+                }
+                File(filesDir, "last_crash.json").writeText(obj.toString(), Charsets.UTF_8)
+            }
+            prev?.uncaughtException(thread, throwable)
+        }
+    }
+
     override fun newImageLoader(): ImageLoader =
         ImageLoader.Builder(this)
             .okHttpClient {

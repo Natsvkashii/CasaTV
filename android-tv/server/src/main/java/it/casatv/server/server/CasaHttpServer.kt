@@ -270,7 +270,9 @@ class CasaHttpServer(
     override fun serve(session: IHTTPSession): Response {
         if (session.method == Method.OPTIONS) return noContent()
         val path = session.uri.substringBefore('?').ifBlank { "/" }
-        return try {
+        val t0 = System.currentTimeMillis()
+        var thrownErr: String? = null
+        val resp = try {
             when {
                 path == "/healthz" -> health()
                 path == "/favicon.ico" -> serveStaticOrHtml(session, "favicon.svg")
@@ -279,8 +281,49 @@ class CasaHttpServer(
                 else -> serveStaticOrHtml(session, path)
             }
         } catch (error: Exception) {
+            thrownErr = error.message ?: error.javaClass.simpleName
             errorResponse(Response.Status.INTERNAL_ERROR, error.message ?: "Errore interno")
         }
+        val isStreamingOrUpload = path.startsWith("/api/relay/") ||
+            path.startsWith("/api/timeshift/") ||
+            path.startsWith("/api/vod/remux/") ||
+            path.startsWith("/api/vod/hls/") ||
+            path.startsWith("/api/playlists/upload") ||
+            path.endsWith("/download") ||
+            path.startsWith("/api/diagnostics/")
+        if (!isStreamingOrUpload && (path.startsWith("/api/") || path == "/healthz")) {
+            val elapsedMs = System.currentTimeMillis() - t0
+            val statusCode = resp.status?.requestStatus ?: 200
+            if (statusCode >= 500 || thrownErr != null) {
+                it.casatv.server.core.ServerDiagnosticLogger.get(context).log(
+                    code = it.casatv.server.core.DiagnosticCodes.SRV_HTTP_5XX,
+                    severity = "error",
+                    channelId = path,
+                    clientIp = session.remoteIpAddress ?: "",
+                    message = "Errore HTTP $statusCode su ${session.method.name} $path (${elapsedMs}ms)${thrownErr?.let { ": $it" } ?: ""}",
+                    details = mapOf("method" to session.method.name, "path" to path, "status" to statusCode, "elapsedMs" to elapsedMs, "error" to thrownErr.orEmpty()),
+                    throttleMs = 10_000L,
+                )
+            } else if (elapsedMs >= 1_500L) {
+                it.casatv.server.core.ServerDiagnosticLogger.get(context).log(
+                    code = it.casatv.server.core.DiagnosticCodes.SRV_SLOW_HTTP,
+                    severity = "warn",
+                    channelId = path,
+                    clientIp = session.remoteIpAddress ?: "",
+                    message = "Richiesta lenta ${session.method.name} $path: ${elapsedMs}ms (HTTP $statusCode)",
+                    details = mapOf(
+                        "method" to session.method.name,
+                        "path" to path,
+                        "status" to statusCode,
+                        "elapsedMs" to elapsedMs,
+                        "importActive" to it.casatv.server.core.PlaylistImportEngine.get(context).hasActiveImport(),
+                        "dedupeRunning" to it.casatv.server.core.AutonomousSourceManager.get(context).dedupeSnapshot().running,
+                    ),
+                    throttleMs = 15_000L,
+                )
+            }
+        }
+        return resp
     }
 
     private fun serveStaticOrHtml(session: IHTTPSession, rawPath: String): Response {
@@ -3366,7 +3409,19 @@ class CasaHttpServer(
                 ?: return errorResponse(Response.Status.BAD_REQUEST, "Nessuna sorgente VOD disponibile")
             if (file == "playlist.m3u8") {
                 val m3u8 = vodRemuxer.getPlaylist(id, resolvedUrl)
-                    ?: return errorResponse(Response.Status.BAD_REQUEST, "Impossibile preparare flusso HLS VOD")
+                if (m3u8 == null) {
+                    it.casatv.server.core.ServerDiagnosticLogger.get(context).log(
+                        code = it.casatv.server.core.DiagnosticCodes.SRV_REMUX_ERR,
+                        severity = "error",
+                        channelId = ch.id,
+                        channelName = ch.name,
+                        streamUrl = resolvedUrl,
+                        message = "Remux HLS VOD fallito su playlist.m3u8 per '${ch.name}'",
+                        details = mapOf("file" to file),
+                        throttleMs = 15_000L,
+                    )
+                    return errorResponse(Response.Status.BAD_REQUEST, "Impossibile preparare flusso HLS VOD")
+                }
                 val bytes = m3u8.toByteArray(Charsets.UTF_8)
                 return newFixedLengthResponse(Response.Status.OK, "application/vnd.apple.mpegurl", ByteArrayInputStream(bytes), bytes.size.toLong()).apply {
                     addHeader("Access-Control-Allow-Origin", "*")
@@ -3377,7 +3432,19 @@ class CasaHttpServer(
                 val segIdx = file.removePrefix("seg_").removeSuffix(".ts").toIntOrNull()
                     ?: return errorResponse(Response.Status.BAD_REQUEST, "Segmento non valido")
                 val bytes = vodRemuxer.getSegment(id, resolvedUrl, segIdx)
-                    ?: return errorResponse(Response.Status.NOT_FOUND, "Segmento non disponibile")
+                if (bytes == null) {
+                    it.casatv.server.core.ServerDiagnosticLogger.get(context).log(
+                        code = it.casatv.server.core.DiagnosticCodes.SRV_REMUX_ERR,
+                        severity = "error",
+                        channelId = ch.id,
+                        channelName = ch.name,
+                        streamUrl = resolvedUrl,
+                        message = "Segmento remux VOD #${segIdx} non disponibile per '${ch.name}'",
+                        details = mapOf("segIdx" to segIdx),
+                        throttleMs = 15_000L,
+                    )
+                    return errorResponse(Response.Status.NOT_FOUND, "Segmento non disponibile")
+                }
                 return newFixedLengthResponse(Response.Status.OK, "video/mp2t", ByteArrayInputStream(bytes), bytes.size.toLong()).apply {
                     addHeader("Access-Control-Allow-Origin", "*")
                     addHeader("Cache-Control", "private, max-age=120")
@@ -3949,6 +4016,38 @@ class CasaHttpServer(
                         })
                     }
                 }
+                putJsonArray("slowEndpoints") {
+                    summary.slowEndpoints.forEach { s ->
+                        add(buildJsonObject {
+                            put("endpoint", s.endpoint)
+                            put("count", s.count)
+                            put("avgMs", s.avgMs)
+                            put("maxMs", s.maxMs)
+                        })
+                    }
+                }
+                putJsonArray("unstableHosts") {
+                    summary.unstableHosts.forEach { h ->
+                        add(buildJsonObject {
+                            put("host", h.host)
+                            put("errorCount", h.errorCount)
+                            put("warnCount", h.warnCount)
+                            put("topCode", h.topCode)
+                        })
+                    }
+                }
+                putJsonArray("metricsHistory") {
+                    summary.metricsHistory.forEach { m ->
+                        add(buildJsonObject {
+                            put("tsMs", m.tsMs)
+                            put("tsIso", Instant.ofEpochMilli(m.tsMs).toString())
+                            put("diskFreeGb", m.diskFreeGb)
+                            put("dbGb", m.dbGb)
+                            put("walMb", m.walMb)
+                            put("rssMb", m.rssMb)
+                        })
+                    }
+                }
             })
         }
         if (sub == "codes" && session.method == Method.GET) {
@@ -4511,7 +4610,7 @@ class CasaHttpServer(
 
     companion object {
         /** TV app version this server is built for; shown by the update check. */
-        const val TV_LATEST_VERSION = "26.12.010"
+        const val TV_LATEST_VERSION = BuildConfig.VERSION_NAME
     }
 }
 

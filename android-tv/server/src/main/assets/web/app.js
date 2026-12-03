@@ -434,6 +434,7 @@ const state = {
   relayTunedChannelId: null,
   playerActiveUrl: '',
   diagLogs: [],
+  diagSummary: null,
   diagLogsLoaded: false,
   diagLogsLoading: false,
   diagLogsSeverity: '',
@@ -559,6 +560,82 @@ function asciiHeader(val) {
     .slice(0, 120);
 }
 
+const _webDiagQueue = [];
+const _webDiagThrottles = new Map();
+let _webDiagFlushTimer = null;
+
+function flushWebDiagQueue() {
+  _webDiagFlushTimer = null;
+  if (!_webDiagQueue.length) return;
+  const batch = _webDiagQueue.splice(0, 25);
+  const base = state.serverUrl && state.serverUrl !== window.location.origin ? state.serverUrl : '';
+  fetch(`${base}/api/diagnostics/events`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ events: batch }),
+  }).catch(() => {});
+  if (_webDiagQueue.length) {
+    _webDiagFlushTimer = setTimeout(flushWebDiagQueue, 2000);
+  }
+}
+
+function reportWebDiag(code, severity = 'warn', message = '', details = {}, extra = {}) {
+  try {
+    if (state.localOverrideChannels) return;
+    const now = Date.now();
+    const chId = extra.channelId ?? state.playerChannel?.id ?? '';
+    const tKey = `${code}|${chId}`;
+    const prev = _webDiagThrottles.get(tKey) || 0;
+    const throttleMs = extra.throttleMs ?? 10000;
+    if (throttleMs > 0 && now - prev < throttleMs) return;
+    _webDiagThrottles.set(tKey, now);
+    if (_webDiagThrottles.size > 200) _webDiagThrottles.clear();
+
+    const ch = state.playerChannel;
+    if (_webDiagQueue.length >= 60) _webDiagQueue.shift();
+    _webDiagQueue.push({
+      tsMs: now,
+      source: 'web',
+      severity,
+      code,
+      deviceId: state.deviceId,
+      deviceName: `${detectBrowserName()} (${deviceLabel()})`,
+      appVersion: WEB_APP_VERSION,
+      channelId: String(chId || ''),
+      channelName: String(extra.channelName ?? ch?.name ?? ''),
+      playbackMode: extra.playbackMode ?? (state.relayPlaylistUrl ? 'relay' : (ch?.isVod ? 'vod' : (ch ? 'direct' : ''))),
+      streamUrl: String(extra.streamUrl ?? state.playerActiveUrl ?? ch?.streamUrl ?? ''),
+      message: String(message || '').slice(0, 400),
+      details,
+    });
+    if (severity === 'error') {
+      clearTimeout(_webDiagFlushTimer);
+      _webDiagFlushTimer = setTimeout(flushWebDiagQueue, 600);
+    } else if (!_webDiagFlushTimer) {
+      _webDiagFlushTimer = setTimeout(flushWebDiagQueue, 4000);
+    }
+  } catch (_) {}
+}
+
+window.addEventListener('error', (ev) => {
+  const msg = ev?.message || ev?.error?.message || 'Errore JS';
+  reportWebDiag('WEB_JS_ERROR', 'error', msg, {
+    filename: String(ev?.filename || '').slice(-120),
+    lineno: ev?.lineno || 0,
+    colno: ev?.colno || 0,
+    stack: String(ev?.error?.stack || '').slice(0, 900),
+  }, { channelId: 'web_ui' });
+});
+
+window.addEventListener('unhandledrejection', (ev) => {
+  const reason = ev?.reason;
+  const msg = reason?.message || String(reason || 'Promise rejection');
+  if (/AbortError/i.test(msg)) return;
+  reportWebDiag('WEB_PROMISE_ERR', 'error', msg, {
+    stack: String(reason?.stack || '').slice(0, 900),
+  }, { channelId: 'web_ui' });
+});
+
 async function api(path, opts = {}) {
   const headers = {
     Accept: 'application/json',
@@ -583,7 +660,37 @@ async function api(path, opts = {}) {
   }
   const base = state.serverUrl && state.serverUrl !== window.location.origin ? state.serverUrl : '';
   const url = path.startsWith('http') ? path : `${base}${path}`;
-  const res = await fetch(url, { ...opts, body, headers });
+  const isDiagPath = String(path || '').startsWith('/api/diagnostics');
+  const cleanEndpoint = String(path || '').split('?')[0];
+  const t0 = performance.now();
+  let res;
+  try {
+    res = await fetch(url, { ...opts, body, headers });
+  } catch (netErr) {
+    const elapsedMs = Math.round(performance.now() - t0);
+    if (!isDiagPath && netErr?.name !== 'AbortError') {
+      reportWebDiag('WEB_API_ERR', 'error', `Errore rete API ${cleanEndpoint}: ${netErr?.message || netErr}`, {
+        endpoint: cleanEndpoint,
+        elapsedMs,
+        error: String(netErr?.message || netErr),
+      }, { channelId: cleanEndpoint });
+    }
+    throw netErr;
+  }
+  const elapsedMs = Math.round(performance.now() - t0);
+  if (!isDiagPath && res.status >= 500) {
+    reportWebDiag('WEB_API_ERR', 'error', `Errore API HTTP ${res.status} su ${cleanEndpoint}`, {
+      endpoint: cleanEndpoint,
+      status: res.status,
+      elapsedMs,
+    }, { channelId: cleanEndpoint });
+  } else if (!isDiagPath && elapsedMs >= 3000) {
+    reportWebDiag('WEB_API_SLOW', 'warn', `API lenta ${cleanEndpoint}: ${elapsedMs}ms`, {
+      endpoint: cleanEndpoint,
+      status: res.status,
+      elapsedMs,
+    }, { channelId: cleanEndpoint, throttleMs: 15000 });
+  }
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
     try {
@@ -5573,6 +5680,13 @@ function tunePlayerChannel(ch, { isMix = state.playerIsMix, skipMarkPlayed = isM
 
   const onReady = () => {
     if (!state.playerOpen || state.tuneSeq !== seq) return;
+    if (state._tuneStartedAtMs > 0 && state._ttffLoggedSeq !== seq) {
+      state._ttffLoggedSeq = seq;
+      const ttffMs = Date.now() - state._tuneStartedAtMs;
+      if (ttffMs >= 4000) {
+        reportWebDiag('PLAY_START_SLOW', 'warn', `Avvio riproduzione Web lento (${ttffMs}ms)`, { ttffMs, isVod: Boolean(vodMode) }, { throttleMs: 10000 });
+      }
+    }
     if (state._webBufStartMs > 0 && state._webBufSeq === seq) {
       const durMs = Date.now() - state._webBufStartMs;
       state._webBufStartMs = 0;
@@ -5801,10 +5915,12 @@ function tunePlayerChannel(ch, { isMix = state.playerIsMix, skipMarkPlayed = isM
       return;
     }
     state.playerActiveUrl = streamUrl;
+    state._tuneStartedAtMs = Date.now();
     clearTimeout(state.playerTuneFailTimer);
     state.playerTuneFailTimer = setTimeout(() => {
       if (!state.playerOpen || state.tuneSeq !== seq) return;
       if (!state.hasPlayedCurrentChannel && errBox.hidden && !state.reconnectActive) {
+        reportWebDiag('WEB_PLAYER_STALL', 'warn', 'Timeout sintonizzazione player Web (15s)', { elapsedMs: 15000, isVod: Boolean(vodMode) });
         scheduleWebReconnect('tune_timeout');
       }
     }, 15000);
@@ -5954,6 +6070,12 @@ function tunePlayerChannel(ch, { isMix = state.playerIsMix, skipMarkPlayed = isM
         } else {
           hls.destroy();
           state.hls = null;
+          reportWebDiag('WEB_PLAYER_ERR', 'error', `Errore HLS fatale: ${data.details || data.type || 'hls_error'}`, {
+            hlsType: String(data?.type || ''),
+            hlsDetails: det,
+            httpStatus: httpSt,
+            isVod: Boolean(vodMode),
+          });
           scheduleWebReconnect(data.details || data.type || 'hls_error');
         }
       });
@@ -6016,6 +6138,7 @@ function tunePlayerChannel(ch, { isMix = state.playerIsMix, skipMarkPlayed = isM
             attachStream(hlsFallbackUrl, { keepFrame });
             return;
           }
+          reportWebDiag('WEB_PLAYER_ERR', 'error', `MediaError VOD code=4 (non supportato / remux fallito)`, { mediaErrorCode: code, isVod: true });
           loading.hidden = true;
           onFail(
             t(
@@ -6025,6 +6148,7 @@ function tunePlayerChannel(ch, { isMix = state.playerIsMix, skipMarkPlayed = isM
           );
           return;
         }
+        reportWebDiag('WEB_PLAYER_ERR', 'error', `Errore <video> HTML5 (code=${code ?? 'unknown'})`, { mediaErrorCode: code ?? -1, isVod: Boolean(vodMode) });
         scheduleWebReconnect('media_error');
       };
       safePlayVideo();
@@ -8570,9 +8694,19 @@ async function loadDiagnosticLogs() {
     });
     if (state.diagLogsSeverity) qs.set('severity', state.diagLogsSeverity);
     if (state.diagLogsSource) qs.set('source', state.diagLogsSource);
-    const data = await api(`/api/diagnostics/logs?${qs.toString()}`);
-    state.diagLogs = Array.isArray(data?.logs) ? data.logs : [];
-    state.diagLogsLoaded = true;
+    const [logsRes, sumRes] = await Promise.allSettled([
+      api(`/api/diagnostics/logs?${qs.toString()}`),
+      api(`/api/diagnostics/summary?hours=${encodeURIComponent(String(state.diagLogsHours || 24))}`),
+    ]);
+    if (logsRes.status === 'fulfilled') {
+      state.diagLogs = Array.isArray(logsRes.value?.logs) ? logsRes.value.logs : [];
+      state.diagLogsLoaded = true;
+    } else {
+      throw logsRes.reason;
+    }
+    if (sumRes.status === 'fulfilled' && sumRes.value?.ok) {
+      state.diagSummary = sumRes.value;
+    }
   } catch (err) {
     state.diagLogsError = err?.message || String(err);
   } finally {
@@ -8645,12 +8779,50 @@ function renderSettingsLogs(detail) {
             })
             .join('');
 
+  const sum = state.diagSummary;
+  const topCodesList = Array.isArray(sum?.topCodes) ? sum.topCodes.slice(0, 5) : [];
+  const slowList = Array.isArray(sum?.slowEndpoints) ? sum.slowEndpoints.slice(0, 5) : [];
+  const hostList = Array.isArray(sum?.unstableHosts) ? sum.unstableHosts.slice(0, 5) : [];
+  const metricsPts = Array.isArray(sum?.metricsHistory) ? sum.metricsHistory.slice(-4).reverse() : [];
+  const summaryCardsHtml = sum
+    ? `
+      <div class="diag-top-grid">
+        <div class="diag-top-card">
+          <h4>${t('Top Codici', 'Top Codes')}</h4>
+          ${topCodesList.length
+            ? topCodesList.map((c) => `<div class="diag-top-row"><span class="diag-top-key">${esc(c.code)}</span><strong>${fmtNum(c.count)}</strong></div>`).join('')
+            : `<p class="diag-top-empty">${t('Nessun evento', 'No events')}</p>`}
+        </div>
+        <div class="diag-top-card">
+          <h4>${t('Endpoint più lenti', 'Slowest Endpoints')}</h4>
+          ${slowList.length
+            ? slowList.map((s) => `<div class="diag-top-row"><span class="diag-top-key">${esc(s.endpoint)}</span><strong>${fmtNum(s.maxMs)} ms</strong></div>`).join('')
+            : `<p class="diag-top-empty">${t('Nessuna lentezza rilevata', 'No slow endpoints')}</p>`}
+        </div>
+        <div class="diag-top-card">
+          <h4>${t('Host più instabili', 'Unstable Hosts')}</h4>
+          ${hostList.length
+            ? hostList.map((h) => `<div class="diag-top-row"><span class="diag-top-key">${esc(h.host)}</span><strong>${fmtNum(h.errorCount)}E / ${fmtNum(h.warnCount)}W</strong></div>`).join('')
+            : `<p class="diag-top-empty">${t('Nessun errore host', 'No host errors')}</p>`}
+        </div>
+        <div class="diag-top-card">
+          <h4>${t('Andamento Disco & DB', 'Disk & DB Trend')}</h4>
+          ${metricsPts.length
+            ? metricsPts.map((m) => `<div class="diag-top-row"><span class="diag-top-key">${esc((m.tsIso || '').slice(11, 16))} · DB ${Number(m.dbGb || 0).toFixed(1)}G · WAL ${Math.round(Number(m.walMb || 0))}M</span><strong>${Number(m.diskFreeGb || 0).toFixed(1)}G lib.</strong></div>`).join('')
+            : `<p class="diag-top-empty">${t('In attesa primo snapshot (30m)', 'Waiting first snapshot (30m)')}</p>`}
+        </div>
+      </div>
+    `
+    : '';
+
   detail.innerHTML = `
     <section class="settings-card">
       <div class="settings-card-head">
         <h3>${t('Gestione Log & Errori', 'Log & Error Manager', 'Gestión de Registros y Errores')}</h3>
-        <p>${t('Monitora gli errori di importazione, Live Relay e riproduzione su Server, TV e Mobile.', 'Monitor import, Live Relay, and playback errors across Server, TV, and Mobile.')}</p>
+        <p>${t('Monitora gli errori di importazione, Live Relay, Web, TV e Mobile.', 'Monitor import, Live Relay, Web, TV, and Mobile errors.')}</p>
       </div>
+
+      ${summaryCardsHtml}
 
       <div class="diag-log-stats">
         <span class="diag-stat-pill">${t('Totale', 'Total')}: <strong>${fmtNum(totalCount)}</strong></span>
@@ -8669,6 +8841,7 @@ function renderSettingsLogs(detail) {
         <select class="casa-input diag-log-select" id="diag-log-source" aria-label="${t('Origine', 'Source')}">
           <option value="" ${!state.diagLogsSource ? 'selected' : ''}>${t('Tutte le origini', 'All sources')}</option>
           <option value="server" ${state.diagLogsSource === 'server' ? 'selected' : ''}>Server</option>
+          <option value="web" ${state.diagLogsSource === 'web' ? 'selected' : ''}>Web UI</option>
           <option value="tv" ${state.diagLogsSource === 'tv' ? 'selected' : ''}>TV</option>
           <option value="mobile" ${state.diagLogsSource === 'mobile' ? 'selected' : ''}>Mobile</option>
         </select>

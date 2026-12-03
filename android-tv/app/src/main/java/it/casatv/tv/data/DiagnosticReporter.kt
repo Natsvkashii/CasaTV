@@ -48,6 +48,10 @@ object TvDiagnosticCodes {
     const val TV_RECONNECT_EXHAUSTED = "TV_RECONNECT_EXHAUSTED"
     const val TV_RELAY_FALLBACK = "TV_RELAY_FALLBACK"
     const val TV_LOAD_ERROR = "TV_LOAD_ERROR"
+    const val CRASH_FATAL = "CRASH_FATAL"
+    const val PLAY_START_SLOW = "PLAY_START_SLOW"
+    const val PLAY_FAILOVER_EXHAUSTED = "PLAY_FAILOVER_EXHAUSTED"
+    const val TV_SUB_ERR = "TV_SUB_ERR"
 }
 
 data class NetworkSnapshot(
@@ -72,6 +76,42 @@ class DiagnosticReporter(
     private val throttles = ConcurrentHashMap<String, Long>()
     private val flushMutex = Mutex()
     private var flushJob: Job? = null
+    @Volatile
+    private var crashChecked = false
+
+    init {
+        scope.launch {
+            delay(3_000L)
+            reportPendingCrashIfAny()
+        }
+    }
+
+    private fun reportPendingCrashIfAny() {
+        if (crashChecked) return
+        crashChecked = true
+        val f = java.io.File(appContext.filesDir, "last_crash.json")
+        if (!f.exists()) return
+        val raw = runCatching { f.readText(Charsets.UTF_8) }.getOrNull().orEmpty()
+        runCatching { f.delete() }
+        if (raw.isBlank()) return
+        val obj = runCatching { org.json.JSONObject(raw) }.getOrNull() ?: return
+        val ex = obj.optString("exception", "Crash")
+        val msg = obj.optString("message", "")
+        report(
+            code = TvDiagnosticCodes.CRASH_FATAL,
+            severity = "error",
+            message = "Crash TV recuperato al riavvio: $ex${if (msg.isNotBlank()) " ($msg)" else ""}",
+            details = mapOf(
+                "thread" to obj.optString("thread"),
+                "exception" to ex,
+                "message" to msg,
+                "stackTrace" to obj.optString("stackTrace"),
+                "heapUsedMb" to obj.optLong("heapUsedMb", 0L),
+                "heapMaxMb" to obj.optLong("heapMaxMb", 0L),
+                "crashedVersion" to obj.optString("appVersion"),
+            ),
+        )
+    }
 
     fun close() {
         scope.cancel()

@@ -74,6 +74,8 @@ class ServerService : Service() {
     private var lastAlarmWatchdogAtMs = 0L
     @Volatile
     private var lastDiagPruneAtMs = 0L
+    @Volatile
+    private var lastMetricsSnapAtMs = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -188,6 +190,7 @@ class ServerService : Service() {
                 val pruned = runCatching { ServerDatabase.get(this@ServerService).pruneOldDiagnosticLogs() }.getOrDefault(0)
                 lastDiagPruneAtMs = System.currentTimeMillis()
                 if (pruned > 0) Log.i("CasaTV", "Diagnostica: eliminati $pruned log piu vecchi di 14 giorni")
+                runCatching { reportPendingServerCrash() }
             }
             updateNotification()
             scheduleAlarmWatchdog()
@@ -293,6 +296,14 @@ class ServerService : Service() {
                         lastAlarmWatchdogAtMs = nowMs
                         scheduleAlarmWatchdog()
                     }
+                    if (isResponding && (lastMetricsSnapAtMs == 0L || nowMs - lastMetricsSnapAtMs >= METRICS_SNAP_INTERVAL_MS)) {
+                        if (lastMetricsSnapAtMs > 0L || nowMs - lastDiagPruneAtMs >= 60_000L) {
+                            lastMetricsSnapAtMs = nowMs
+                            serviceScope.launch(Dispatchers.IO) {
+                                runCatching { emitResourceMetricsSnapshot() }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -317,6 +328,96 @@ class ServerService : Service() {
                     if (pruned > 0) Log.i("CasaTV", "Diagnostica: eliminati $pruned log piu vecchi di 14 giorni")
                 }
             }
+        }
+    }
+
+    private fun reportPendingServerCrash() {
+        val f = java.io.File(filesDir, "last_crash.json")
+        if (!f.exists()) return
+        val raw = runCatching { f.readText(Charsets.UTF_8) }.getOrNull().orEmpty()
+        runCatching { f.delete() }
+        if (raw.isBlank()) return
+        val obj = runCatching { org.json.JSONObject(raw) }.getOrNull() ?: return
+        val ex = obj.optString("exception", "Crash")
+        val msg = obj.optString("message", "")
+        it.casatv.server.core.ServerDiagnosticLogger.get(this).log(
+            code = it.casatv.server.core.DiagnosticCodes.CRASH_FATAL,
+            severity = "error",
+            message = "Crash Server recuperato al riavvio: $ex${if (msg.isNotBlank()) " ($msg)" else ""}",
+            details = mapOf(
+                "thread" to obj.optString("thread"),
+                "exception" to ex,
+                "message" to msg,
+                "stackTrace" to obj.optString("stackTrace"),
+                "heapUsedMb" to obj.optLong("heapUsedMb", 0L),
+                "heapMaxMb" to obj.optLong("heapMaxMb", 0L),
+                "crashedVersion" to obj.optString("appVersion"),
+            ),
+        )
+    }
+
+    private fun emitResourceMetricsSnapshot() {
+        val db = ServerDatabase.get(this)
+        val diag = it.casatv.server.core.ServerDiagnosticLogger.get(this)
+        val st = db.storageBreakdown(this)
+        val dbBytes = st["dbBytes"] ?: 0L
+        val walBytes = st["walBytes"] ?: 0L
+        val importsBytes = st["importsBytes"] ?: 0L
+        val statFs = android.os.StatFs(filesDir.absolutePath)
+        val totalDisk = statFs.totalBytes
+        val freeDisk = statFs.availableBytes
+        val diskUsedPct = if (totalDisk > 0L) Math.round(((totalDisk - freeDisk).toDouble() / totalDisk.toDouble()) * 1000.0) / 10.0 else 0.0
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+        val mi = android.app.ActivityManager.MemoryInfo()
+        am?.getMemoryInfo(mi)
+        val ramUsedPct = if (mi.totalMem > 0L) Math.round(((mi.totalMem - mi.availMem).toDouble() / mi.totalMem.toDouble()) * 1000.0) / 10.0 else 0.0
+        val pssKb = android.os.Debug.getPss()
+        val rssMb = Math.round((pssKb / 1024.0) * 10.0) / 10.0
+        val dbGb = Math.round((dbBytes / (1024.0 * 1024.0 * 1024.0)) * 100.0) / 100.0
+        val walMb = Math.round((walBytes / (1024.0 * 1024.0)) * 10.0) / 10.0
+        val diskFreeGb = Math.round((freeDisk / (1024.0 * 1024.0 * 1024.0)) * 100.0) / 100.0
+        val importsMb = Math.round((importsBytes / (1024.0 * 1024.0)) * 10.0) / 10.0
+
+        val imp = it.casatv.server.core.PlaylistImportEngine.get(this).statusSnapshot()
+        val qStats = db.autonomousQueueStats()
+        val msg = "Snapshot risorse: libero ${diskFreeGb} GB | DB ${dbGb} GB | WAL ${walMb} MB | RSS ${rssMb} MB | coda ${qStats.pending} pending, ${qStats.imported} ok, ${qStats.duplicate} dup"
+        diag.log(
+            code = it.casatv.server.core.DiagnosticCodes.SRV_METRICS_SNAP,
+            severity = "info",
+            message = msg,
+            details = mapOf(
+                "dbGb" to dbGb,
+                "walMb" to walMb,
+                "diskFreeGb" to diskFreeGb,
+                "diskUsedPct" to diskUsedPct,
+                "ramUsedPct" to ramUsedPct,
+                "rssMb" to rssMb,
+                "importsMb" to importsMb,
+                "importActive" to (imp.activeJob != null),
+                "importPct" to (imp.activeJob?.percent ?: 0),
+                "importChannels" to (imp.activeJob?.channelsImported ?: 0),
+                "queuePending" to qStats.pending,
+                "queueDuplicate" to qStats.duplicate,
+                "queueImported" to qStats.imported,
+            ),
+        )
+        if (freeDisk > 0L && freeDisk < 15L * 1024L * 1024L * 1024L) {
+            diag.log(
+                code = it.casatv.server.core.DiagnosticCodes.SRV_DISK_LOW,
+                severity = "error",
+                message = "Attenzione: spazio libero su disco sceso a ${diskFreeGb} GB (< 15 GB)",
+                details = mapOf("diskFreeGb" to diskFreeGb, "diskUsedPct" to diskUsedPct),
+                throttleMs = 3_600_000L,
+            )
+        }
+        if (walBytes > 1024L * 1024L * 1024L) {
+            diag.log(
+                code = it.casatv.server.core.DiagnosticCodes.SRV_WAL_LARGE,
+                severity = "warn",
+                message = "File SQLite -wal elevato (${walMb} MB > 1 GB)",
+                details = mapOf("walMb" to walMb),
+                throttleMs = 3_600_000L,
+            )
         }
     }
 
@@ -690,6 +791,7 @@ class ServerService : Service() {
         private const val ALARM_WATCHDOG_TIMEOUT_MS = 8 * 60 * 1000L
         private const val PLAYLIST_REFRESH_INTERVAL_SECONDS = 6 * 3600L
         private const val DIAGNOSTIC_PRUNE_INTERVAL_MS = 6L * 60L * 60L * 1000L
+        private const val METRICS_SNAP_INTERVAL_MS = 30L * 60L * 1000L
 
         fun start(context: Context) {
             val intent = Intent(context, ServerService::class.java).setAction(ACTION_START)

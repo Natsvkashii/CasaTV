@@ -11,6 +11,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import it.casatv.mobile.core.LocalDatabase
 import it.casatv.mobile.core.M3uParser
+import it.casatv.mobile.core.MobileDiagnosticReporter
 import it.casatv.mobile.core.PlaylistRepository
 import it.casatv.mobile.data.ConnectionMode
 import it.casatv.mobile.data.CountryFacet
@@ -505,6 +506,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
                     startupPreloadReady = true,
                 )
             }
+            MobileDiagnosticReporter.get(getApplication()).configure(baseUrl)
             rebuildChannelList()
             if (_state.value.vodMode) {
                 loadVodCatalog(reset = true)
@@ -525,6 +527,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun disconnectServerSilently() {
         serverChannelsCache = emptyList()
+        MobileDiagnosticReporter.get(getApplication()).configure(null)
         _state.update {
             it.copy(
                 connectionMode = ConnectionMode.LOCAL_ONLY,

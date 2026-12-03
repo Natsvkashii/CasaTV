@@ -297,6 +297,8 @@ fun PlayerScreen(vm: MainViewModel) {
     val isServerDisconnected by vm.isServerDisconnected.collectAsStateWithLifecycle()
     var autonomousDirectMode by remember { mutableStateOf(false) }
     var firstVideoFrameRendered by remember { mutableStateOf(false) }
+    var tuneStartedAtMs by remember { mutableLongStateOf(0L) }
+    var ttffReportedForTune by remember { mutableStateOf(false) }
     var audioSkipCount by remember { mutableIntStateOf(0) }
     var clockTick by remember { mutableIntStateOf(0) }
     var syncState by remember { mutableStateOf<SyncStateResponse?>(null) }
@@ -977,6 +979,12 @@ fun PlayerScreen(vm: MainViewModel) {
                             message = "Tutte le sorgenti non raggiungibili in Mix ($reason)",
                             extraDetails = mapOf("reason" to reason),
                         )
+                        reportChannelDiag(
+                            code = TvDiagnosticCodes.PLAY_FAILOVER_EXHAUSTED,
+                            severity = "error",
+                            message = "Failover Mix esaurito ($reason)",
+                            extraDetails = mapOf("reason" to reason, "mode" to "mix"),
+                        )
                         buffering = false
                         reconnecting = false
                         errorMessage = strings.t(
@@ -1121,6 +1129,14 @@ fun PlayerScreen(vm: MainViewModel) {
                     message = "Riconnessione fallita dopo tutti i tentativi ($reason)",
                     extraDetails = mapOf("reason" to reason, "bgRetryCycles" to bgRetryCycle),
                 )
+                if (latestSession.sources.size > 1) {
+                    reportChannelDiag(
+                        code = TvDiagnosticCodes.PLAY_FAILOVER_EXHAUSTED,
+                        severity = "error",
+                        message = "Failover esaurito su ${latestSession.sources.size} sorgenti ($reason)",
+                        extraDetails = mapOf("totalSources" to latestSession.sources.size, "reason" to reason),
+                    )
+                }
                 errorMessage = strings.t(
                     "Flusso non raggiungibile al momento. Premi OK per riprovare.",
                     "Stream unreachable right now. Press OK to retry.",
@@ -1209,19 +1225,34 @@ fun PlayerScreen(vm: MainViewModel) {
                 val httpStatus = (error as? HttpDataSource.InvalidResponseCodeException)?.responseCode
                 diagState.lastHttpStatus = httpStatus ?: 0
                 diagState.lastLoadErrorMsg = (error.message ?: error.javaClass.simpleName).take(160)
-                reportChannelDiag(
-                    code = TvDiagnosticCodes.TV_LOAD_ERROR,
-                    severity = "warn",
-                    message = "Errore caricamento segmento/playlist: ${error.message ?: error.javaClass.simpleName}",
-                    extraDetails = mapOf(
-                        "httpStatusCode" to httpStatus,
-                        "errorType" to error.javaClass.simpleName,
-                        "wasCanceled" to wasCanceled,
-                        "dataType" to mediaLoadData.dataType,
-                        "uri" to loadEventInfo.uri.toString().take(240),
-                    ),
-                    throttleMs = 10_000L,
-                )
+                val uriStr = loadEventInfo.uri.toString()
+                if (mediaLoadData.trackType == C.TRACK_TYPE_TEXT ||
+                    uriStr.contains(".srt", true) ||
+                    uriStr.contains(".vtt", true) ||
+                    uriStr.contains(".ass", true)
+                ) {
+                    reportChannelDiag(
+                        code = TvDiagnosticCodes.TV_SUB_ERR,
+                        severity = "warn",
+                        message = "Errore caricamento sottotitoli: ${error.message ?: error.javaClass.simpleName}",
+                        extraDetails = mapOf("httpStatusCode" to httpStatus, "uri" to uriStr.take(240)),
+                        throttleMs = 15_000L,
+                    )
+                } else {
+                    reportChannelDiag(
+                        code = TvDiagnosticCodes.TV_LOAD_ERROR,
+                        severity = "warn",
+                        message = "Errore caricamento segmento/playlist: ${error.message ?: error.javaClass.simpleName}",
+                        extraDetails = mapOf(
+                            "httpStatusCode" to httpStatus,
+                            "errorType" to error.javaClass.simpleName,
+                            "wasCanceled" to wasCanceled,
+                            "dataType" to mediaLoadData.dataType,
+                            "uri" to uriStr.take(240),
+                        ),
+                        throttleMs = 10_000L,
+                    )
+                }
             }
 
             override fun onDroppedVideoFrames(
@@ -1492,6 +1523,19 @@ fun PlayerScreen(vm: MainViewModel) {
             override fun onRenderedFirstFrame() {
                 firstVideoFrameRendered = true
                 audioSkipCount = 0
+                if (!ttffReportedForTune && tuneStartedAtMs > 0L) {
+                    ttffReportedForTune = true
+                    val ttffMs = System.currentTimeMillis() - tuneStartedAtMs
+                    if (ttffMs >= 4_000L) {
+                        reportChannelDiag(
+                            code = TvDiagnosticCodes.PLAY_START_SLOW,
+                            severity = "warn",
+                            message = "Avvio riproduzione lento (${ttffMs}ms)",
+                            extraDetails = mapOf("ttffMs" to ttffMs, "isVod" to latestChannel.isVodContent),
+                            throttleMs = 10_000L,
+                        )
+                    }
+                }
             }
         }
         player.addAnalyticsListener(analyticsListener)
@@ -1968,6 +2012,8 @@ fun PlayerScreen(vm: MainViewModel) {
         resetTimeshiftState(deleteFromServerIfNeeded = true)
         hasPlayedCurrentChannel = false
         firstVideoFrameRendered = false
+        tuneStartedAtMs = System.currentTimeMillis()
+        ttffReportedForTune = false
         tracksState = Tracks.EMPTY
         videoSizeState = VideoSize.UNKNOWN
         reconnectAttempt = 0

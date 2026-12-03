@@ -24,7 +24,26 @@ import java.util.concurrent.atomic.AtomicLong
 class ServerDatabase private constructor(context: Context) :
     SQLiteOpenHelper(context.applicationContext, DB_NAME, null, DB_VERSION) {
 
+    private val appContext = context.applicationContext
     private val writeLock = Any()
+
+    private inline fun <T> timedWriteLock(op: String, block: () -> T): T {
+        val t0 = System.currentTimeMillis()
+        return synchronized(writeLock) {
+            val waitMs = System.currentTimeMillis() - t0
+            if (waitMs >= 1_000L && op != "insertDiagnosticLogs") {
+                ServerDiagnosticLogger.get(appContext).log(
+                    code = DiagnosticCodes.SRV_LOCK_WAIT,
+                    severity = "warn",
+                    channelId = op,
+                    message = "Attesa writeLock ($op): ${waitMs}ms",
+                    details = mapOf("op" to op, "waitMs" to waitMs),
+                    throttleMs = 30_000L,
+                )
+            }
+            block()
+        }
+    }
 
     private data class CatalogStatsCache(
         val channelCount: Int, // Unique Live TV channels
@@ -3349,7 +3368,7 @@ class ServerDatabase private constructor(context: Context) :
             }
             if (batch.isEmpty()) return
             val now = System.currentTimeMillis() / 1000
-            synchronized(writeLock) {
+            timedWriteLock("flushPendingClients") {
                 val db = writableDatabase
                 db.beginTransaction()
                 try {
@@ -5075,7 +5094,7 @@ class ServerDatabase private constructor(context: Context) :
         var chunkStartPos = startPosition
         val chunks = batch.chunked(if (fastMode) 5_000 else 1_000)
         for ((chunkIndex, chunk) in chunks.withIndex()) {
-            synchronized(writeLock) {
+            timedWriteLock("upsertChannelBatch") {
                 val db = writableDatabase
                 db.beginTransaction()
                 try {
@@ -5714,6 +5733,105 @@ class ServerDatabase private constructor(context: Context) :
                 )
             }
         }
+        val slowAgg = LinkedHashMap<String, Triple<Int, Long, Long>>()
+        db.rawQuery(
+            """
+            SELECT details_json FROM diagnostic_logs
+            WHERE ts_ms >= ? AND code IN ('SRV_SLOW_HTTP', 'WEB_API_SLOW')
+            ORDER BY ts_ms DESC
+            LIMIT 300
+            """.trimIndent(),
+            arrayOf(sinceStr),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val obj = runCatching { JSONObject(c.getString(0).orEmpty()) }.getOrNull() ?: continue
+                val ep = obj.optString("path").ifBlank { obj.optString("endpoint") }.trim()
+                if (ep.isBlank()) continue
+                val ms = obj.optLong("elapsedMs", obj.optLong("ms", 0L)).coerceAtLeast(0L)
+                val prev = slowAgg[ep]
+                slowAgg[ep] = if (prev == null) {
+                    Triple(1, ms, ms)
+                } else {
+                    Triple(prev.first + 1, prev.second + ms, maxOf(prev.third, ms))
+                }
+            }
+        }
+        val slowEndpoints = slowAgg.entries
+            .map { (ep, tr) ->
+                DiagnosticSlowEndpointStat(
+                    endpoint = ep,
+                    count = tr.first,
+                    avgMs = if (tr.first > 0) tr.second / tr.first else 0L,
+                    maxMs = tr.third,
+                )
+            }
+            .sortedWith(compareByDescending<DiagnosticSlowEndpointStat> { it.maxMs }.thenByDescending { it.count })
+            .take(8)
+
+        data class HostAgg(var errors: Int = 0, var warns: Int = 0, val codeCounts: HashMap<String, Int> = HashMap())
+        val hostAggMap = HashMap<String, HostAgg>()
+        db.rawQuery(
+            """
+            SELECT severity, code, stream_url FROM diagnostic_logs
+            WHERE ts_ms >= ? AND severity IN ('error', 'fatal', 'warn') AND stream_url != ''
+            ORDER BY ts_ms DESC
+            LIMIT 500
+            """.trimIndent(),
+            arrayOf(sinceStr),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val sev = c.getString(0).orEmpty().lowercase(Locale.ROOT)
+                val code = c.getString(1).orEmpty()
+                val rawUrl = c.getString(2).orEmpty()
+                val host = runCatching {
+                    val u = URI(rawUrl)
+                    val h = u.host?.lowercase(Locale.ROOT).orEmpty()
+                    if (h.isNotEmpty() && u.port > 0) "$h:${u.port}" else h
+                }.getOrNull().orEmpty()
+                if (host.isBlank() || host.startsWith("192.168.") || host.startsWith("127.")) continue
+                val agg = hostAggMap.getOrPut(host) { HostAgg() }
+                if (sev == "warn") agg.warns++ else agg.errors++
+                if (code.isNotBlank()) agg.codeCounts[code] = (agg.codeCounts[code] ?: 0) + 1
+            }
+        }
+        val unstableHosts = hostAggMap.entries
+            .map { (h, agg) ->
+                DiagnosticHostStat(
+                    host = h,
+                    errorCount = agg.errors,
+                    warnCount = agg.warns,
+                    topCode = agg.codeCounts.maxByOrNull { it.value }?.key.orEmpty(),
+                )
+            }
+            .sortedByDescending { it.errorCount * 2 + it.warnCount }
+            .take(8)
+
+        val metricsHistory = db.rawQuery(
+            """
+            SELECT ts_ms, details_json FROM diagnostic_logs
+            WHERE code = 'SRV_METRICS_SNAP'
+            ORDER BY ts_ms DESC
+            LIMIT 24
+            """.trimIndent(),
+            null,
+        ).use { c ->
+            val pts = ArrayList<DiagnosticMetricsPoint>(24)
+            while (c.moveToNext()) {
+                val ts = c.getLong(0)
+                val obj = runCatching { JSONObject(c.getString(1).orEmpty()) }.getOrNull() ?: continue
+                pts.add(
+                    DiagnosticMetricsPoint(
+                        tsMs = ts,
+                        diskFreeGb = obj.optDouble("diskFreeGb", 0.0),
+                        dbGb = obj.optDouble("dbGb", 0.0),
+                        walMb = obj.optDouble("walMb", 0.0),
+                        rssMb = obj.optDouble("rssMb", 0.0),
+                    ),
+                )
+            }
+            pts.asReversed()
+        }
+
         return DiagnosticSummary(
             retentionDays = DIAGNOSTIC_RETENTION_DAYS,
             totalCount = total,
@@ -5723,6 +5841,9 @@ class ServerDatabase private constructor(context: Context) :
             topCodes = topCodes,
             topChannels = topChannels,
             byDevice = byDevice,
+            slowEndpoints = slowEndpoints,
+            unstableHosts = unstableHosts,
+            metricsHistory = metricsHistory,
         )
     }
 

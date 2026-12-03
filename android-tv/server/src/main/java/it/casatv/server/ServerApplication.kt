@@ -9,6 +9,7 @@ import android.os.Build
 import android.util.Log
 import it.casatv.server.core.Prefs
 import it.casatv.server.service.RestartReceiver
+import org.json.JSONObject
 import java.io.File
 
 class ServerApplication : Application() {
@@ -19,10 +20,26 @@ class ServerApplication : Application() {
         val temp = File(cacheDir, "http").apply { mkdirs() }
         System.setProperty("java.io.tmpdir", temp.absolutePath)
 
-        // Install uncaught exception handler for autonomous crash recovery
+        // Install uncaught exception handler for persistent crash reporting & autonomous recovery
         val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             Log.e("CasaTV", "Crash non gestito su ${thread.name}: ${throwable.message}", throwable)
+            runCatching {
+                val rt = Runtime.getRuntime()
+                val heapUsedMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024)
+                val heapMaxMb = rt.maxMemory() / (1024 * 1024)
+                val crashJson = JSONObject().apply {
+                    put("tsMs", System.currentTimeMillis())
+                    put("thread", thread.name)
+                    put("exception", throwable.javaClass.name)
+                    put("message", throwable.message.orEmpty().take(500))
+                    put("stackTrace", throwable.stackTraceToString().take(2500))
+                    put("heapUsedMb", heapUsedMb)
+                    put("heapMaxMb", heapMaxMb)
+                    put("appVersion", BuildConfig.VERSION_NAME)
+                }
+                File(filesDir, "last_crash.json").writeText(crashJson.toString(), Charsets.UTF_8)
+            }
             if (Prefs.autoStart(this)) {
                 runCatching {
                     val alarmManager = getSystemService(Context.ALARM_SERVICE) as? AlarmManager

@@ -147,6 +147,7 @@ import com.google.android.gms.cast.framework.CastContext
 import com.google.android.gms.cast.framework.CastSession
 import com.google.android.gms.cast.framework.SessionManagerListener
 import com.google.android.gms.common.images.WebImage
+import it.casatv.mobile.core.MobileDiagnosticReporter
 import it.casatv.mobile.data.MobileChannel
 import it.casatv.mobile.data.MobileRecordingDto
 import it.casatv.mobile.data.MobileStreamSource
@@ -252,6 +253,8 @@ fun PlayerScreen(
     var tracksState by remember { mutableStateOf(Tracks.EMPTY) }
     var videoSizeState by remember { mutableStateOf(VideoSize.UNKNOWN) }
     var firstVideoFrameRendered by remember { mutableStateOf(false) }
+    var tuneStartedAtMs by remember { mutableLongStateOf(0L) }
+    var ttffReportedForTune by remember { mutableStateOf(false) }
     var audioSkipCount by remember { mutableIntStateOf(0) }
     var clockTick by remember { mutableIntStateOf(0) }
     val isVod = channel.isVodContent
@@ -534,6 +537,8 @@ fun PlayerScreen(
         vodSavedPosMs = 0L
         hasPlayedCurrentChannel = false
         firstVideoFrameRendered = false
+        tuneStartedAtMs = System.currentTimeMillis()
+        ttffReportedForTune = false
         tracksState = Tracks.EMPTY
         videoSizeState = VideoSize.UNKNOWN
         errorText = null
@@ -696,6 +701,17 @@ fun PlayerScreen(
                         val bufMs = System.currentTimeMillis() - bufStartAt
                         if (bufMs >= 2_500L) {
                             onReportSourceEvent("stall", latestChannel.streamUrl)
+                            val ch = latestChannel
+                            MobileDiagnosticReporter.get(context).report(
+                                code = if (bufMs >= 15_000L) "MOB_BUF_TIMEOUT" else "MOB_BUF_SHORT",
+                                severity = if (bufMs >= 15_000L) "error" else "warn",
+                                channelId = ch.id,
+                                channelName = ch.name,
+                                streamUrl = currentStreamUrlState,
+                                message = "Buffering su Mobile (${bufMs}ms)",
+                                details = mapOf("bufferingDurationMs" to bufMs),
+                                throttleMs = 15_000L,
+                            )
                         }
                     }
                     bufStartAt = 0L
@@ -748,6 +764,21 @@ fun PlayerScreen(
                 if (!latestIsVod && latestChannel.streamUrl.isNotBlank()) {
                     onReportSourceEvent("error", latestChannel.streamUrl)
                 }
+                val ch = latestChannel
+                MobileDiagnosticReporter.get(context).report(
+                    code = "MOB_PLAYBACK_ERR",
+                    severity = "error",
+                    channelId = ch.id,
+                    channelName = ch.name,
+                    streamUrl = currentStreamUrlState,
+                    message = "Errore ExoPlayer Mobile (${error.errorCodeName}): ${error.message.orEmpty().take(160)}",
+                    details = mapOf(
+                        "errorCodeName" to error.errorCodeName,
+                        "errorCode" to error.errorCode,
+                        "isVod" to latestIsVod,
+                    ),
+                    throttleMs = 8_000L,
+                )
                 if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
                     val now = System.currentTimeMillis()
                     while (softResyncTimes.isNotEmpty() && now - softResyncTimes.first() > 30_000L) {
@@ -803,6 +834,23 @@ fun PlayerScreen(
             override fun onRenderedFirstFrame() {
                 firstVideoFrameRendered = true
                 audioSkipCount = 0
+                if (!ttffReportedForTune && tuneStartedAtMs > 0L) {
+                    ttffReportedForTune = true
+                    val ttffMs = System.currentTimeMillis() - tuneStartedAtMs
+                    if (ttffMs >= 4_000L) {
+                        val ch = latestChannel
+                        MobileDiagnosticReporter.get(context).report(
+                            code = "PLAY_START_SLOW",
+                            severity = "warn",
+                            channelId = ch.id,
+                            channelName = ch.name,
+                            streamUrl = currentStreamUrlState,
+                            message = "Avvio riproduzione Mobile lento (${ttffMs}ms)",
+                            details = mapOf("ttffMs" to ttffMs, "isVod" to latestIsVod),
+                            throttleMs = 10_000L,
+                        )
+                    }
+                }
             }
         }
         exoPlayer.addListener(listener)

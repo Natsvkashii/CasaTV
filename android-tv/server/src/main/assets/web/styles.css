@@ -3912,6 +3912,49 @@ html.is-ios .player-bottom-strip {
 }
 
 /* Diagnostics Log Manager in Settings */
+.diag-top-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.diag-top-card {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+.diag-top-card h4 {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.diag-top-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 0;
+  font-size: 12px;
+  border-bottom: 1px dashed rgba(148, 163, 184, 0.14);
+}
+.diag-top-row:last-child { border-bottom: none; }
+.diag-top-key {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.diag-top-empty {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+}
 .diag-log-stats {
   display: flex;
   flex-wrap: wrap;

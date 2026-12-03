@@ -96,8 +96,9 @@ class TimeshiftManager(
     private val liveRelay: LiveRelayManager? = null,
 ) {
 
-    private val legacyDir = File(context.applicationContext.filesDir, "timeshift")
-    private val rootDir = File(context.applicationContext.filesDir, "recordings").apply { mkdirs() }
+    private val appContext = context.applicationContext
+    private val legacyDir = File(appContext.filesDir, "timeshift")
+    private val rootDir = File(appContext.filesDir, "recordings").apply { mkdirs() }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val sessions = ConcurrentHashMap<String, SessionState>()
     private val metaWriteLock = Any()
@@ -636,6 +637,16 @@ class TimeshiftManager(
     /* ------------------------------------------------------------------ */
 
     private suspend fun runRecorder(state: SessionState, seed: RelaySeedSnapshot?) {
+        ServerDiagnosticLogger.get(appContext).log(
+            code = DiagnosticCodes.SRV_REC_START,
+            severity = "info",
+            channelId = state.channelId,
+            channelName = state.channelName,
+            streamUrl = state.streamUrl,
+            deviceId = state.deviceId.ifBlank { "server" },
+            message = "Avvio registrazione DVR '${state.channelName}' (max ${state.maxHours}h)",
+            details = mapOf("recordingId" to state.id, "maxHours" to state.maxHours, "seededFromRelay" to (seed != null)),
+        )
         try {
             if (seed != null && seedTimeshiftFromRelay(state, seed)) {
                 val videoUrl = seed.videoUrl.toHttpUrlOrNull()
@@ -679,6 +690,31 @@ class TimeshiftManager(
                     state.endedAtMs = System.currentTimeMillis()
                 }
                 saveMeta(state)
+                val durSec = ((state.endedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()) - state.startedAtMs).coerceAtLeast(0L) / 1000L
+                val bytes = state.bytes.get()
+                if (state.status == "error") {
+                    ServerDiagnosticLogger.get(appContext).log(
+                        code = DiagnosticCodes.SRV_REC_FAIL,
+                        severity = "error",
+                        channelId = state.channelId,
+                        channelName = state.channelName,
+                        streamUrl = state.streamUrl,
+                        deviceId = state.deviceId.ifBlank { "server" },
+                        message = "Registrazione DVR fallita: ${state.error.ifBlank { "errore sconosciuto" }}",
+                        details = mapOf("recordingId" to state.id, "error" to state.error, "bytes" to bytes, "durationSec" to durSec),
+                    )
+                } else if (state.status == "completed" || state.status == "limit_reached") {
+                    ServerDiagnosticLogger.get(appContext).log(
+                        code = DiagnosticCodes.SRV_REC_DONE,
+                        severity = "info",
+                        channelId = state.channelId,
+                        channelName = state.channelName,
+                        streamUrl = state.streamUrl,
+                        deviceId = state.deviceId.ifBlank { "server" },
+                        message = "Registrazione DVR terminata (${state.status}, ${durSec}s, ${bytes / (1024 * 1024)} MB)",
+                        details = mapOf("recordingId" to state.id, "status" to state.status, "bytes" to bytes, "durationSec" to durSec),
+                    )
+                }
             }
         }
     }
