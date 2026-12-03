@@ -631,6 +631,7 @@ fun TvModeScreen(
                                     channel = channel,
                                     onClick = onCardClick,
                                     onFavorite = onCardFavorite,
+                                    showCountryFlag = true,
                                     onLongClick = {
                                         contextMenuIsContinue = false
                                         contextMenuQueue = queue

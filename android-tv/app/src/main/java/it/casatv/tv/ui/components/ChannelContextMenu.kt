@@ -279,6 +279,7 @@ fun ChannelContextMenuDialog(
                                         cName.takeIf { it.isNotBlank() },
                                         sim.quality.takeIf { it.isNotBlank() },
                                     ).joinToString(" · "),
+                                    leadingCountryCode = sim.country,
                                     onClick = {
                                         onDismiss()
                                         vm.startPlayback(sim, similarChannels)
@@ -498,6 +499,7 @@ private fun ContextMenuActionRow(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     accentColor: Color = Color.White,
+    leadingCountryCode: String? = null,
 ) {
     val isLight = CasaIsLight
     val interaction = remember { MutableInteractionSource() }
@@ -506,6 +508,9 @@ private fun ContextMenuActionRow(
     val focusBg = if (isLight) Color.Black else Color.White
     val focusFg = if (isLight) Color.White else Color.Black
     val idleBg = if (isLight) CasaSurface else Color(0xFF161616)
+    val hasCountryFlag = remember(leadingCountryCode) {
+        resolveFlagAssetCode(leadingCountryCode) != null
+    }
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -517,12 +522,21 @@ private fun ContextMenuActionRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = if (focused) focusFg else accentColor,
-            modifier = Modifier.size(20.dp),
-        )
+        if (hasCountryFlag && !leadingCountryCode.isNullOrBlank()) {
+            CountryFlagIcon(
+                countryCode = leadingCountryCode,
+                width = 22.dp,
+                height = 15.dp,
+                cornerRadius = 2.dp,
+            )
+        } else {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (focused) focusFg else accentColor,
+                modifier = Modifier.size(20.dp),
+            )
+        }
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,

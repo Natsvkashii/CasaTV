@@ -3981,6 +3981,14 @@ private fun AudioOnlyLogoStage(
                         letterSpacing = 1.sp,
                     )
                 }
+                if (!channel.country.isNullOrBlank()) {
+                    CountryFlagIcon(
+                        countryCode = channel.country,
+                        width = 20.dp,
+                        height = 14.dp,
+                        cornerRadius = 2.dp,
+                    )
+                }
                 if (subtitleParts.isNotBlank()) {
                     Text(
                         text = subtitleParts,

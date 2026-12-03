@@ -172,11 +172,30 @@ class AutonomousSourceManager private constructor(context: Context) {
         }
     }
 
+    private fun isXtreamPlaylistUrl(url: String): Boolean =
+        url.contains("get.php", ignoreCase = true) &&
+            (url.contains("username=", ignoreCase = true) || url.contains("password=", ignoreCase = true))
+
     private suspend fun processEntry(entry: AutonomousLinkEntry) {
         val importEngine = PlaylistImportEngine.get(app)
         if (importEngine.pendingQueueCount() >= MAX_IMPORT_BACKPRESSURE + 1) return
 
         val hostKey = entry.host.lowercase(Locale.US)
+        if (hostKey.isNotEmpty() && isXtreamPlaylistUrl(entry.url)) {
+            val activeForHost = db.countActiveOrImportingPlaylistsForHost(hostKey)
+            if (activeForHost >= MAX_HEALTHY_PLAYLISTS_PER_XTREAM_HOST) {
+                db.markAutonomousLinkDuplicate(
+                    id = entry.id,
+                    reason = "Host già coperto da $activeForHost playlist attive ($hostKey · max $MAX_HEALTHY_PLAYLISTS_PER_XTREAM_HOST mirror)",
+                    contentHash = "",
+                    nowSec = System.currentTimeMillis() / 1000L,
+                )
+                Log.i(TAG, "Skipped redundant Xtream account for $hostKey ($activeForHost active playlists)")
+                wakeSignal.set(true)
+                return
+            }
+        }
+
         if (hostKey.isNotEmpty() && !activeHosts.add(hostKey)) return
         activeDownloadUrls[entry.id] = entry.url
         val nowSec = System.currentTimeMillis() / 1000L
@@ -299,6 +318,7 @@ class AutonomousSourceManager private constructor(context: Context) {
                 throw IllegalStateException("Risposta HTML invece di playlist M3U")
             }
             val seenStreamHashes = HashSet<Long>(8192)
+            val seenMirrorHashes = HashSet<Long>(8192)
             var keptStreams = 0
             var intraDupesRemoved = 0
             var inspectedLines = 0
@@ -341,6 +361,18 @@ class AutonomousSourceManager private constructor(context: Context) {
                                 intraDupesRemoved++
                                 pendingMeta.clear()
                                 continue
+                            }
+                            val mirrorKey = db.extractXtreamMirrorKey(trimmed, "")
+                            if (mirrorKey != null) {
+                                val mh = fnv1a64(mirrorKey)
+                                if (seenMirrorHashes.size > 300_000) {
+                                    seenMirrorHashes.clear()
+                                }
+                                if (!seenMirrorHashes.add(mh)) {
+                                    intraDupesRemoved++
+                                    pendingMeta.clear()
+                                    continue
+                                }
                             }
                             if (!wroteHeader) {
                                 out.write("#EXTM3U")
@@ -404,7 +436,7 @@ class AutonomousSourceManager private constructor(context: Context) {
         dedupeScope.launch {
             try {
                 val res = db.cleanupDuplicateStreamsIncremental(
-                    shouldPause = { isPlaybackBusy() },
+                    shouldPause = { isPlaybackBusy() || PlaylistImportEngine.get(app).hasActiveImport() },
                     onProgress = { phase, scanned, remPl, remOrph, remStr ->
                         dedupeState.updateAndGetCompat {
                             it.copy(
@@ -747,8 +779,9 @@ class AutonomousSourceManager private constructor(context: Context) {
 
     companion object {
         private const val TAG = "CasaAutoSource"
-        private const val MAX_CONCURRENT_DOWNLOADS = 2
-        private const val MAX_IMPORT_BACKPRESSURE = 2
+        private const val MAX_CONCURRENT_DOWNLOADS = 3
+        private const val MAX_IMPORT_BACKPRESSURE = 3
+        private const val MAX_HEALTHY_PLAYLISTS_PER_XTREAM_HOST = 4
         private const val HOST_BACKOFF_MS = 25_000L
         private const val AUTO_DEDUPE_INTERVAL_SEC = 86_400L
 

@@ -4101,6 +4101,7 @@ function renderPlayerCarousel() {
         const act = item.id === state.playerChannel?.id ? 'is-playing' : '';
         const cur = idx === state.rightDrawerCursorIdx ? 'is-cursor' : '';
         const badge = item.number ? `${item.number}. ` : '';
+        const flagChip = normalizeFlagCode(item.country) ? `${flagHtml(item.country, 'sm')} ` : '';
         return `
           <button type="button" class="drawer-item ${act} ${cur}" data-rd-idx="${idx}">
             <div class="drawer-item-box">
@@ -4108,7 +4109,7 @@ function renderPlayerCarousel() {
             </div>
             <div class="drawer-item-meta">
               <strong>${esc(badge)}${esc(item.name)}</strong>
-              <small>${esc((item.categoryNames && item.categoryNames[0]) || item.quality || '')}</small>
+              <small>${flagChip}${esc((item.categoryNames && item.categoryNames[0]) || item.quality || '')}</small>
             </div>
           </button>
         `;

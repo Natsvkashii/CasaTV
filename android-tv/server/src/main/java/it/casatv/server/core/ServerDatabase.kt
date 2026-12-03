@@ -8,6 +8,8 @@ import android.database.sqlite.SQLiteOpenHelper
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.net.URI
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -176,8 +178,8 @@ class ServerDatabase private constructor(context: Context) :
         runCatching { db.enableWriteAheadLogging() }
         runCatching { db.execSQL("PRAGMA synchronous = NORMAL") }
         runCatching { db.execSQL("PRAGMA temp_store = MEMORY") }
-        runCatching { db.execSQL("PRAGMA cache_size = -65536") }
-        runCatching { db.execSQL("PRAGMA mmap_size = 268435456") }
+        runCatching { db.execSQL("PRAGMA cache_size = -131072") }
+        runCatching { db.execSQL("PRAGMA mmap_size = 536870912") }
         runCatching { db.execSQL("PRAGMA busy_timeout = 10000") }
     }
 
@@ -803,11 +805,8 @@ class ServerDatabase private constructor(context: Context) :
             """.trimIndent(),
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_channels_number ON channels(number)")
-        db.execSQL("CREATE INDEX IF NOT EXISTS idx_channels_category ON channels(category)")
-        db.execSQL("CREATE INDEX IF NOT EXISTS idx_channels_country ON channels(country)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_channels_tvg_id ON channels(tvg_id)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_channels_name_nocase ON channels(name COLLATE NOCASE)")
-        db.execSQL("CREATE INDEX IF NOT EXISTS idx_channels_language ON channels(language)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_channels_country_number ON channels(country, number)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_channels_category_number ON channels(category, number)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_clients_last_seen ON clients(last_seen)")
@@ -825,6 +824,15 @@ class ServerDatabase private constructor(context: Context) :
     fun ensurePerformanceIndexes() = synchronized(writeLock) {
         val t0 = System.currentTimeMillis()
         val db = writableDatabase
+        for (redundantIdx in listOf("idx_channels_country", "idx_channels_category", "idx_channels_language")) {
+            val tIdx = System.currentTimeMillis()
+            runCatching {
+                db.execSQL("DROP INDEX IF EXISTS $redundantIdx")
+                android.util.Log.i("CasaImport", "Dropped redundant index $redundantIdx in ${System.currentTimeMillis() - tIdx} ms")
+            }.onFailure {
+                android.util.Log.w("CasaImport", "Failed dropping $redundantIdx: ${it.message}")
+            }
+        }
         runCatching {
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_pc_playlist_position ON playlist_channels(playlist_id, position, channel_id)")
         }
@@ -982,7 +990,6 @@ class ServerDatabase private constructor(context: Context) :
         createExtraTables(db)
         runCatching { db.execSQL("CREATE INDEX IF NOT EXISTS idx_channels_tvg_id ON channels(tvg_id)") }
         runCatching { db.execSQL("CREATE INDEX IF NOT EXISTS idx_channels_name_nocase ON channels(name COLLATE NOCASE)") }
-        runCatching { db.execSQL("CREATE INDEX IF NOT EXISTS idx_channels_language ON channels(language)") }
         runCatching { db.execSQL("CREATE INDEX IF NOT EXISTS idx_channels_country_number ON channels(country, number)") }
         runCatching { db.execSQL("CREATE INDEX IF NOT EXISTS idx_channels_category_number ON channels(category, number)") }
         runCatching {
@@ -5069,12 +5076,13 @@ class ServerDatabase private constructor(context: Context) :
         batch: List<IptvChannel>,
         startPosition: Int,
         startNumber: Int,
+        fastMode: Boolean = false,
     ): Pair<Int, Int> {
         if (batch.isEmpty()) return 0 to startNumber
         var nextNumber = startNumber.coerceAtLeast(1)
         var linked = 0
         var chunkStartPos = startPosition
-        val chunks = batch.chunked(1_000)
+        val chunks = batch.chunked(if (fastMode) 5_000 else 1_000)
         for ((chunkIndex, chunk) in chunks.withIndex()) {
             synchronized(writeLock) {
                 val db = writableDatabase
@@ -5174,7 +5182,7 @@ class ServerDatabase private constructor(context: Context) :
                 }
             }
             chunkStartPos += chunk.size
-            if (chunkIndex < chunks.lastIndex) {
+            if (!fastMode && chunkIndex < chunks.lastIndex) {
                 try {
                     Thread.sleep(15L)
                 } catch (_: InterruptedException) {
@@ -6153,34 +6161,118 @@ class ServerDatabase private constructor(context: Context) :
         )
     }
 
+    fun countActiveOrImportingPlaylistsForHost(host: String): Int {
+        val cleanHost = host.trim().lowercase(Locale.US)
+        if (cleanHost.isEmpty()) return 0
+        val hostNoPort = cleanHost.substringBefore(':')
+        var count = 0
+        readableDatabase.rawQuery(
+            """
+            SELECT url, name FROM playlists
+            WHERE enabled = 1 AND ((status = 'ok' AND channel_count > 0) OR status = 'importing')
+            """.trimIndent(),
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                val rawUrl = c.getString(0).orEmpty()
+                val rawName = c.getString(1).orEmpty().lowercase(Locale.US)
+                val uriHost = if (rawUrl.isNotBlank()) {
+                    runCatching {
+                        val u = URI(rawUrl)
+                        val h = u.host?.lowercase(Locale.US).orEmpty()
+                        if (h.isNotEmpty() && u.port > 0) "$h:${u.port}" to h else h to h
+                    }.getOrNull()
+                } else null
+                val urlMatches = uriHost != null && (
+                    uriHost.first == cleanHost ||
+                        uriHost.second == cleanHost ||
+                        uriHost.first == hostNoPort ||
+                        uriHost.second == hostNoPort
+                    )
+                val nameMatches = rawName.startsWith("${hostNoPort}_") || rawName.startsWith("${cleanHost}_")
+                if (urlMatches || nameMatches) count++
+            }
+        }
+        return count
+    }
+
     fun pickNextDueAutonomousLinks(
         nowSec: Long,
         limit: Int,
         excludedHosts: Set<String>,
     ): List<AutonomousLinkEntry> {
         if (limit <= 0) return emptyList()
+        val normalizedExcluded = excludedHosts
+            .map { it.trim().lowercase(Locale.US) }
+            .filter { it.isNotEmpty() }
+            .distinct()
         val selected = ArrayList<AutonomousLinkEntry>(limit)
-        val pickedHosts = HashSet<String>(excludedHosts)
+        val pickedHosts = HashSet<String>(normalizedExcluded)
+
+        val hostArgs = ArrayList<String>(normalizedExcluded.size + 2).apply {
+            add(nowSec.toString())
+            addAll(normalizedExcluded)
+            add((limit * 4).coerceAtLeast(16).toString())
+        }
+        val excludedClause = if (normalizedExcluded.isNotEmpty()) {
+            val ph = normalizedExcluded.joinToString(",") { "?" }
+            "AND LOWER(host) NOT IN ($ph)"
+        } else ""
+
+        val eligibleHosts = ArrayList<String>()
         readableDatabase.rawQuery(
             """
-            SELECT id, url, normalized_url, host, label, source_kind, status, attempts,
-                   distinct_days, time_slots, next_attempt_at, last_attempt_at, first_failed_at,
-                   last_error, playlist_id, content_hash, created_at, updated_at
+            SELECT DISTINCT LOWER(host)
             FROM autonomous_link_queue
-            WHERE status IN ('pending', 'retry_wait') AND next_attempt_at <= ?
-            ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, next_attempt_at ASC, attempts ASC, created_at ASC
-            LIMIT 300
+            WHERE status IN ('pending', 'retry_wait')
+              AND next_attempt_at <= ?
+              $excludedClause
+            LIMIT ?
             """.trimIndent(),
-            arrayOf(nowSec.toString()),
+            hostArgs.toTypedArray(),
         ).use { c ->
-            while (c.moveToNext() && selected.size < limit) {
-                val entry = readAutonomousLinkRow(c)
-                val hostKey = entry.host.lowercase(Locale.US)
-                if (hostKey.isNotEmpty() && hostKey in pickedHosts) continue
-                selected.add(entry)
-                if (hostKey.isNotEmpty()) pickedHosts.add(hostKey)
+            while (c.moveToNext()) {
+                eligibleHosts.add(c.getString(0).orEmpty())
             }
         }
+
+        for (h in eligibleHosts) {
+            if (selected.size >= limit) break
+            if (h.isNotEmpty() && h in pickedHosts) continue
+            val rowSql = if (h.isEmpty()) {
+                """
+                SELECT id, url, normalized_url, host, label, source_kind, status, attempts,
+                       distinct_days, time_slots, next_attempt_at, last_attempt_at, first_failed_at,
+                       last_error, playlist_id, content_hash, created_at, updated_at
+                FROM autonomous_link_queue
+                WHERE status IN ('pending', 'retry_wait') AND next_attempt_at <= ? AND (host IS NULL OR host = '')
+                ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, next_attempt_at ASC, attempts ASC, created_at ASC
+                LIMIT 1
+                """.trimIndent()
+            } else {
+                """
+                SELECT id, url, normalized_url, host, label, source_kind, status, attempts,
+                       distinct_days, time_slots, next_attempt_at, last_attempt_at, first_failed_at,
+                       last_error, playlist_id, content_hash, created_at, updated_at
+                FROM autonomous_link_queue
+                WHERE status IN ('pending', 'retry_wait') AND next_attempt_at <= ? AND LOWER(host) = ?
+                ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, next_attempt_at ASC, attempts ASC, created_at ASC
+                LIMIT 1
+                """.trimIndent()
+            }
+            val rowArgs = if (h.isEmpty()) arrayOf(nowSec.toString()) else arrayOf(nowSec.toString(), h)
+            readableDatabase.rawQuery(rowSql, rowArgs).use { c ->
+                if (c.moveToFirst()) {
+                    val entry = readAutonomousLinkRow(c)
+                    val hk = entry.host.lowercase(Locale.US)
+                    if (hk.isEmpty() || hk !in pickedHosts) {
+                        selected.add(entry)
+                        if (hk.isNotEmpty()) pickedHosts.add(hk)
+                    }
+                }
+            }
+        }
+
         return selected
     }
 
@@ -6466,12 +6558,19 @@ class ServerDatabase private constructor(context: Context) :
         return "$host|$resolvedType|$streamId"
     }
 
-    private fun deleteChannelIdsChunked(ids: List<String>, protectedFavs: Set<String>): Int {
+    private fun deleteChannelIdsChunked(
+        ids: List<String>,
+        protectedFavs: Set<String>,
+        shouldPause: () -> Boolean = { false },
+    ): Int {
         if (ids.isEmpty()) return 0
         val targets = if (protectedFavs.isEmpty()) ids else ids.filter { it !in protectedFavs }
         if (targets.isEmpty()) return 0
         var removedTotal = 0
         for (batch in targets.chunked(400)) {
+            while (shouldPause()) {
+                runCatching { Thread.sleep(2_000L) }
+            }
             val placeholders = batch.joinToString(",") { "?" }
             val args = batch.toTypedArray()
             synchronized(writeLock) {
@@ -6508,7 +6607,7 @@ class ServerDatabase private constructor(context: Context) :
 
         fun waitWhilePlayback() {
             while (shouldPause()) {
-                runCatching { Thread.sleep(1_500L) }
+                runCatching { Thread.sleep(2_000L) }
             }
         }
 
@@ -6532,7 +6631,7 @@ class ServerDatabase private constructor(context: Context) :
                 while (c.moveToNext()) orphanIds += c.getString(0)
             }
             if (orphanIds.isNotEmpty()) {
-                val del = deleteChannelIdsChunked(orphanIds, protectedFavs)
+                val del = deleteChannelIdsChunked(orphanIds, protectedFavs, shouldPause)
                 removedOrphans += del
                 sinceWal += del
                 if (sinceWal >= 25_000) {
@@ -6574,7 +6673,7 @@ class ServerDatabase private constructor(context: Context) :
                 }
             }
             if (dupIds.isNotEmpty()) {
-                val del = deleteChannelIdsChunked(dupIds, protectedFavs)
+                val del = deleteChannelIdsChunked(dupIds, protectedFavs, shouldPause)
                 removedStreams += del
                 sinceWal += del
                 if (sinceWal >= 25_000) {
@@ -6930,6 +7029,25 @@ class ServerDatabase private constructor(context: Context) :
             )
             .take(limit)
         return brand to sorted
+    }
+
+    fun storageBreakdown(context: Context): Map<String, Long> {
+        val dbFile = context.getDatabasePath(DB_NAME)
+        val walFile = File("${dbFile.path}-wal")
+        val shmFile = File("${dbFile.path}-shm")
+        fun dirSize(dir: File): Long {
+            if (!dir.exists()) return 0L
+            return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        }
+        val importsDir = File(context.cacheDir, "m3u_imports")
+        val recordingsDir = File(context.filesDir, "recordings")
+        return mapOf(
+            "dbBytes" to (if (dbFile.exists()) dbFile.length() else 0L),
+            "walBytes" to (if (walFile.exists()) walFile.length() else 0L),
+            "shmBytes" to (if (shmFile.exists()) shmFile.length() else 0L),
+            "importsBytes" to dirSize(importsDir),
+            "recordingsBytes" to dirSize(recordingsDir),
+        )
     }
 
     companion object {

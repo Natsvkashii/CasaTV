@@ -572,6 +572,7 @@ class PlaylistImportEngine private constructor(context: Context) {
                         batch = batch,
                         startPosition = totalChannels,
                         startNumber = nextNum,
+                        fastMode = (playbackActiveCheck?.invoke() != true),
                     )
                     nextNum = nextN
                     totalChannels += linked
@@ -627,10 +628,11 @@ class PlaylistImportEngine private constructor(context: Context) {
                                 batch = batch,
                                 startPosition = totalChannels,
                                 startNumber = nextNum,
+                                fastMode = (playbackActiveCheck?.invoke() != true),
                             )
                             nextNum = nextN
                             totalChannels += linked
-                            delay(5L)
+                            if (playbackActiveCheck?.invoke() == true) delay(10L)
                         }
                         val overallBytes = bytesReadCounter.addAndGet(bytesDelta).coerceAtMost(totalBytes)
                         val doneParts = partsDoneCounter.get().coerceAtLeast(1).coerceAtMost(partsTotal)
@@ -653,7 +655,7 @@ class PlaylistImportEngine private constructor(context: Context) {
                             lastProgressDbCount = totalChannels
                             db.updatePlaylistImportProgress(playlistId, totalChannels, msg)
                         }
-                        if (totalChannels - lastWalCheckpointCount >= 100_000) {
+                        if (totalChannels - lastWalCheckpointCount >= 250_000) {
                             lastWalCheckpointCount = totalChannels
                             db.checkpointWal(truncate = false)
                         }

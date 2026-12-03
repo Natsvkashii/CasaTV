@@ -2027,6 +2027,12 @@ class CasaHttpServer(
                     put("files", count)
                     put("bytes", bytes)
                 }
+                putJsonObject("storage") {
+                    val breakdown = db.storageBreakdown(context)
+                    val (_, logoBytes) = logoCache.stats()
+                    breakdown.forEach { (k, v) -> put(k, v) }
+                    put("logoCacheBytes", logoBytes)
+                }
                 put("update", updateJson(session.header("x-app-version"), session))
             },
         )
