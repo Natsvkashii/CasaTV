@@ -4381,15 +4381,11 @@ class ServerDatabase private constructor(context: Context) :
         val cleanShowTitle = parsedTarget?.showTitle?.takeIf { it.length >= 2 }
 
         val candidates = ArrayList<IptvChannel>()
-        fun runPrefixQuery(prefix: String, restrictCategory: Boolean) {
+        fun runPrefixQuery(prefix: String) {
             val clauses = ArrayList<String>(4)
             val args = ArrayList<String>(6)
             clauses += enabledWhere
             contentTypeClause("series")?.let { clauses += it }
-            if (restrictCategory && channel.category.isNotBlank()) {
-                clauses += "c.category = ?"
-                args += channel.category
-            }
             val low = prefix.trim().lowercase(java.util.Locale.ROOT)
             val upper = low.takeIf { it.isNotEmpty() && it.last() != Char.MAX_VALUE }
                 ?.let { it.dropLast(1) + (it.last().code + 1).toChar() }
@@ -4410,13 +4406,10 @@ class ServerDatabase private constructor(context: Context) :
         }
 
         if (!rawBase.isNullOrBlank()) {
-            runPrefixQuery(rawBase, restrictCategory = channel.category.isNotBlank())
+            runPrefixQuery(rawBase)
         }
         if (candidates.size <= 1 && !cleanShowTitle.isNullOrBlank() && cleanShowTitle != rawBase) {
-            runPrefixQuery(cleanShowTitle, restrictCategory = false)
-        }
-        if (candidates.size <= 1 && !rawBase.isNullOrBlank() && channel.category.isNotBlank()) {
-            runPrefixQuery(rawBase, restrictCategory = false)
+            runPrefixQuery(cleanShowTitle)
         }
         if (candidates.isEmpty()) {
             return listOf(channel)
@@ -4480,7 +4473,11 @@ class ServerDatabase private constructor(context: Context) :
         ) to progMap
     }
 
-    fun listRelatedVodOrChannels(channel: IptvChannel, limit: Int = 36): Pair<String, List<IptvChannel>> {
+    fun listRelatedVodOrChannels(
+        channel: IptvChannel,
+        limit: Int = 36,
+        skipSeriesEpisodes: Boolean = false,
+    ): Pair<String, List<IptvChannel>> {
         val db = readableDatabase
         val enabledWhere = enabledChannelWhere()
         fun dedupVodList(raw: List<IptvChannel>): List<IptvChannel> {
@@ -4494,7 +4491,7 @@ class ServerDatabase private constructor(context: Context) :
             }
             return map.values.take(limit)
         }
-        if (channel.contentType == "series") {
+        if (!skipSeriesEpisodes && channel.contentType == "series") {
             val episodes = listSeriesEpisodes(channel, limit = maxOf(limit, 240))
             if (episodes.size > 1) return "episodes" to episodes.take(limit)
         }
@@ -5170,7 +5167,7 @@ class ServerDatabase private constructor(context: Context) :
         var nextNumber = startNumber.coerceAtLeast(1)
         var linked = 0
         var chunkStartPos = startPosition
-        val chunks = batch.chunked(if (fastMode) 5_000 else 1_000)
+        val chunks = batch.chunked(if (fastMode) 500 else 300)
         for ((chunkIndex, chunk) in chunks.withIndex()) {
             timedWriteLock("upsertChannelBatch") {
                 val db = writableDatabase
@@ -5270,7 +5267,7 @@ class ServerDatabase private constructor(context: Context) :
                 }
             }
             chunkStartPos += chunk.size
-            if (!fastMode && chunkIndex < chunks.lastIndex) {
+            if (chunkIndex < chunks.lastIndex) {
                 try {
                     Thread.sleep(15L)
                 } catch (_: InterruptedException) {
@@ -6947,19 +6944,50 @@ class ServerDatabase private constructor(context: Context) :
         onProgress("finalize", scannedRows, removedPlaylists, removedOrphans, removedStreams)
         val totalDeleted = removedOrphans + removedStreams
         if (removedPlaylists > 0 || totalDeleted > 0) {
-            synchronized(writeLock) {
-                val wdb = writableDatabase
-                wdb.execSQL(
-                    """
-                    UPDATE playlists
-                    SET channel_count = COALESCE((SELECT COUNT(*) FROM playlist_channels pc WHERE pc.playlist_id = playlists.id), 0)
-                    """.trimIndent(),
-                )
-                if (totalDeleted > 0) {
-                    resetSearchIndexLocked(wdb)
+            val playlistCounts = HashMap<String, Int>()
+            runCatching {
+                readableDatabase.rawQuery(
+                    "SELECT playlist_id, COUNT(*) FROM playlist_channels GROUP BY playlist_id",
+                    null,
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val pid = c.getString(0) ?: continue
+                        playlistCounts[pid] = c.getInt(1)
+                    }
                 }
             }
-            checkpointWal(truncate = true)
+            val playlistIds = runCatching {
+                readableDatabase.rawQuery("SELECT id FROM playlists", null).use { c ->
+                    buildList {
+                        while (c.moveToNext()) {
+                            c.getString(0)?.let { add(it) }
+                        }
+                    }
+                }
+            }.getOrDefault(emptyList())
+            synchronized(writeLock) {
+                val wdb = writableDatabase
+                wdb.beginTransaction()
+                try {
+                    if (playlistIds.isNotEmpty()) {
+                        wdb.compileStatement("UPDATE playlists SET channel_count = ? WHERE id = ?").use { stmt ->
+                            for (pid in playlistIds) {
+                                stmt.clearBindings()
+                                stmt.bindLong(1, (playlistCounts[pid] ?: 0).toLong())
+                                stmt.bindString(2, pid)
+                                stmt.executeUpdateDelete()
+                            }
+                        }
+                    }
+                    if (totalDeleted > 0) {
+                        resetSearchIndexLocked(wdb)
+                    }
+                    wdb.setTransactionSuccessful()
+                } finally {
+                    wdb.endTransaction()
+                }
+            }
+            checkpointWal(truncate = false)
             invalidateCatalogCache()
         }
         val durationMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)

@@ -233,10 +233,10 @@ fun PlayerScreen(vm: MainViewModel) {
     val loadControl = remember(isLowRam) {
         androidx.media3.exoplayer.DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                if (isLowRam) 15000 else 20000,
-                if (isLowRam) 30000 else 50000,
+                if (isLowRam) 20000 else 30000,
+                if (isLowRam) 40000 else 60000,
                 if (isLowRam) 1500 else 2000,
-                if (isLowRam) 2000 else 2500,
+                if (isLowRam) 3000 else 4000,
             )
             .setBackBuffer(10000, false)
             .setPrioritizeTimeOverSizeThresholds(true)
@@ -1464,8 +1464,9 @@ fun PlayerScreen(vm: MainViewModel) {
                     }
                     return
                 }
-                val isPermanentSourceError = (httpStatusCode != null && httpStatusCode in intArrayOf(401, 403, 404, 410, 458)) ||
+                val isPermanentSourceError = (httpStatusCode != null && httpStatusCode in intArrayOf(401, 403, 404, 410, 451, 452, 456, 458)) ||
                     diagCode == TvDiagnosticCodes.TV_FORMAT_ERR ||
+                    diagCode == TvDiagnosticCodes.TV_CODEC_ERR ||
                     error.cause is java.net.UnknownHostException ||
                     error.cause?.cause is java.net.UnknownHostException
                 val srcUrl = currentStreamUrlState.orEmpty()

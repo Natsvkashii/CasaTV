@@ -72,6 +72,7 @@ class PlaylistImportEngine private constructor(context: Context) {
     @Volatile
     var pausedForPlayback: Boolean = false
         private set
+    private val queuedFilePaths = ConcurrentHashMap.newKeySet<String>()
 
     private fun pauseWhilePlaybackActiveBlocking(jobId: String) {
         if (playbackActiveCheck?.invoke() != true) {
@@ -156,9 +157,10 @@ class PlaylistImportEngine private constructor(context: Context) {
         workerScope.launch {
             runCatching { db.ensurePerformanceIndexes() }
                 .onFailure { Log.w("CasaImport", "ensurePerformanceIndexes failed: ${it.message}") }
-            runCatching { cleanupStaleArtifacts() }
+            runCatching { cleanupStaleArtifacts(afterRecovery = false) }
             runCatching { recoverPendingImports() }
                 .onFailure { Log.w("CasaImport", "recoverPendingImports failed: ${it.message}") }
+            runCatching { cleanupStaleArtifacts(afterRecovery = true) }
             for (item in queue) {
                 pendingQueueCount.updateAndGet { (it - 1).coerceAtLeast(0) }
                 activeJobId = item.jobId
@@ -213,13 +215,41 @@ class PlaylistImportEngine private constructor(context: Context) {
 
     private fun metaFileFor(file: File): File = File(file.parentFile ?: importsDir(), "${file.name}.meta")
 
-    private fun cleanupStaleArtifacts() {
-        val cutoff = System.currentTimeMillis() - 2L * 3600_000L
+    private fun cleanupStaleArtifacts(afterRecovery: Boolean = false) {
+        val partCutoff = System.currentTimeMillis() - 2L * 3600_000L
+        val orphanCutoff = System.currentTimeMillis() - 2L * 3600_000L
+        var reclaimedBytes = 0L
+        var removedCount = 0
         importsDir().listFiles()?.forEach { f ->
             when {
                 f.isDirectory && f.name.startsWith("parts_") -> runCatching { f.deleteRecursively() }
-                f.isFile && f.name.endsWith(".part") && f.lastModified() < cutoff -> runCatching { f.delete() }
+                f.isFile && f.name.endsWith(".part") && f.lastModified() < partCutoff -> {
+                    val len = f.length().coerceAtLeast(0L)
+                    if (runCatching { f.delete() }.getOrDefault(false)) {
+                        reclaimedBytes += len
+                        removedCount++
+                    }
+                }
+                afterRecovery && f.isFile && f.lastModified() < orphanCutoff -> {
+                    val lower = f.name.lowercase(java.util.Locale.ROOT)
+                    val isOrphanType = lower.endsWith(".m3u") || lower.endsWith(".txt") || lower.endsWith(".pls") || lower.endsWith(".meta")
+                    val basePath = if (lower.endsWith(".meta")) {
+                        File(f.parentFile ?: importsDir(), f.name.removeSuffix(".meta")).absolutePath
+                    } else {
+                        f.absolutePath
+                    }
+                    if (isOrphanType && basePath !in queuedFilePaths) {
+                        val len = f.length().coerceAtLeast(0L)
+                        if (runCatching { f.delete() }.getOrDefault(false)) {
+                            reclaimedBytes += len
+                            removedCount++
+                        }
+                    }
+                }
             }
+        }
+        if (removedCount > 0) {
+            Log.i("CasaImport", "Pulizia m3u_imports: rimossi $removedCount file residui (${formatMb(reclaimedBytes)})")
         }
     }
 
@@ -353,6 +383,7 @@ class PlaylistImportEngine private constructor(context: Context) {
         val updatedExisting = existingPlaylistId.isNullOrBlank() && existingByName != null
         val jobId = "imp_" + UUID.randomUUID().toString().take(8)
         val total = file.length().coerceAtLeast(0L)
+        queuedFilePaths.add(file.absolutePath)
         runCatching { metaFileFor(file).writeText("$playlistId\n$cleanName\n$cleanSourceUrl", Charsets.UTF_8) }
         val snap = ImportJobSnapshot(
             jobId = jobId,
@@ -712,6 +743,7 @@ class PlaylistImportEngine private constructor(context: Context) {
             Log.i("CasaImport", "Importazione ${workerCount}x completata '${item.name}': $totalChannels canali, $partsTotal fette in ${String.format(java.util.Locale.US, "%.1f", elapsedSec)}s")
         } finally {
             workingFile?.let { f ->
+                queuedFilePaths.remove(f.absolutePath)
                 runCatching { metaFileFor(f).delete() }
                 runCatching { f.delete() }
             }
@@ -813,7 +845,7 @@ class PlaylistImportEngine private constructor(context: Context) {
     companion object {
         private const val SPLIT_THRESHOLD_BYTES = 8L * 1024L * 1024L
         private const val SLICE_TARGET_BYTES = 24L * 1024L * 1024L
-        private const val BATCH_SIZE = 10_000
+        private const val BATCH_SIZE = 2_000
 
         @Volatile
         private var instance: PlaylistImportEngine? = null

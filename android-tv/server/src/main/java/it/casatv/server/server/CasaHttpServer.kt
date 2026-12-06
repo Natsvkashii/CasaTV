@@ -107,6 +107,9 @@ class CasaHttpServer(
     @Volatile
     private var assetTvApkChecked: Boolean = false
     private val startedOnce = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val historyWriteExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "CasaHistoryWrite").apply { isDaemon = true }
+    }
 
     init {
         liveRelay.attachDatabase(db)
@@ -2718,7 +2721,16 @@ class CasaHttpServer(
                 return errorResponse(Response.Status.BAD_REQUEST, "channelId o historyId mancante")
             }
             val devName = body.string("deviceName").ifBlank { session.header("x-device-name") }
-            val hid = db.startOrUpdateWatchHistory(profile.id, channelId, historyId, devName)
+            if (historyId != null && historyId > 0L) {
+                historyWriteExecutor.execute {
+                    runCatching { db.startOrUpdateWatchHistory(profile.id, channelId, historyId, devName) }
+                }
+                return jsonResponse(buildJsonObject {
+                    put("ok", true)
+                    put("historyId", historyId)
+                })
+            }
+            val hid = db.startOrUpdateWatchHistory(profile.id, channelId, null, devName)
             return jsonResponse(buildJsonObject {
                 put("ok", true)
                 put("historyId", hid)
@@ -2729,7 +2741,9 @@ class CasaHttpServer(
             val historyId = body.long("historyId")
             val channelId = body.string("channelId").ifBlank { body.string("itemId") }.trim()
             val devName = body.string("deviceName").ifBlank { session.header("x-device-name") }
-            db.finishWatchHistory(profile.id, historyId, channelId, devName)
+            historyWriteExecutor.execute {
+                runCatching { db.finishWatchHistory(profile.id, historyId, channelId, devName) }
+            }
             return jsonResponse(buildJsonObject { put("ok", true) })
         }
         return errorResponse(Response.Status.NOT_FOUND, "Endpoint cronologia non trovato")
@@ -3212,7 +3226,7 @@ class CasaHttpServer(
             val meta = vodMetadataResolver.resolveMetadata(db, rep, showTitle = showTitle, language = lang)
             val isItemWatched = rep.id in watchedSet || ch.id in watchedSet ||
                 (episodeIds.isNotEmpty() && episodeIds.all { it in watchedSet })
-            val (_, relatedRaw) = db.listRelatedVodOrChannels(rep, limit = 16)
+            val (_, relatedRaw) = db.listRelatedVodOrChannels(rep, limit = 16, skipSeriesEpisodes = seriesPair != null)
             val relatedItems = relatedRaw.filter { it.id != ch.id && it.id != rep.id }.take(12)
             val relWatchedSet = db.getWatchedIds(profile.id, relatedItems.map { it.id })
             val relProgMap = db.getVodProgressMap(profile.id, relatedItems.map { it.id })
