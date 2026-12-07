@@ -449,46 +449,62 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val searchLoading: StateFlow<Boolean> = _searchLoading.asStateFlow()
 
     private var searchJob: Job? = null
+    private var searchRequestSeq: Long = 0L
 
     fun searchGlobalChannels(query: String) {
         _searchQuery.value = query
         searchScrollIndex = 0
         searchScrollOffset = 0
+        val reqId = ++searchRequestSeq
         searchJob?.cancel()
         if (query.isBlank()) {
             _searchResults.value = emptyList()
             _searchLoading.value = false
             return
         }
+        _searchLoading.value = true
         searchJob = viewModelScope.launch {
             delay(280)
-            _searchLoading.value = true
+            if (reqId != searchRequestSeq) return@launch
             try {
                 val q = query.trim()
-                val page = runCatching {
+                val srv = _serverUrl.value
+                val page = if (!srv.isNullOrBlank()) {
+                    api.use(srv)
                     api.channels(
                         country = null,
                         query = q,
                         limit = 200,
                         sort = "number",
                     )
-                }.getOrNull()
-
+                } else {
+                    null
+                }
+                if (reqId != searchRequestSeq) return@launch
                 val channelResults = if (page != null && page.items.isNotEmpty()) {
                     page.items.map { GlobalSearchResult.ChannelResult(it) }
                 } else {
                     offlineCache.getChannels(query = q).map { GlobalSearchResult.ChannelResult(it) }
                 }
+                if (reqId != searchRequestSeq) return@launch
                 _searchResults.value = channelResults
-            } catch (e: Exception) {
-                _searchResults.value = emptyList()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (reqId == searchRequestSeq) {
+                    val q = query.trim()
+                    _searchResults.value = offlineCache.getChannels(query = q).map { GlobalSearchResult.ChannelResult(it) }
+                }
             } finally {
-                _searchLoading.value = false
+                if (reqId == searchRequestSeq) {
+                    _searchLoading.value = false
+                }
             }
         }
     }
 
     fun clearSearch() {
+        searchRequestSeq++
         searchJob?.cancel()
         searchScrollIndex = 0
         searchScrollOffset = 0
@@ -1715,40 +1731,73 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun fetchVodRelated(channelId: String): it.casatv.tv.data.VodRelatedResponse =
         runCatching { api.vodRelated(channelId, 60) }.getOrDefault(it.casatv.tv.data.VodRelatedResponse())
 
+    private var vodDetailJob: Job? = null
+    private var vodDetailRequestSeq: Long = 0L
+    private var openChannelJob: Job? = null
+
     fun openVodItem(channel: Channel, contextQueue: List<Channel> = emptyList()) {
+        vodDetailJob?.cancel()
+        openChannelJob?.cancel()
+        val reqId = ++vodDetailRequestSeq
         _lastPlayedChannelId.value = channel.id
         _lastVodFocusId.value = channel.id
         val srv = _serverUrl.value
         if (channel.isVodContent && !srv.isNullOrBlank()) {
             api.use(srv)
-            viewModelScope.launch {
-                _seriesDetailLoading.value = true
-                val detail = runCatching { api.vodDetails(channel.id) }.getOrNull()
-                _seriesDetailLoading.value = false
-                if (detail != null) {
-                    _activeVodDetail.value = detail
-                } else if (channel.contentType == "series") {
-                    val legacy = runCatching { api.vodSeriesDetail(channel.id) }.getOrNull()
-                    if (legacy != null && legacy.seasons.any { it.episodes.isNotEmpty() }) {
-                        _activeSeriesDetail.value = legacy
-                    } else {
-                        startPlayback(channel, contextQueue.ifEmpty { listOf(channel) })
+            val initialTitle = channel.seriesTitle?.takeIf { it.isNotBlank() } ?: channel.name
+            _activeSeriesDetail.value = null
+            _activeVodDetail.value = it.casatv.tv.data.VodDetailResponse(
+                item = channel,
+                watched = channel.watched,
+                metadata = it.casatv.tv.data.VodMetadataDto(
+                    title = initialTitle,
+                    posterUrl = channel.logo.orEmpty(),
+                ),
+                showTitle = initialTitle,
+            )
+            _seriesDetailLoading.value = true
+            vodDetailJob = viewModelScope.launch {
+                try {
+                    val detail = runCatching { api.vodDetails(channel.id) }
+                        .onFailure { err -> if (err is CancellationException) throw err }
+                        .getOrNull()
+                    if (reqId != vodDetailRequestSeq || _activeVodDetail.value?.item?.id != channel.id) return@launch
+                    if (detail != null) {
+                        _activeVodDetail.value = detail
+                    } else if (channel.contentType == "series") {
+                        val legacy = runCatching { api.vodSeriesDetail(channel.id) }
+                            .onFailure { err -> if (err is CancellationException) throw err }
+                            .getOrNull()
+                        if (reqId != vodDetailRequestSeq || _activeVodDetail.value?.item?.id != channel.id) return@launch
+                        if (legacy != null && legacy.seasons.any { it.episodes.isNotEmpty() }) {
+                            _activeVodDetail.value = null
+                            _activeSeriesDetail.value = legacy
+                        }
                     }
-                } else {
-                    startPlayback(channel, contextQueue.ifEmpty { listOf(channel) })
+                } finally {
+                    if (reqId == vodDetailRequestSeq) {
+                        _seriesDetailLoading.value = false
+                    }
                 }
             }
         } else {
+            _seriesDetailLoading.value = false
             startPlayback(channel, contextQueue.ifEmpty { listOf(channel) })
         }
     }
 
     fun closeVodDetail() {
+        vodDetailRequestSeq++
+        vodDetailJob?.cancel()
+        _seriesDetailLoading.value = false
         _activeVodDetail.value = null
         _activeSeriesDetail.value = null
     }
 
     fun closeSeriesDetail() {
+        vodDetailRequestSeq++
+        vodDetailJob?.cancel()
+        _seriesDetailLoading.value = false
         _activeSeriesDetail.value = null
         _activeVodDetail.value = null
     }
@@ -1847,13 +1896,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun openChannelById(itemId: String, onDone: () -> Unit = {}) {
         val srv = _serverUrl.value ?: return
         api.use(srv)
-        viewModelScope.launch {
-            val ch = runCatching { api.channel(itemId) }.getOrNull()
-            if (ch != null) {
-                onDone()
-                if (ch.isVodContent) openVodItem(ch, listOf(ch))
-                else startPlayback(ch, listOf(ch))
+        openChannelJob?.cancel()
+        openChannelJob = viewModelScope.launch {
+            val ch = try {
+                api.channel(itemId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
             }
+            if (!isActive || ch == null) return@launch
+            onDone()
+            if (ch.isVodContent) openVodItem(ch, listOf(ch))
+            else startPlayback(ch, listOf(ch))
         }
     }
 
@@ -2606,6 +2661,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         initialSourceIndex: Int = -1,
         updateVodFocus: Boolean = true,
     ) {
+        vodDetailRequestSeq++
+        vodDetailJob?.cancel()
+        _seriesDetailLoading.value = false
         _lastPlayedChannelId.value = channel.id
         if (updateVodFocus && channel.isVodContent) {
             _lastVodFocusId.value = channel.id

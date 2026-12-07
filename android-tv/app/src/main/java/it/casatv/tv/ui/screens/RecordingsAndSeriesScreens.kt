@@ -545,6 +545,7 @@ fun VodDetailScreen(
     onPlay: (Channel, List<Channel>) -> Unit,
 ) {
     val strings = LocalAppStrings.current
+    val detailLoading by vm.seriesDetailLoading.collectAsStateWithLifecycle()
     val item = detail.item
     val meta = detail.metadata
     val isSeries = item.contentType == "series"
@@ -714,18 +715,36 @@ fun VodDetailScreen(
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
-                    Text(
-                        text = meta.overview.ifBlank {
-                            strings.t(
-                                "Nessuna sinossi aggiuntiva disponibile online per questo titolo.",
-                                "No additional synopsis found online for this title.",
-                                "No hay sinopsis adicional disponible.",
+                    if (detailLoading && meta.overview.isBlank()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp),
                             )
-                        },
-                        color = Color(0xFFE2E8F0),
-                        fontSize = 15.sp,
-                        lineHeight = 22.sp,
-                    )
+                            Text(
+                                text = strings.t("Caricamento dettagli…", "Loading details…", "Cargando detalles…"),
+                                color = Color(0xFF94A3B8),
+                                fontSize = 14.sp,
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = meta.overview.ifBlank {
+                                strings.t(
+                                    "Nessuna sinossi aggiuntiva disponibile online per questo titolo.",
+                                    "No additional synopsis found online for this title.",
+                                    "No hay sinopsis adicional disponible.",
+                                )
+                            },
+                            color = Color(0xFFE2E8F0),
+                            fontSize = 15.sp,
+                            lineHeight = 22.sp,
+                        )
+                    }
                 }
 
                 Column(
@@ -758,6 +777,30 @@ fun VodDetailScreen(
                 }
             }
 
+            if (isSeries && seasons.isEmpty() && detailLoading) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 42.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    CircularProgressIndicator(
+                        color = Color.White,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = strings.t(
+                            "Caricamento stagioni ed episodi…",
+                            "Loading seasons and episodes…",
+                            "Cargando temporadas y episodios…",
+                        ),
+                        color = Color(0xFF94A3B8),
+                        fontSize = 14.sp,
+                    )
+                }
+            }
             if (isSeries && seasons.isNotEmpty()) {
                 Column(
                     modifier = Modifier
