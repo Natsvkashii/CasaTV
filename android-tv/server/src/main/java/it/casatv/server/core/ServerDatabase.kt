@@ -7387,42 +7387,33 @@ class ServerDatabase private constructor(context: Context) :
             }
         }
 
-        // Phase 2: orphan channels no longer referenced in playlist_channels
+        fun readMetaLong(key: String): Long = runCatching {
+            readableDatabase.rawQuery(
+                "SELECT val FROM search_meta WHERE key = ? LIMIT 1",
+                arrayOf(key),
+            ).use { c -> if (c.moveToFirst()) c.getString(0)?.toLongOrNull() ?: 0L else 0L }
+        }.getOrDefault(0L)
+
+        fun writeMetaLong(key: String, value: Long) {
+            runCatching {
+                synchronized(writeLock) {
+                    writableDatabase.execSQL(
+                        "INSERT OR REPLACE INTO search_meta(key, val) VALUES (?, ?)",
+                        arrayOf(key, value.toString()),
+                    )
+                }
+            }
+        }
+
         val maxRowId = readableDatabase.rawQuery("SELECT COALESCE(MAX(rowid), 0) FROM channels", null).use {
             if (it.moveToFirst()) it.getLong(0) else 0L
         }
-        var cursorRowId = 0L
-        while (cursorRowId < maxRowId) {
-            waitWhilePlayback()
-            val endRowId = (cursorRowId + 5_000L).coerceAtMost(maxRowId)
-            val orphanIds = ArrayList<String>(256)
-            readableDatabase.rawQuery(
-                """
-                SELECT c.id FROM channels c
-                WHERE c.rowid > ? AND c.rowid <= ?
-                  AND NOT EXISTS (SELECT 1 FROM playlist_channels pc WHERE pc.channel_id = c.id)
-                """.trimIndent(),
-                arrayOf(cursorRowId.toString(), endRowId.toString()),
-            ).use { c ->
-                while (c.moveToNext()) orphanIds += c.getString(0)
-            }
-            if (orphanIds.isNotEmpty()) {
-                val del = deleteChannelIdsChunked(orphanIds, protectedFavs, shouldPause)
-                removedOrphans += del
-                sinceWal += del
-                if (sinceWal >= 25_000) {
-                    sinceWal = 0
-                    checkpointWal(truncate = false)
-                }
-            }
-            cursorRowId = endRowId
-            onProgress("orphans", scannedRows, removedPlaylists, removedOrphans, removedStreams)
-        }
 
-        // Phase 3: redundant Xtream mirror copies (keep 1 canonical row per host+type+streamId, harvest creds into xtream_accounts)
+        // Phase 2 (now FIRST): redundant Xtream mirror copies (keep 1 canonical row per host+type+streamId, harvest creds into xtream_accounts)
         val seenMirrorCounts = HashMap<String, Int>(65_536)
         val seenHarvestedCreds = HashSet<String>(512)
-        cursorRowId = 0L
+        var cursorRowId = readMetaLong("dedupe_streams_cursor_rowid").coerceIn(0L, maxRowId)
+        var streamsIter = 0
         while (cursorRowId < maxRowId) {
             waitWhilePlayback()
             val endRowId = (cursorRowId + 25_000L).coerceAtMost(maxRowId)
@@ -7479,10 +7470,51 @@ class ServerDatabase private constructor(context: Context) :
                 }
             }
             cursorRowId = endRowId
+            streamsIter++
+            if (streamsIter % 4 == 0) {
+                writeMetaLong("dedupe_streams_cursor_rowid", cursorRowId)
+            }
             onProgress("streams", scannedRows, removedPlaylists, removedOrphans, removedStreams)
             runCatching { Thread.sleep(15L) }
         }
+        writeMetaLong("dedupe_streams_cursor_rowid", 0L)
         runIncrementalMaintenance(pages = 8_192)
+
+        // Phase 3 (now SECOND): orphan channels no longer referenced in playlist_channels
+        cursorRowId = readMetaLong("dedupe_orphans_cursor_rowid").coerceIn(0L, maxRowId)
+        var orphansIter = 0
+        while (cursorRowId < maxRowId) {
+            waitWhilePlayback()
+            val endRowId = (cursorRowId + 5_000L).coerceAtMost(maxRowId)
+            val orphanIds = ArrayList<String>(256)
+            readableDatabase.rawQuery(
+                """
+                SELECT c.id FROM channels c
+                WHERE c.rowid > ? AND c.rowid <= ?
+                  AND NOT EXISTS (SELECT 1 FROM playlist_channels pc WHERE pc.channel_id = c.id)
+                """.trimIndent(),
+                arrayOf(cursorRowId.toString(), endRowId.toString()),
+            ).use { c ->
+                while (c.moveToNext()) orphanIds += c.getString(0)
+            }
+            scannedRows += 5_000
+            if (orphanIds.isNotEmpty()) {
+                val del = deleteChannelIdsChunked(orphanIds, protectedFavs, shouldPause)
+                removedOrphans += del
+                sinceWal += del
+                if (sinceWal >= 25_000) {
+                    sinceWal = 0
+                    checkpointWal(truncate = false)
+                }
+            }
+            cursorRowId = endRowId
+            orphansIter++
+            if (orphansIter % 20 == 0) {
+                writeMetaLong("dedupe_orphans_cursor_rowid", cursorRowId)
+            }
+            onProgress("orphans", scannedRows, removedPlaylists, removedOrphans, removedStreams)
+        }
+        writeMetaLong("dedupe_orphans_cursor_rowid", 0L)
 
         // Phase 4: refresh playlist channel counts + search/stats state
         onProgress("finalize", scannedRows, removedPlaylists, removedOrphans, removedStreams)
