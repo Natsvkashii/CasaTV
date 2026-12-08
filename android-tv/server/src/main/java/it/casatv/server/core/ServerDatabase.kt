@@ -5027,7 +5027,7 @@ class ServerDatabase private constructor(context: Context) :
         return total
     }
 
-    fun deduplicatePlaylists(): DeduplicateResult {
+    fun deduplicatePlaylists(fastOnly: Boolean = false): DeduplicateResult {
         val all = listPlaylists().filter { it.status != "importing" }
         val rankComparator = compareByDescending<PlaylistEntry> { it.enabled }
             .thenByDescending { it.status == "ok" }
@@ -5059,29 +5059,35 @@ class ServerDatabase private constructor(context: Context) :
             }
 
         // Pass 3: uploaded files without contentHash whose channels are >= 98% covered by a kept playlist
-        val keptUploaded = mutableListOf<PlaylistEntry>()
-        val candidates = all
-            .filter { it.id !in toRemove && it.url.isBlank() && it.channelCount > 0 }
-            .sortedWith(rankComparator)
-        for (cand in candidates) {
-            var isDup = false
-            val eligibleParents = keptUploaded.filter { it.channelCount >= cand.channelCount }
-            if (eligibleParents.isNotEmpty()) {
-                val sample = samplePlaylistChannelIds(cand.id)
-                if (sample.size >= 10) {
-                    val threshold = (sample.size * 0.98).toInt().coerceAtLeast(1)
-                    for (parent in eligibleParents) {
-                        if (countSharedChannelIds(parent.id, sample) >= threshold) {
-                            isDup = true
-                            break
+        if (!fastOnly) {
+            val keptUploaded = mutableListOf<PlaylistEntry>()
+            val candidates = all
+                .filter { it.id !in toRemove && it.url.isBlank() && it.contentHash.isBlank() && it.channelCount > 0 }
+                .sortedWith(rankComparator)
+            var overlapChecks = 0
+            for (cand in candidates) {
+                if (overlapChecks >= 2_000) break
+                var isDup = false
+                val eligibleParents = keptUploaded.filter { it.channelCount >= cand.channelCount }
+                if (eligibleParents.isNotEmpty()) {
+                    val sample = samplePlaylistChannelIds(cand.id)
+                    if (sample.size >= 10) {
+                        val threshold = (sample.size * 0.98).toInt().coerceAtLeast(1)
+                        for (parent in eligibleParents) {
+                            overlapChecks++
+                            if (countSharedChannelIds(parent.id, sample) >= threshold) {
+                                isDup = true
+                                break
+                            }
+                            if (overlapChecks >= 2_000) break
                         }
                     }
                 }
-            }
-            if (isDup) {
-                toRemove[cand.id] = cand
-            } else {
-                keptUploaded += cand
+                if (isDup) {
+                    toRemove[cand.id] = cand
+                } else {
+                    keptUploaded += cand
+                }
             }
         }
 
@@ -7374,7 +7380,7 @@ class ServerDatabase private constructor(context: Context) :
     ): StreamDedupeResult {
         val startedMs = System.currentTimeMillis()
         onProgress("playlists", 0, 0, 0, 0)
-        val removedPlaylists = runCatching { deduplicatePlaylists().removedCount }.getOrDefault(0)
+        val removedPlaylists = runCatching { deduplicatePlaylists(fastOnly = true).removedCount }.getOrDefault(0)
         val protectedFavs = listFavoriteChannelIds()
         var scannedRows = 0
         var removedOrphans = 0
