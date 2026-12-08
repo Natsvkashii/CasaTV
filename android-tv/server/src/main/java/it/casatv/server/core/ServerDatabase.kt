@@ -142,6 +142,50 @@ class ServerDatabase private constructor(context: Context) :
         val updatedAt: Long = 0L,
     )
 
+    data class XtreamAccountRow(
+        val id: Long = 0L,
+        val host: String,
+        val scheme: String = "http",
+        val username: String,
+        val password: String,
+        val playlistId: String = "",
+        val xtreamStatus: String = "",
+        val expDate: Long = 0L,
+        val maxConnections: Int = 0,
+        val failCount: Int = 0,
+        val cooldownUntil: Long = 0L,
+        val lastFailAt: Long = 0L,
+        val lastOkAt: Long = 0L,
+        val lastCheckedAt: Long = 0L,
+        val addedAt: Long = 0L,
+    )
+
+    data class XtreamUrlParts(
+        val scheme: String,
+        val host: String,
+        val typeSegment: String,
+        val username: String,
+        val password: String,
+        val tail: String,
+    )
+
+    data class DatabaseStorageInfo(
+        val autoVacuum: Int,
+        val pageCount: Long,
+        val freelistCount: Long,
+        val pageSize: Long,
+        val freelistBytes: Long,
+        val dbBytes: Long,
+        val walBytes: Long,
+        val diskFreeBytes: Long,
+        val diskTotalBytes: Long,
+    )
+
+    private val xtreamAccountsByHost = ConcurrentHashMap<String, List<XtreamAccountRow>>()
+    @Volatile
+    private var xtreamAccountsLoaded = false
+    private val xtreamAccountsLoadLock = Any()
+
     private val sourcePrefsCache = ConcurrentHashMap<String, String>()
     private val sourceHealthCache = ConcurrentHashMap<String, PersistedSourceHealth>()
     private val pendingHealthWrites = ConcurrentHashMap<String, PersistedSourceHealth>()
@@ -1205,6 +1249,29 @@ class ServerDatabase private constructor(context: Context) :
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_provider_accounts_playlist ON provider_accounts(playlist_id)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_provider_accounts_state ON provider_accounts(state)")
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS xtream_accounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                host TEXT NOT NULL,
+                scheme TEXT NOT NULL DEFAULT 'http',
+                username TEXT NOT NULL,
+                password TEXT NOT NULL,
+                playlist_id TEXT NOT NULL DEFAULT '',
+                xtream_status TEXT NOT NULL DEFAULT '',
+                exp_date INTEGER NOT NULL DEFAULT 0,
+                max_connections INTEGER NOT NULL DEFAULT 0,
+                fail_count INTEGER NOT NULL DEFAULT 0,
+                cooldown_until INTEGER NOT NULL DEFAULT 0,
+                last_fail_at INTEGER NOT NULL DEFAULT 0,
+                last_ok_at INTEGER NOT NULL DEFAULT 0,
+                last_checked_at INTEGER NOT NULL DEFAULT 0,
+                added_at INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(host, username, password)
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_xtream_accounts_host ON xtream_accounts(host, fail_count, last_ok_at DESC)")
         db.execSQL(
             """
             CREATE TABLE IF NOT EXISTS vod_canonical_catalog (
@@ -3275,7 +3342,8 @@ class ServerDatabase private constructor(context: Context) :
                 result.add(alt)
             }
         }
-        return result.ifEmpty { listOf(channel) }
+        val expanded = expandXtreamCredentialAlts(result, limit)
+        return expanded.ifEmpty { listOf(channel) }
     }
 
     fun channelCountryCount(): Int = computeCatalogStats().countryCount
@@ -5276,6 +5344,7 @@ class ServerDatabase private constructor(context: Context) :
                 }
             }
         }
+        harvestXtreamAccountsFromChannels(batch, playlistId)
         return linked to nextNumber
     }
 
@@ -6218,15 +6287,468 @@ class ServerDatabase private constructor(context: Context) :
         return totalProcessed
     }
 
-    fun runIncrementalMaintenance() {
+    fun runIncrementalMaintenance(pages: Int = 8_192) {
         synchronized(writeLock) {
             runCatching {
                 writableDatabase.rawQuery("PRAGMA wal_checkpoint(PASSIVE)", null).use { it.moveToFirst() }
             }
             runCatching {
-                writableDatabase.rawQuery("PRAGMA incremental_vacuum(400)", null).use { it.moveToFirst() }
+                writableDatabase.rawQuery("PRAGMA incremental_vacuum(${pages.coerceIn(256, 131_072)})", null).use { it.moveToFirst() }
             }
         }
+    }
+
+    fun getDatabaseStorageInfo(context: Context = appContext): DatabaseStorageInfo {
+        val db = readableDatabase
+        fun pragmaLong(name: String, defaultVal: Long = 0L): Long = runCatching {
+            db.rawQuery("PRAGMA $name", null).use { c -> if (c.moveToFirst()) c.getLong(0) else defaultVal }
+        }.getOrDefault(defaultVal)
+        val autoVacuum = pragmaLong("auto_vacuum").toInt()
+        val pageCount = pragmaLong("page_count")
+        val freelistCount = pragmaLong("freelist_count")
+        val pageSize = pragmaLong("page_size", 4096L).coerceAtLeast(512L)
+        val dbFile = context.getDatabasePath(DB_NAME)
+        val walFile = File("${dbFile.absolutePath}-wal")
+        val dbBytes = dbFile.length().coerceAtLeast(pageCount * pageSize)
+        val walBytes = walFile.length().coerceAtLeast(0L)
+        val statFs = runCatching { android.os.StatFs(context.filesDir.absolutePath) }.getOrNull()
+        val diskFree = statFs?.availableBytes ?: 0L
+        val diskTotal = statFs?.totalBytes ?: 0L
+        return DatabaseStorageInfo(
+            autoVacuum = autoVacuum,
+            pageCount = pageCount,
+            freelistCount = freelistCount,
+            pageSize = pageSize,
+            freelistBytes = freelistCount * pageSize,
+            dbBytes = dbBytes,
+            walBytes = walBytes,
+            diskFreeBytes = diskFree,
+            diskTotalBytes = diskTotal,
+        )
+    }
+
+    fun compactDatabaseSafe(context: Context = appContext): String {
+        val info = getDatabaseStorageInfo(context)
+        if (info.autoVacuum == 2) {
+            synchronized(writeLock) {
+                runCatching {
+                    writableDatabase.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { it.moveToFirst() }
+                }
+                runCatching {
+                    writableDatabase.rawQuery("PRAGMA incremental_vacuum(65536)", null).use { it.moveToFirst() }
+                }
+            }
+            val after = getDatabaseStorageInfo(context)
+            val freedMb = ((info.dbBytes - after.dbBytes) / (1024.0 * 1024.0)).coerceAtLeast(0.0)
+            return "Incremental vacuum eseguito: liberati ${String.format(Locale.US, "%.1f", freedMb)} MB (freelist residuo: ${String.format(Locale.US, "%.2f", after.freelistBytes / (1024.0 * 1024.0 * 1024.0))} GB)"
+        }
+        val estimatedCompactedBytes = ((info.pageCount - info.freelistCount).coerceAtLeast(1L)) * info.pageSize
+        val safetyMarginBytes = 10L * 1024L * 1024L * 1024L
+        if (info.diskFreeBytes <= estimatedCompactedBytes + safetyMarginBytes) {
+            val neededGb = (estimatedCompactedBytes + safetyMarginBytes) / (1024.0 * 1024.0 * 1024.0)
+            val freeGb = info.diskFreeBytes / (1024.0 * 1024.0 * 1024.0)
+            return "Compattazione rimandata per sicurezza: servono ${String.format(Locale.US, "%.1f", neededGb)} GB liberi per riscrivere il DB (disponibili ${String.format(Locale.US, "%.1f", freeGb)} GB). Completa prima la deduplicazione/pulizia credenziali."
+        }
+        synchronized(writeLock) {
+            val wdb = writableDatabase
+            runCatching { wdb.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { it.moveToFirst() } }
+            wdb.execSQL("PRAGMA auto_vacuum = INCREMENTAL")
+            wdb.execSQL("VACUUM")
+        }
+        val after = getDatabaseStorageInfo(context)
+        val beforeGb = info.dbBytes / (1024.0 * 1024.0 * 1024.0)
+        val afterGb = after.dbBytes / (1024.0 * 1024.0 * 1024.0)
+        return "Compattazione + auto_vacuum=INCREMENTAL completata: DB ${String.format(Locale.US, "%.2f", beforeGb)} GB -> ${String.format(Locale.US, "%.2f", afterGb)} GB"
+    }
+
+    fun normalizeXtreamHostPort(scheme: String, hostAuthority: String): String {
+        val raw = hostAuthority.trim().lowercase(Locale.US)
+        val s = scheme.trim().lowercase(Locale.US)
+        return when {
+            s == "http" && raw.endsWith(":80") -> raw.removeSuffix(":80")
+            s == "https" && raw.endsWith(":443") -> raw.removeSuffix(":443")
+            else -> raw
+        }
+    }
+
+    fun parseXtreamUrlParts(rawUrl: String): XtreamUrlParts? {
+        val trimmed = rawUrl.trim()
+        XTREAM_PATH_TYPED_RE.matchEntire(trimmed)?.let { m ->
+            val scheme = m.groupValues[1].lowercase(Locale.US)
+            val host = normalizeXtreamHostPort(scheme, m.groupValues[2])
+            val typeSeg = m.groupValues[3].lowercase(Locale.US)
+            val user = m.groupValues[4]
+            val pass = m.groupValues[5]
+            val tail = m.groupValues[6]
+            if (host.isNotBlank() && user.isNotBlank() && pass.isNotBlank() && tail.isNotBlank()) {
+                return XtreamUrlParts(scheme, host, typeSeg, user, pass, tail)
+            }
+        }
+        XTREAM_PATH_BARE_RE.matchEntire(trimmed)?.let { m ->
+            val scheme = m.groupValues[1].lowercase(Locale.US)
+            val host = normalizeXtreamHostPort(scheme, m.groupValues[2])
+            val user = m.groupValues[3]
+            val pass = m.groupValues[4]
+            val tail = m.groupValues[5]
+            if (host.isNotBlank() && user.isNotBlank() && pass.isNotBlank() && tail.isNotBlank()) {
+                return XtreamUrlParts(scheme, host, "", user, pass, tail)
+            }
+        }
+        return null
+    }
+
+    fun parseXtreamPlaylistUrl(rawUrl: String, playlistId: String = ""): XtreamAccountRow? {
+        val trimmed = rawUrl.trim()
+        if (!trimmed.contains("get.php", ignoreCase = true)) return null
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase(Locale.US)?.takeIf { it == "http" || it == "https" } ?: return null
+        val rawHost = uri.host?.lowercase(Locale.US)?.takeIf { it.isNotBlank() } ?: return null
+        val hostPort = if (uri.port > 0) normalizeXtreamHostPort(scheme, "$rawHost:${uri.port}") else rawHost
+        val params = (uri.rawQuery ?: "").split('&')
+        var user = ""
+        var pass = ""
+        for (p in params) {
+            val eq = p.indexOf('=')
+            if (eq <= 0) continue
+            val k = p.substring(0, eq).lowercase(Locale.US)
+            val v = runCatching { java.net.URLDecoder.decode(p.substring(eq + 1), "UTF-8") }.getOrDefault(p.substring(eq + 1)).trim()
+            if (k == "username") user = v
+            else if (k == "password") pass = v
+        }
+        if (user.isBlank() || pass.isBlank()) return null
+        return XtreamAccountRow(
+            host = hostPort,
+            scheme = scheme,
+            username = user,
+            password = pass,
+            playlistId = playlistId,
+            addedAt = System.currentTimeMillis() / 1000L,
+        )
+    }
+
+    private fun readXtreamAccountRow(c: Cursor): XtreamAccountRow = XtreamAccountRow(
+        id = c.getLong(0),
+        host = c.getString(1).orEmpty(),
+        scheme = c.getString(2).orEmpty().ifBlank { "http" },
+        username = c.getString(3).orEmpty(),
+        password = c.getString(4).orEmpty(),
+        playlistId = c.getString(5).orEmpty(),
+        xtreamStatus = c.getString(6).orEmpty(),
+        expDate = c.getLong(7),
+        maxConnections = c.getInt(8),
+        failCount = c.getInt(9),
+        cooldownUntil = c.getLong(10),
+        lastFailAt = c.getLong(11),
+        lastOkAt = c.getLong(12),
+        lastCheckedAt = c.getLong(13),
+        addedAt = c.getLong(14),
+    )
+
+    private fun ensureXtreamAccountsLoaded() {
+        if (xtreamAccountsLoaded) return
+        synchronized(xtreamAccountsLoadLock) {
+            if (xtreamAccountsLoaded) return
+            runCatching {
+                val grouped = HashMap<String, MutableList<XtreamAccountRow>>()
+                readableDatabase.rawQuery(
+                    """
+                    SELECT id, host, scheme, username, password, playlist_id, xtream_status,
+                           exp_date, max_connections, fail_count, cooldown_until, last_fail_at,
+                           last_ok_at, last_checked_at, added_at
+                    FROM xtream_accounts
+                    ORDER BY fail_count ASC, last_ok_at DESC
+                    """.trimIndent(),
+                    null,
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val row = readXtreamAccountRow(c)
+                        grouped.getOrPut(row.host) { ArrayList(4) }.add(row)
+                    }
+                }
+                xtreamAccountsByHost.clear()
+                grouped.forEach { (h, list) -> xtreamAccountsByHost[h] = list }
+            }
+            xtreamAccountsLoaded = true
+        }
+    }
+
+    private fun reloadXtreamHostCache(host: String) {
+        val normHost = host.trim().lowercase(Locale.US)
+        val rows = runCatching {
+            readableDatabase.rawQuery(
+                """
+                SELECT id, host, scheme, username, password, playlist_id, xtream_status,
+                       exp_date, max_connections, fail_count, cooldown_until, last_fail_at,
+                       last_ok_at, last_checked_at, added_at
+                FROM xtream_accounts
+                WHERE host = ?
+                ORDER BY fail_count ASC, last_ok_at DESC
+                """.trimIndent(),
+                arrayOf(normHost),
+            ).use { it.mapAll(::readXtreamAccountRow) }
+        }.getOrDefault(emptyList())
+        if (rows.isEmpty()) xtreamAccountsByHost.remove(normHost) else xtreamAccountsByHost[normHost] = rows
+    }
+
+    fun listXtreamAccountsForHost(host: String): List<XtreamAccountRow> {
+        ensureXtreamAccountsLoaded()
+        return xtreamAccountsByHost[host.trim().lowercase(Locale.US)].orEmpty()
+    }
+
+    fun upsertXtreamAccountsBatch(accounts: Collection<XtreamAccountRow>): Int {
+        if (accounts.isEmpty()) return 0
+        val nowSec = System.currentTimeMillis() / 1000L
+        var inserted = 0
+        val affectedHosts = HashSet<String>()
+        synchronized(writeLock) {
+            val wdb = writableDatabase
+            createExtraTables(wdb)
+            wdb.beginTransaction()
+            try {
+                wdb.compileStatement(
+                    """
+                    INSERT OR IGNORE INTO xtream_accounts
+                    (host, scheme, username, password, playlist_id, xtream_status, exp_date, max_connections, added_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """.trimIndent(),
+                ).use { stmt ->
+                    for (acc in accounts) {
+                        val h = acc.host.trim().lowercase(Locale.US)
+                        val u = acc.username.trim()
+                        val p = acc.password.trim()
+                        if (h.isBlank() || u.isBlank() || p.isBlank()) continue
+                        stmt.clearBindings()
+                        stmt.bindString(1, h)
+                        stmt.bindString(2, acc.scheme.ifBlank { "http" })
+                        stmt.bindString(3, u)
+                        stmt.bindString(4, p)
+                        stmt.bindString(5, acc.playlistId)
+                        stmt.bindString(6, acc.xtreamStatus)
+                        stmt.bindLong(7, acc.expDate)
+                        stmt.bindLong(8, acc.maxConnections.toLong())
+                        stmt.bindLong(9, if (acc.addedAt > 0L) acc.addedAt else nowSec)
+                        if (stmt.executeInsert() != -1L) {
+                            inserted++
+                        }
+                        affectedHosts.add(h)
+                    }
+                }
+                wdb.setTransactionSuccessful()
+            } finally {
+                wdb.endTransaction()
+            }
+        }
+        if (xtreamAccountsLoaded) {
+            affectedHosts.forEach { reloadXtreamHostCache(it) }
+        }
+        return inserted
+    }
+
+    private fun harvestXtreamAccountsFromChannels(channels: List<IptvChannel>, playlistId: String) {
+        if (channels.isEmpty()) return
+        ensureXtreamAccountsLoaded()
+        val toInsert = LinkedHashMap<String, XtreamAccountRow>(4)
+        for (ch in channels) {
+            val parts = parseXtreamUrlParts(ch.url) ?: continue
+            val existing = xtreamAccountsByHost[parts.host].orEmpty()
+            val alreadyCached = existing.any { it.username == parts.username && it.password == parts.password }
+            if (!alreadyCached) {
+                val key = "${parts.host}|${parts.username}|${parts.password}"
+                if (key !in toInsert) {
+                    toInsert[key] = XtreamAccountRow(
+                        host = parts.host,
+                        scheme = parts.scheme,
+                        username = parts.username,
+                        password = parts.password,
+                        playlistId = playlistId,
+                    )
+                    if (toInsert.size >= 8) break
+                }
+            }
+        }
+        if (toInsert.isNotEmpty()) {
+            runCatching { upsertXtreamAccountsBatch(toInsert.values) }
+        }
+    }
+
+    fun listXtreamAccountsDueForCheck(nowSec: Long, staleSec: Long = 12L * 3600L, limit: Int = 80): List<XtreamAccountRow> {
+        val cutoff = nowSec - staleSec
+        return runCatching {
+            readableDatabase.rawQuery(
+                """
+                SELECT id, host, scheme, username, password, playlist_id, xtream_status,
+                       exp_date, max_connections, fail_count, cooldown_until, last_fail_at,
+                       last_ok_at, last_checked_at, added_at
+                FROM xtream_accounts
+                WHERE (exp_date > 0 AND exp_date <= ?)
+                   OR last_checked_at = 0
+                   OR last_checked_at < ?
+                ORDER BY
+                    CASE WHEN exp_date > 0 AND exp_date <= ? THEN 0 WHEN last_checked_at = 0 THEN 1 ELSE 2 END,
+                    last_checked_at ASC
+                LIMIT ?
+                """.trimIndent(),
+                arrayOf(nowSec.toString(), cutoff.toString(), nowSec.toString(), limit.coerceIn(1, 300).toString()),
+            ).use { it.mapAll(::readXtreamAccountRow) }
+        }.getOrDefault(emptyList())
+    }
+
+    fun xtreamAccountStats(): Pair<Int, Int> = runCatching {
+        readableDatabase.rawQuery(
+            "SELECT COUNT(*), COUNT(DISTINCT host) FROM xtream_accounts",
+            null,
+        ).use { c -> if (c.moveToFirst()) c.getInt(0) to c.getInt(1) else 0 to 0 }
+    }.getOrDefault(0 to 0)
+
+    fun markXtreamAccountHealthy(
+        host: String,
+        username: String,
+        password: String,
+        xtreamStatus: String,
+        expDate: Long,
+        maxConnections: Int,
+    ) {
+        val normHost = host.trim().lowercase(Locale.US)
+        val nowSec = System.currentTimeMillis() / 1000L
+        synchronized(writeLock) {
+            writableDatabase.execSQL(
+                """
+                UPDATE xtream_accounts
+                SET xtream_status = ?, exp_date = ?, max_connections = ?,
+                    fail_count = 0, cooldown_until = 0, last_ok_at = ?, last_checked_at = ?
+                WHERE host = ? AND username = ? AND password = ?
+                """.trimIndent(),
+                arrayOf(xtreamStatus, expDate, maxConnections, nowSec, nowSec, normHost, username, password),
+            )
+        }
+        if (xtreamAccountsLoaded) reloadXtreamHostCache(normHost)
+    }
+
+    fun markXtreamAccountCooldown(
+        host: String,
+        username: String,
+        password: String,
+        cooldownSec: Long = 900L,
+    ) {
+        val normHost = host.trim().lowercase(Locale.US)
+        val nowSec = System.currentTimeMillis() / 1000L
+        synchronized(writeLock) {
+            writableDatabase.execSQL(
+                """
+                UPDATE xtream_accounts
+                SET cooldown_until = ?, last_checked_at = ?
+                WHERE host = ? AND username = ? AND password = ?
+                """.trimIndent(),
+                arrayOf(nowSec + cooldownSec, nowSec, normHost, username, password),
+            )
+        }
+        if (xtreamAccountsLoaded) reloadXtreamHostCache(normHost)
+    }
+
+    fun revokeAndDeleteXtreamAccount(
+        host: String,
+        username: String,
+        password: String,
+        reason: String,
+    ): Int {
+        val normHost = host.trim().lowercase(Locale.US)
+        var deleted = 0
+        var remaining = 0
+        synchronized(writeLock) {
+            val wdb = writableDatabase
+            deleted = wdb.delete(
+                "xtream_accounts",
+                "host = ? AND username = ? AND password = ?",
+                arrayOf(normHost, username, password),
+            )
+            remaining = wdb.rawQuery(
+                "SELECT COUNT(*) FROM xtream_accounts WHERE host = ?",
+                arrayOf(normHost),
+            ).use { if (it.moveToFirst()) it.getInt(0) else 0 }
+        }
+        if (xtreamAccountsLoaded) reloadXtreamHostCache(normHost)
+        if (deleted > 0) {
+            val masked = if (username.length <= 4) "***" else "${username.take(2)}***${username.takeLast(2)}"
+            ServerDiagnosticLogger.get(appContext).log(
+                code = DiagnosticCodes.SRV_XTREAM_CRED_REVOKED,
+                severity = "warn",
+                channelId = normHost,
+                channelName = normHost,
+                message = "Credenziale Xtream revocata su $normHost ($masked · $reason · rimasti $remaining account)",
+                details = mapOf("host" to normHost, "reason" to reason, "remainingAccounts" to remaining),
+            )
+        }
+        return remaining
+    }
+
+    fun seedXtreamAccountsFromExistingCatalog(maxPlaylists: Int = 1000): Int {
+        val harvested = LinkedHashMap<String, XtreamAccountRow>(256)
+        val db = readableDatabase
+        val pls = listPlaylists().take(maxPlaylists)
+        for (pl in pls) {
+            if (pl.url.isNotBlank()) {
+                parseXtreamPlaylistUrl(pl.url, pl.id)?.let { row ->
+                    harvested["${row.host}|${row.username}|${row.password}"] = row
+                }
+            }
+            if (pl.channelCount > 0) {
+                runCatching {
+                    db.rawQuery(
+                        "SELECT url FROM channels WHERE playlist_id = ? LIMIT 5",
+                        arrayOf(pl.id),
+                    ).use { c ->
+                        while (c.moveToNext()) {
+                            val parts = parseXtreamUrlParts(c.getString(0).orEmpty()) ?: continue
+                            val k = "${parts.host}|${parts.username}|${parts.password}"
+                            if (k !in harvested) {
+                                harvested[k] = XtreamAccountRow(
+                                    host = parts.host,
+                                    scheme = parts.scheme,
+                                    username = parts.username,
+                                    password = parts.password,
+                                    playlistId = pl.id,
+                                )
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        return if (harvested.isNotEmpty()) upsertXtreamAccountsBatch(harvested.values) else 0
+    }
+
+    private fun expandXtreamCredentialAlts(baseAlts: List<IptvChannel>, limit: Int): List<IptvChannel> {
+        if (baseAlts.isEmpty()) return baseAlts
+        val nowSec = System.currentTimeMillis() / 1000L
+        val out = ArrayList<IptvChannel>(limit)
+        val seenUrls = LinkedHashSet<String>(limit * 2)
+        for (alt in baseAlts) {
+            if (out.size >= limit) break
+            val u = alt.url.trim()
+            if (u.isNotBlank() && seenUrls.add(u)) {
+                out.add(alt)
+            }
+        }
+        if (out.size >= limit) return out
+        for (alt in baseAlts) {
+            if (out.size >= limit) break
+            val parts = parseXtreamUrlParts(alt.url) ?: continue
+            val pool = listXtreamAccountsForHost(parts.host)
+            if (pool.size <= 1) continue
+            var addedForHost = 0
+            for (acc in pool) {
+                if (out.size >= limit || addedForHost >= 3) break
+                if (acc.cooldownUntil > nowSec) continue
+                val typePart = if (parts.typeSegment.isNotBlank()) "${parts.typeSegment}/" else ""
+                val rebuilt = "${acc.scheme}://${parts.host}/$typePart${acc.username}/${acc.password}/${parts.tail}"
+                if (seenUrls.add(rebuilt)) {
+                    out.add(alt.copy(id = "${alt.id}#xa${acc.id}", url = rebuilt))
+                    addedForHost++
+                }
+            }
+        }
+        return out
     }
 
     /* ------------------------------------------------------------------ */
@@ -6897,15 +7419,17 @@ class ServerDatabase private constructor(context: Context) :
             onProgress("orphans", scannedRows, removedPlaylists, removedOrphans, removedStreams)
         }
 
-        // Phase 3: redundant Xtream mirror copies (keep up to 4 live / 2 VOD per host+type+streamId)
+        // Phase 3: redundant Xtream mirror copies (keep 1 canonical row per host+type+streamId, harvest creds into xtream_accounts)
         val seenMirrorCounts = HashMap<String, Int>(65_536)
+        val seenHarvestedCreds = HashSet<String>(512)
         cursorRowId = 0L
         while (cursorRowId < maxRowId) {
             waitWhilePlayback()
             val endRowId = (cursorRowId + 25_000L).coerceAtMost(maxRowId)
             val dupIds = ArrayList<String>(512)
+            val harvestedBatch = ArrayList<XtreamAccountRow>(32)
             readableDatabase.rawQuery(
-                "SELECT rowid, id, url, content_type FROM channels WHERE rowid > ? AND rowid <= ? ORDER BY rowid ASC",
+                "SELECT rowid, id, url, content_type, playlist_id FROM channels WHERE rowid > ? AND rowid <= ? ORDER BY rowid ASC",
                 arrayOf(cursorRowId.toString(), endRowId.toString()),
             ).use { c ->
                 while (c.moveToNext()) {
@@ -6913,9 +7437,25 @@ class ServerDatabase private constructor(context: Context) :
                     val id = c.getString(1) ?: continue
                     val url = c.getString(2).orEmpty()
                     val ct = c.getString(3).orEmpty()
+                    val plId = c.getString(4).orEmpty()
+                    val parts = parseXtreamUrlParts(url)
+                    if (parts != null) {
+                        val credKey = "${parts.host}|${parts.username}|${parts.password}"
+                        if (seenHarvestedCreds.add(credKey)) {
+                            harvestedBatch.add(
+                                XtreamAccountRow(
+                                    host = parts.host,
+                                    scheme = parts.scheme,
+                                    username = parts.username,
+                                    password = parts.password,
+                                    playlistId = plId,
+                                ),
+                            )
+                        }
+                    }
                     val key = extractXtreamMirrorKey(url, ct) ?: continue
                     val cur = seenMirrorCounts[key] ?: 0
-                    val maxKeep = if (ct.equals("movie", true) || ct.equals("series", true)) 2 else 4
+                    val maxKeep = 1
                     if (cur >= maxKeep) {
                         dupIds.add(id)
                     } else {
@@ -6926,19 +7466,23 @@ class ServerDatabase private constructor(context: Context) :
                     }
                 }
             }
+            if (harvestedBatch.isNotEmpty()) {
+                runCatching { upsertXtreamAccountsBatch(harvestedBatch) }
+            }
             if (dupIds.isNotEmpty()) {
                 val del = deleteChannelIdsChunked(dupIds, protectedFavs, shouldPause)
                 removedStreams += del
                 sinceWal += del
                 if (sinceWal >= 25_000) {
                     sinceWal = 0
-                    checkpointWal(truncate = false)
+                    runIncrementalMaintenance(pages = 8_192)
                 }
             }
             cursorRowId = endRowId
             onProgress("streams", scannedRows, removedPlaylists, removedOrphans, removedStreams)
             runCatching { Thread.sleep(15L) }
         }
+        runIncrementalMaintenance(pages = 8_192)
 
         // Phase 4: refresh playlist channel counts + search/stats state
         onProgress("finalize", scannedRows, removedPlaylists, removedOrphans, removedStreams)
@@ -7341,6 +7885,14 @@ class ServerDatabase private constructor(context: Context) :
             """^https?://([^/]+)/(?:(live|movie|series)/)?[^/]+/[^/]+/(\d+)(?:\.[a-z0-9]+)?(?:\?.*)?$""",
             RegexOption.IGNORE_CASE,
         )
+        private val XTREAM_PATH_TYPED_RE = Regex(
+            """^(https?)://([^/]+)/(live|movie|series)/([^/?#]+)/([^/?#]+)/([^#]+)$""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val XTREAM_PATH_BARE_RE = Regex(
+            """^(https?)://([^/]+)/([^/?#]+)/([^/?#]+)/(\d+(?:\.[a-z0-9]+)?(?:\?[^#]*)?)$""",
+            RegexOption.IGNORE_CASE,
+        )
         private const val LIVE_CANON_VERSION = "v1"
         private val LIVE_LEADING_TAG_RE = Regex("""^(?:\[([^\]]{2,10})]|\(([^)]{2,10})\)|([A-Za-z0-9]{2,8}(?:-[A-Za-z0-9]{2,4})?))\s*[:|/]\s*""")
         private val SIMILAR_LEADING_TAG_RE = Regex("""^(?:\[[^\]]{1,12}\]|\([^)]{1,12}\)|[A-Za-z0-9]{2,6}\s*[:|\-]|\d{1,4}\s*[:|\-])\s*""")
@@ -7355,7 +7907,7 @@ class ServerDatabase private constructor(context: Context) :
         private const val CLIENT_TTL_SECONDS = 90
         const val DIAGNOSTIC_RETENTION_DAYS = 14
         private const val DIAGNOSTIC_MAX_ROWS = 50_000
-        private const val MAX_VOD_SOURCES_PER_TITLE = 8
+        private const val MAX_VOD_SOURCES_PER_TITLE = 3
         private const val ENABLED_CHANNEL_WHERE = """
             (EXISTS (
                 SELECT 1 FROM playlist_channels pc

@@ -143,8 +143,34 @@ class AutonomousSourceManager private constructor(context: Context) {
     private fun isPlaybackBusy(): Boolean =
         playbackActiveCheck?.invoke() ?: db.hasActivePlayingClient()
 
+    private fun isDiskSpaceGuarded(): Boolean = runCatching {
+        val statFs = android.os.StatFs(app.filesDir.absolutePath)
+        val total = statFs.totalBytes
+        val avail = statFs.availableBytes
+        val freeGb = avail / (1024.0 * 1024.0 * 1024.0)
+        val usedPct = if (total > 0L) ((total - avail) * 100.0 / total) else 0.0
+        usedPct >= 75.0 || freeGb < 55.0
+    }.getOrDefault(false)
+
+    private var lastDiskGuardLogMs = 0L
+
     private suspend fun runWorkerTick() {
         if (isPlaybackBusy()) return
+        if (isDiskSpaceGuarded()) {
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - lastDiskGuardLogMs >= 3_600_000L) {
+                lastDiskGuardLogMs = nowMs
+                Log.w(TAG, "Disk guard attivo (>=75% o <55GB liberi): download M3U in pausa, raccolta sole credenziali Xtream")
+            }
+            val pending = db.pickNextDueAutonomousLinks(nowSec = nowMs / 1000L, limit = 10, excludedHosts = emptySet())
+            val rows = pending.mapNotNull { entry ->
+                if (isXtreamPlaylistUrl(entry.url)) db.parseXtreamPlaylistUrl(entry.url) else null
+            }
+            if (rows.isNotEmpty()) {
+                runCatching { db.upsertXtreamAccountsBatch(rows) }
+            }
+            return
+        }
         runCatching { db.skipCappedXtreamHostsInQueue(MAX_HEALTHY_PLAYLISTS_PER_XTREAM_HOST) }
             .onFailure { Log.w(TAG, "skipCappedXtreamHostsInQueue failed: ${it.message}") }
         val importEngine = PlaylistImportEngine.get(app)
@@ -184,15 +210,18 @@ class AutonomousSourceManager private constructor(context: Context) {
 
         val hostKey = entry.host.lowercase(Locale.US)
         if (hostKey.isNotEmpty() && isXtreamPlaylistUrl(entry.url)) {
+            db.parseXtreamPlaylistUrl(entry.url)?.let { acc ->
+                runCatching { db.upsertXtreamAccountsBatch(listOf(acc)) }
+            }
             val activeForHost = db.countActiveOrImportingPlaylistsForHost(hostKey)
-            if (activeForHost >= MAX_HEALTHY_PLAYLISTS_PER_XTREAM_HOST) {
+            if (activeForHost >= MAX_HEALTHY_PLAYLISTS_PER_XTREAM_HOST || isDiskSpaceGuarded()) {
                 db.markAutonomousLinkDuplicate(
                     id = entry.id,
-                    reason = "Host già coperto da $activeForHost playlist attive ($hostKey · max $MAX_HEALTHY_PLAYLISTS_PER_XTREAM_HOST mirror)",
+                    reason = "Credenziale salvata nel pool Xtream ($hostKey · $activeForHost playlist attive)",
                     contentHash = "",
                     nowSec = System.currentTimeMillis() / 1000L,
                 )
-                Log.i(TAG, "Skipped redundant Xtream account for $hostKey ($activeForHost active playlists)")
+                Log.i(TAG, "Saved Xtream cred to pool & skipped M3U download for $hostKey ($activeForHost active playlists)")
                 wakeSignal.set(true)
                 return
             }

@@ -386,7 +386,7 @@ class CasaHttpServer(
             "playlist" -> playlistRoutes(session, parts)
             "playlists" -> playlistsRoutes(session, parts)
             "sources" -> sourcesRoutes(session, parts)
-            "system" -> system(session)
+            "system" -> systemRoutes(session, parts)
             "version" -> version(session)
             "update" -> updateRoutes(session, parts)
             "clients" -> clients(session, parts)
@@ -807,6 +807,9 @@ class CasaHttpServer(
                     val httpStatus = body.int("httpStatus") ?: body.int("httpStatusCode") ?: 0
                     val groupKey = db.canonicalGroupKeyForChannel(iptvChannel)
                     db.recordSourceFeedback(groupKey, url, event, latencyMs, httpStatus = httpStatus, channelName = iptvChannel.name)
+                    if (event.equals("error", ignoreCase = true) && httpStatus in intArrayOf(401, 403, 458)) {
+                        it.casatv.server.core.StreamHealthManager.get(context).verifyAndRevokeXtreamUrlAsync(url, httpStatus)
+                    }
                     when (event.lowercase(Locale.ROOT)) {
                         "manual_select" -> liveRelay.markPreferredSource(iptvChannel.id, groupKey, url)
                         "stall", "buffering" -> liveRelay.recordStreamStall(url, groupKey)
@@ -1972,6 +1975,73 @@ class CasaHttpServer(
     /* ------------------------------------------------------------------ */
     /* System, devices, version                                            */
     /* ------------------------------------------------------------------ */
+
+    private fun systemRoutes(session: IHTTPSession, parts: List<String>): Response {
+        val sub = parts.getOrNull(1)
+        if (sub == "storage" && session.method == Method.GET) {
+            requireAdmin(session)?.let { return it }
+            val info = db.getDatabaseStorageInfo(context)
+            val (xtAccounts, xtHosts) = db.xtreamAccountStats()
+            val diskUsedPct = if (info.diskTotalBytes > 0L) {
+                ((info.diskTotalBytes - info.diskFreeBytes) * 100.0 / info.diskTotalBytes)
+            } else 0.0
+            val gbDiv = 1024.0 * 1024.0 * 1024.0
+            return jsonResponse(
+                buildJsonObject {
+                    put("ok", true)
+                    put("autoVacuum", info.autoVacuum)
+                    put("dbGb", String.format(Locale.US, "%.2f", info.dbBytes / gbDiv).toDouble())
+                    put("walMb", String.format(Locale.US, "%.2f", info.walBytes / (1024.0 * 1024.0)).toDouble())
+                    put("freelistGb", String.format(Locale.US, "%.2f", info.freelistBytes / gbDiv).toDouble())
+                    put("diskFreeGb", String.format(Locale.US, "%.2f", info.diskFreeBytes / gbDiv).toDouble())
+                    put("diskUsedPct", String.format(Locale.US, "%.1f", diskUsedPct).toDouble())
+                    put("xtreamAccounts", xtAccounts)
+                    put("xtreamHosts", xtHosts)
+                },
+            )
+        }
+        if (sub == "xtream-sweep" && session.method == Method.POST) {
+            requireAdmin(session)?.let { return it }
+            session.drainBodyIfPresent()
+            val started = it.casatv.server.core.StreamHealthManager.get(context).triggerXtreamSweepAsync(120)
+            return jsonResponse(buildJsonObject {
+                put("ok", true)
+                put("started", started)
+            })
+        }
+        if (sub == "compact-db" && session.method == Method.POST) {
+            requireAdmin(session)?.let { return it }
+            session.drainBodyIfPresent()
+            val info = db.getDatabaseStorageInfo(context)
+            val estimatedCompactedBytes = ((info.pageCount - info.freelistCount).coerceAtLeast(1L)) * info.pageSize
+            val safetyMarginBytes = 10L * 1024L * 1024L * 1024L
+            val canStart = info.autoVacuum == 2 || info.diskFreeBytes > (estimatedCompactedBytes + safetyMarginBytes)
+            if (canStart) {
+                bgScope.launch {
+                    val res = runCatching { db.compactDatabaseSafe(context) }.getOrElse { it.message ?: "Errore" }
+                    android.util.Log.i("CasaDB", "compact-db result: $res")
+                }
+                val msg = if (info.autoVacuum == 2) {
+                    "Incremental vacuum avviato in background"
+                } else {
+                    "Compattazione completa + auto_vacuum=INCREMENTAL avviata in background"
+                }
+                return jsonResponse(buildJsonObject {
+                    put("ok", true)
+                    put("started", true)
+                    put("message", msg)
+                })
+            } else {
+                val msg = db.compactDatabaseSafe(context)
+                return jsonResponse(buildJsonObject {
+                    put("ok", true)
+                    put("started", false)
+                    put("message", msg)
+                })
+            }
+        }
+        return system(session)
+    }
 
     private fun system(session: IHTTPSession): Response {
         requireAdmin(session)?.let { return it }

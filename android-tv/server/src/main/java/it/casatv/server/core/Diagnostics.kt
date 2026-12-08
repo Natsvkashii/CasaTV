@@ -57,6 +57,7 @@ object DiagnosticCodes {
     const val SRV_METRICS_SNAP = "SRV_METRICS_SNAP"
     const val SRV_DISK_LOW = "SRV_DISK_LOW"
     const val SRV_WAL_LARGE = "SRV_WAL_LARGE"
+    const val SRV_XTREAM_CRED_REVOKED = "SRV_XTREAM_CRED_REVOKED"
     const val SRV_REC_START = "SRV_REC_START"
     const val SRV_REC_DONE = "SRV_REC_DONE"
     const val SRV_REC_FAIL = "SRV_REC_FAIL"
@@ -117,6 +118,7 @@ object DiagnosticCodes {
         SRV_METRICS_SNAP to ("info" to "Snapshot periodico risorse (disco, DB, WAL, RAM, coda import)"),
         SRV_DISK_LOW to ("error" to "Spazio libero su disco inferiore alla soglia di sicurezza (< 15 GB)"),
         SRV_WAL_LARGE to ("warn" to "File SQLite -wal molto grande (> 1 GB)"),
+        SRV_XTREAM_CRED_REVOKED to ("warn" to "Credenziale Xtream scaduta o revocata rimossa dal pool"),
         SRV_REC_START to ("info" to "Avvio registrazione DVR sul server"),
         SRV_REC_DONE to ("info" to "Registrazione DVR completata"),
         SRV_REC_FAIL to ("error" to "Registrazione DVR fallita o interrotta"),

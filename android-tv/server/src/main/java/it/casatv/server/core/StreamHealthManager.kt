@@ -72,6 +72,8 @@ class StreamHealthManager private constructor(context: Context) {
     private val lastCleanupAtMs = AtomicLong(0L)
     private val totalAutoPurgedStreams = AtomicInteger(0)
     private val totalAutoPurgedPlaylists = AtomicInteger(0)
+    private val recentXtreamVerifyAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val xtreamSweepRunning = AtomicBoolean(false)
 
     fun start(
         isPlaybackActive: () -> Boolean,
@@ -91,6 +93,9 @@ class StreamHealthManager private constructor(context: Context) {
                     }
                     if (!isBusy()) {
                         runSafeCleanup(purgeConfirmedDeadPlaylists = false)
+                    }
+                    if (!isBusy()) {
+                        sweepXtreamAccounts(maxCount = 60, manual = false)
                     }
                     if (!isBusy() && !db.isVodCanonReady()) {
                         db.incrementalPopulateVodCanonicalCatalog(stopCheck = ::isBusy, maxBatches = 15)
@@ -219,11 +224,12 @@ class StreamHealthManager private constructor(context: Context) {
                 val ageMs = checkNow - firstFailed
 
                 val nextState = when {
+                    failWindows >= 2 && checkRes.hardDeadAccount -> "purge_ready"
                     prevAcc?.state == "quarantine" && prevAcc.quarantinedAt > 0L &&
                         (checkNow - prevAcc.quarantinedAt) >= QUARANTINE_HOLD_MS &&
                         checkRes.hardDeadAccount -> "purge_ready"
                     prevAcc?.state == "quarantine" -> "quarantine"
-                    failWindows >= 2 && (checkRes.hardDeadAccount || (failWindows >= 4 && ageMs >= 7L * 86_400_000L)) -> "quarantine"
+                    failWindows >= 2 && (failWindows >= 4 && ageMs >= 7L * 86_400_000L) -> "quarantine"
                     else -> "suspect"
                 }
                 val qAt = if (nextState == "quarantine" || nextState == "purge_ready") {
@@ -413,6 +419,131 @@ class StreamHealthManager private constructor(context: Context) {
         }
         Log.i("CasaHealth", "Playlist '${pl.name}' ripristinata manualmente come attiva")
         return true
+    }
+
+    fun verifyAndRevokeXtreamUrlAsync(streamUrl: String, httpStatus: Int) {
+        val creds = playlistManager.extractXtreamCredentials(streamUrl) ?: return
+        val baseUri = runCatching { URI(creds.baseUrl) }.getOrNull()
+        val hostPort = if (baseUri != null) {
+            val rawAuthority = if (baseUri.port > 0) "${baseUri.host.orEmpty()}:${baseUri.port}" else baseUri.host.orEmpty()
+            db.normalizeXtreamHostPort(baseUri.scheme.orEmpty(), rawAuthority)
+        } else {
+            creds.host
+        }
+        val throttleKey = "$hostPort|${creds.username}"
+        val now = System.currentTimeMillis()
+        val prevAt = recentXtreamVerifyAt[throttleKey] ?: 0L
+        if (now - prevAt < 300_000L) return
+        recentXtreamVerifyAt[throttleKey] = now
+
+        scope.launch {
+            runCatching {
+                val res = playlistManager.checkXtreamAccount(creds)
+                val nowSec = System.currentTimeMillis() / 1000L
+                val isHardDead = res.reachable && !res.active && (
+                    res.status in setOf("Expired", "Banned", "Disabled", "AuthFailed") ||
+                        (res.expDateSec > 0L && res.expDateSec < nowSec)
+                    )
+                when {
+                    isHardDead -> {
+                        db.revokeAndDeleteXtreamAccount(
+                            host = hostPort,
+                            username = creds.username,
+                            password = creds.password,
+                            reason = "HTTP $httpStatus -> ${res.status}",
+                        )
+                    }
+                    res.reachable && res.active && res.maxCons > 0 && res.activeCons >= res.maxCons -> {
+                        db.markXtreamAccountCooldown(hostPort, creds.username, creds.password, 900L)
+                    }
+                    res.reachable && res.active -> {
+                        db.markXtreamAccountHealthy(
+                            host = hostPort,
+                            username = creds.username,
+                            password = creds.password,
+                            xtreamStatus = res.status,
+                            expDate = res.expDateSec,
+                            maxConnections = res.maxCons,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun triggerXtreamSweepAsync(maxCount: Int = 100): Boolean {
+        if (!xtreamSweepRunning.compareAndSet(false, true)) return false
+        scope.launch {
+            try {
+                sweepXtreamAccounts(maxCount = maxCount, manual = true)
+            } finally {
+                xtreamSweepRunning.set(false)
+            }
+        }
+        return true
+    }
+
+    suspend fun sweepXtreamAccounts(maxCount: Int = 80, manual: Boolean = false): String {
+        if (!manual && isBusy()) return "skipped_busy"
+        val (existingCount, _) = db.xtreamAccountStats()
+        if (existingCount == 0 || manual) {
+            runCatching { db.seedXtreamAccountsFromExistingCatalog(1000) }
+        }
+        val nowSec = System.currentTimeMillis() / 1000L
+        val due = db.listXtreamAccountsDueForCheck(nowSec = nowSec, limit = maxCount)
+        if (due.isEmpty()) return "Nessuna credenziale Xtream da verificare"
+
+        var okCount = 0
+        var revokedCount = 0
+        var cooldownCount = 0
+        for (acc in due) {
+            if (!manual && isBusy()) break
+            val creds = PlaylistManager.XtreamCredentials(
+                baseUrl = "${acc.scheme}://${acc.host}",
+                host = acc.host.substringBefore(':'),
+                username = acc.username,
+                password = acc.password,
+            )
+            val res = runCatching { playlistManager.checkXtreamAccount(creds) }.getOrNull() ?: continue
+            val checkSec = System.currentTimeMillis() / 1000L
+            val isHardDead = res.reachable && !res.active && (
+                res.status in setOf("Expired", "Banned", "Disabled", "AuthFailed") ||
+                    (res.expDateSec > 0L && res.expDateSec < checkSec)
+                )
+            when {
+                isHardDead -> {
+                    db.revokeAndDeleteXtreamAccount(
+                        host = acc.host,
+                        username = acc.username,
+                        password = acc.password,
+                        reason = "Sweep -> ${res.status}",
+                    )
+                    revokedCount++
+                }
+                res.reachable && res.active && res.maxCons > 0 && res.activeCons >= res.maxCons -> {
+                    db.markXtreamAccountCooldown(acc.host, acc.username, acc.password, 900L)
+                    cooldownCount++
+                }
+                res.reachable && res.active -> {
+                    db.markXtreamAccountHealthy(
+                        host = acc.host,
+                        username = acc.username,
+                        password = acc.password,
+                        xtreamStatus = res.status,
+                        expDate = res.expDateSec,
+                        maxConnections = res.maxCons,
+                    )
+                    okCount++
+                }
+                else -> {
+                    db.markXtreamAccountCooldown(acc.host, acc.username, acc.password, 3600L)
+                }
+            }
+            delay(250L)
+        }
+        val msg = "Sweep credenziali Xtream: $okCount attive, $revokedCount scadute/revocate rimosse, $cooldownCount in cooldown"
+        Log.i("CasaHealth", msg)
+        return msg
     }
 
     fun snapshot(): MaintenanceStatusSnapshot {
