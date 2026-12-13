@@ -750,7 +750,7 @@ object M3uParser {
         }
     }
 
-    private fun idFor(url: String): String {
+    internal fun idFor(url: String): String {
         val digest = MessageDigest.getInstance("SHA-1").digest(url.toByteArray())
         return "m3u-" + digest.take(8).joinToString("") { "%02x".format(it) }
     }

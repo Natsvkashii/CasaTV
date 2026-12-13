@@ -70,6 +70,7 @@ class PlaylistManager(context: Context) {
 
     suspend fun addPlaylist(name: String, rawUrl: String): PlaylistEntry = withContext(Dispatchers.IO) {
         val url = rawUrl.trim()
+        ActivityLog.event("Playlist","Analisi nuova sorgente remota")
         val existingByUrl = db.findPlaylistByUrl(url)
         val playlistId = existingByUrl?.id ?: ("pl_" + java.util.UUID.randomUUID().toString().take(8))
         val cleanName = name.trim().ifBlank {
@@ -92,6 +93,7 @@ class PlaylistManager(context: Context) {
         val dlFile = try {
             downloadToTempFile(url)
         } catch (error: Exception) {
+            ActivityLog.failure("Import","Download sorgente",error)
             val failed = PlaylistEntry(
                 id = playlistId,
                 name = cleanName,
@@ -198,12 +200,34 @@ class PlaylistManager(context: Context) {
         }
     }
 
+    // Resume an interrupted legacy download only from its own local file.
+    // Never discard the partial links during recovery.
+    fun recoverLocalRefresh(row: PlaylistEntry, file: java.io.File) {
+        if (row.status != "importing" || row.channelCount != 0 || row.url.isBlank()) return
+        if (db.getPlaylist(row.id) != row || db.catalogBusy || app.filesDir.usableSpace < 16L * 1024 * 1024 * 1024) return
+        ActivityLog.event("Recupero","Ripresa da file locale ${ActivityLog.ref(row.id)}")
+        val result = ingestStreamingFile(file, row.id, row.name, row.url)
+        if (result.channelCount > 0 && result.status != "importing") file.delete()
+    }
+
     private fun ingestStreamingFile(
         file: java.io.File,
         playlistId: String,
         name: String,
         url: String,
     ): PlaylistEntry {
+        check(db.directImport.compareAndSet(false, true)) { "Importazione già in corso" }
+        try {
+            check(!db.catalogBusy) { "Manutenzione catalogo in corso" }
+            return ActivityLog.trace("Import","Integrazione ${ActivityLog.ref(playlistId)} · ${file.length()} byte") {
+                importStreamingFile(file, playlistId, name, url)
+            }
+        } finally {
+            db.directImport.set(false)
+        }
+    }
+
+    private fun importStreamingFile(file: java.io.File, playlistId: String, name: String, url: String): PlaylistEntry {
         val fingerprint = PlaylistImportEngine.computeFileFingerprint(file)
         val seed = PlaylistEntry(
             id = playlistId,
@@ -215,25 +239,55 @@ class PlaylistManager(context: Context) {
             lastError = "Importazione in corso…",
             contentHash = fingerprint,
         )
-        val (_, initialNum) = db.preparePlaylistImport(seed)
-        var nextNum = initialNum
-        var total = 0
-        M3uParser.streamParse(file, playlistId, batchSize = 2500, fastCountryOnly = false) { batch, _ ->
-            val (linked, nextN) = db.upsertChannelBatch(playlistId, batch, total, nextNum)
-            nextNum = nextN
-            total += linked
+        val old = db.getPlaylist(playlistId)
+        val fullHash = if (url.isNotBlank()) {
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            file.inputStream().buffered().use { input ->
+                val buf = ByteArray(65536)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    digest.update(buf, 0, n)
+                }
+            }
+            digest.digest().joinToString("") { "%02x".format(it) }
+        } else ""
+        val hashes = app.getSharedPreferences("playlist_sha256", Context.MODE_PRIVATE)
+        if (fullHash.isNotEmpty() && old != null && old.status in setOf("ok","warn") &&
+            old.channelCount > 0 && old.url == url && old.contentHash == fingerprint &&
+            hashes.getString(playlistId, null) == fullHash) {
+            ActivityLog.event("Import","File invariato ${ActivityLog.ref(playlistId)}")
+            return old
         }
-        if (total == 0) {
-            val err = diagnoseEmptyPlaylistError(readHeadSample(file))
-            db.finalizePlaylistImport(playlistId, 0, "error", err)
-            return db.getPlaylist(playlistId) ?: seed.copy(status = "error", lastError = err)
+        hashes.edit().remove(playlistId).apply()
+        val staging = old != null && url.isNotBlank()
+        var total = 0
+        try {
+            var nextNum = if (staging) db.beginRefresh() else db.preparePlaylistImport(seed).second
+            M3uParser.streamParse(file, playlistId, batchSize = 2500, fastCountryOnly = false) { batch, _ ->
+                if (staging) db.checkDedupeStorage()
+                val (linked, nextN) = db.upsertChannelBatch(playlistId, batch, total, nextNum, stageRefresh = staging)
+                nextNum = nextN
+                total += linked
+            }
+            if (total == 0) {
+                val err = diagnoseEmptyPlaylistError(readHeadSample(file))
+                if (staging) db.updatePlaylistStatus(playlistId, "error", err)
+                else db.finalizePlaylistImport(playlistId, 0, "error", err)
+                return db.getPlaylist(playlistId) ?: seed.copy(status = "error", lastError = err)
+            }
+            if (staging) total = db.publishRefresh(requireNotNull(old), fingerprint)
+        } finally {
+            if (staging) db.endRefresh()
         }
         val (status, lastError) = probeSamplesForPlaylist(playlistId, total)
         db.finalizePlaylistImport(playlistId, total, status, lastError)
+        if (fullHash.isNotEmpty()) hashes.edit().putString(playlistId, fullHash).apply()
         return db.getPlaylist(playlistId) ?: seed.copy(channelCount = total, status = status, lastError = lastError)
     }
 
     fun probeSamplesForPlaylist(playlistId: String, totalChannels: Int): Pair<String, String> {
+        ActivityLog.event("Analisi","Verifica campioni ${ActivityLog.ref(playlistId)} · $totalChannels canali")
         val samples = db.sampleChannelsForPlaylist(playlistId, 16)
         if (samples.isEmpty()) return "error" to "Nessun canale nella playlist"
         return probeSampleStreams(samples, totalChannels = totalChannels.coerceAtLeast(samples.size))
@@ -309,6 +363,7 @@ class PlaylistManager(context: Context) {
     }
 
     suspend fun deepCheckPlaylist(id: String): DeepPlaylistProbeResult? = withContext(Dispatchers.IO) {
+        ActivityLog.event("Analisi","Verifica playlist ${ActivityLog.ref(id)}")
         val p = db.getPlaylist(id) ?: return@withContext null
         val samples = db.sampleChannelsForPlaylist(id, 20)
         if (samples.isEmpty()) {
@@ -358,11 +413,13 @@ class PlaylistManager(context: Context) {
     }
 
     suspend fun refreshPlaylist(id: String): PlaylistEntry? = withContext(Dispatchers.IO) {
+        ActivityLog.event("Playlist","Aggiornamento remoto ${ActivityLog.ref(id)}")
         val p = db.getPlaylist(id) ?: return@withContext null
         if (p.url.isBlank()) return@withContext checkPlaylist(id)
         val dlFile = try {
             downloadToTempFile(p.url)
         } catch (error: Exception) {
+            ActivityLog.failure("Playlist","Download ${ActivityLog.ref(id)}",error)
             db.updatePlaylistStatus(id, "error", "Download fallito: ${error.message ?: error.javaClass.simpleName}")
             return@withContext db.getPlaylist(id)
         }
@@ -389,6 +446,7 @@ class PlaylistManager(context: Context) {
         val dlFile = try {
             downloadToTempFile(url)
         } catch (error: Exception) {
+            ActivityLog.failure("Import","Download sorgente",error)
             throw PlaylistException(PlaylistError.Download, error)
         }
         try {
@@ -441,6 +499,8 @@ class PlaylistManager(context: Context) {
         }
         var updated = 0
         for (entry in enabledRemote) {
+            if (db.catalogBusy || PlaylistImportEngine.get(app).hasActiveImport() ||
+                AutonomousSourceManager.get(app).isDiskSpaceGuarded()) break
             runCatching { refreshPlaylist(entry.id) }
                 .onSuccess { if (it != null && it.channelCount > 0) updated++ }
         }

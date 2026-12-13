@@ -1,5 +1,7 @@
 package it.casatv.server.service
 
+import it.casatv.server.core.ActivityLog
+
 import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
@@ -182,6 +184,7 @@ class ServerService : Service() {
             retryJob = null
             val ip = NetworkUtils.primaryIp()
             ServerRuntime.setRunning(port, ip)
+            ActivityLog.event("Server","In ascolto sulla porta $port","OK")
             registerMdns(port)
             startPlaylistAutoRefresh()
             AutonomousSourceManager.get(this).start()
@@ -197,6 +200,7 @@ class ServerService : Service() {
             Log.i("CasaTV", "ServerService avviato autonomamente su http://${ip ?: "0.0.0.0"}:$port")
             true
         } catch (error: Exception) {
+            ActivityLog.failure("Server","Avvio HTTP",error)
             Log.e("CasaTV", "Errore avvio NanoHTTPD: ${error.message}", error)
             runCatching { http.stop() }
             if (server?.isAlive == true) {
@@ -317,7 +321,9 @@ class ServerService : Service() {
                 delay(AUTO_REFRESH_CHECK_MS)
                 val lastImport = Prefs.playlistLastImport(this@ServerService)
                 val nowSeconds = System.currentTimeMillis() / 1000
-                if (nowSeconds - lastImport >= PLAYLIST_REFRESH_INTERVAL_SECONDS) {
+                if (nowSeconds - lastImport >= PLAYLIST_REFRESH_INTERVAL_SECONDS &&
+                    !it.casatv.server.core.AutonomousSourceManager.get(this@ServerService).isDiskSpaceGuarded() &&
+                    !ServerDatabase.get(this@ServerService).catalogBusy) {
                     val refreshed = runCatching { playlistManager.refreshAllEnabled() }.getOrDefault(0)
                     if (refreshed > 0) startLogoPrewarm()
                 }
@@ -464,6 +470,7 @@ class ServerService : Service() {
     }
 
     private fun stopServer() = synchronized(serverLock) {
+        ActivityLog.event("Server","Arresto servizio HTTP")
         retryJob?.cancel()
         retryJob = null
         watchdogJob?.cancel()

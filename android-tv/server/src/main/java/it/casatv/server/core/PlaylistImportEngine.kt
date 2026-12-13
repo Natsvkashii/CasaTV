@@ -133,6 +133,9 @@ class PlaylistImportEngine private constructor(context: Context) {
     init {
         maintenanceScope.launch {
             delay(1_000L)
+            if (File(app.getDatabasePath("casatv-server.db").path + "-wal").length() > 512L * 1024 * 1024) {
+                db.checkpointWal(truncate = true)
+            }
             runCatching { db.warmPersistedCatalogStatsOnly() }
                 .onFailure { Log.w("CasaImport", "warmPersistedCatalogStatsOnly failed: ${it.message}") }
             delay(1_500L)
@@ -141,7 +144,7 @@ class PlaylistImportEngine private constructor(context: Context) {
                 .onFailure { Log.w("CasaImport", "warmCatalogStats failed: ${it.message}") }
             while (hasActiveImport()) delay(4_000L)
             runCatching { db.buildSearchIndexIncrementally() }
-                .onFailure { Log.w("CasaImport", "buildSearchIndexIncrementally failed: ${it.message}") }
+                .onFailure { ActivityLog.failure("Indice","Ricerca",it) }
             while (hasActiveImport()) delay(4_000L)
             runCatching { db.classifyContentTypesIncrementally() }
                 .onFailure { Log.w("CasaImport", "classifyContentTypesIncrementally failed: ${it.message}") }
@@ -158,7 +161,7 @@ class PlaylistImportEngine private constructor(context: Context) {
             runCatching { db.ensurePerformanceIndexes() }
                 .onFailure { Log.w("CasaImport", "ensurePerformanceIndexes failed: ${it.message}") }
             runCatching { cleanupStaleArtifacts(afterRecovery = false) }
-            runCatching { recoverPendingImports() }
+            runCatching { ActivityLog.trace("Recupero","Controllo importazioni") { recoverPendingImports() } }
                 .onFailure { Log.w("CasaImport", "recoverPendingImports failed: ${it.message}") }
             runCatching { cleanupStaleArtifacts(afterRecovery = true) }
             for (item in queue) {
@@ -166,6 +169,7 @@ class PlaylistImportEngine private constructor(context: Context) {
                 activeJobId = item.jobId
                 runCatching { processJob(item) }
                     .onFailure { err ->
+                        ActivityLog.failure("Coda","Importazione ${ActivityLog.ref(item.playlistId)}",err)
                         Log.e("CasaImport", "Import job ${item.jobId} crashed: ${err.message}", err)
                         val msg = err.message ?: err.javaClass.simpleName
                         db.finalizePlaylistImport(item.playlistId, 0, "error", msg)
@@ -209,7 +213,7 @@ class PlaylistImportEngine private constructor(context: Context) {
 
     fun importsDir(): File = File(app.cacheDir, "m3u_imports").apply { mkdirs() }
 
-    fun hasActiveImport(): Boolean = activeJobId != null || jobs.values.any { it.phase == "queued" }
+    fun hasActiveImport(): Boolean = db.directImport.get() || activeJobId != null || jobs.values.any { it.phase == "queued" }
 
     fun pendingQueueCount(): Int = pendingQueueCount.get() + (if (activeJobId != null) 1 else 0)
 
@@ -258,7 +262,23 @@ class PlaylistImportEngine private constructor(context: Context) {
             .filter { it.status == "importing" }
             .sortedBy { it.addedAt }
 
+        // The old direct importer used cacheDir, outside the managed import queue.
+        ActivityLog.event("Recupero","Ricerca file locali · ${importingRows.size} importazioni incomplete")
+        val cached = app.cacheDir.listFiles().orEmpty().filter {
+            it.isFile && it.name.startsWith("pl_dl_") && it.extension == "m3u" && it.length() > 0
+        }
+        for (row in importingRows.sortedByDescending { it.updatedAt }) {
+            if (row.url.isBlank() || row.channelCount != 0 || row.contentHash.isBlank()) continue
+            val file = cached.singleOrNull {
+                it.exists() && kotlin.math.abs(it.lastModified() / 1000 - row.updatedAt) <= 120 &&
+                    computeFileFingerprint(it) == row.contentHash
+            } ?: continue
+            runCatching { playlistManager.recoverLocalRefresh(row, file) }
+                .onFailure { ActivityLog.failure("Recupero","Ripristino ${ActivityLog.ref(row.id)}",it) }
+        }
+
         val finalizedIds = mutableSetOf<String>()
+        ActivityLog.event("Recupero","Verifica di ${importingRows.size} importazioni interrotte")
         val finalizedNames = mutableSetOf<String>()
 
         for (row in importingRows) {
@@ -471,6 +491,7 @@ class PlaylistImportEngine private constructor(context: Context) {
 
     private fun registerJob(snap: ImportJobSnapshot) {
         jobs[snap.jobId] = snap
+        logPhase(snap)
         synchronized(recentJobOrder) {
             if (!recentJobOrder.contains(snap.jobId)) {
                 recentJobOrder.addLast(snap.jobId)
@@ -494,8 +515,33 @@ class PlaylistImportEngine private constructor(context: Context) {
         }
     }
 
+    private fun logPhase(job: ImportJobSnapshot) {
+        val phase = when(job.phase) {
+            "queued" -> "In coda"
+            "downloading" -> "Download"
+            "splitting" -> "Divisione file"
+            "importing" -> "Importazione"
+            "categorizing" -> "Classificazione"
+            "probing" -> "Analisi campioni"
+            "error" -> "Errore importazione"
+            else -> if (job.duplicateSkipped) "Duplicato ignorato" else "Completata"
+        }
+        val level = when {
+            job.error.isNotEmpty() || job.phase == "error" -> "ERROR"
+            job.phase == "done" -> "OK"
+            else -> "INFO"
+        }
+        ActivityLog.event("Coda","$phase ${ActivityLog.ref(job.playlistId)} · lavoro ${ActivityLog.ref(job.jobId)} · ${job.percent}% · ${job.channelsImported} canali",level)
+    }
+
     private fun updateJob(jobId: String, transform: (ImportJobSnapshot) -> ImportJobSnapshot) {
-        jobs.computeIfPresent(jobId) { _, cur -> transform(cur) }
+        jobs.computeIfPresent(jobId) { _, cur ->
+            val next = transform(cur)
+            if (next.phase != cur.phase || next.percent / 5 != cur.percent / 5) logPhase(next)
+            if (next.statusMessage.startsWith("In pausa") && next.statusMessage != cur.statusMessage)
+                ActivityLog.event("Coda","Pausa per riproduzione ${ActivityLog.ref(next.playlistId)}","WARN")
+            next
+        }
     }
 
     private suspend fun processJob(item: QueuedImport) {
@@ -721,7 +767,7 @@ class PlaylistImportEngine private constructor(context: Context) {
             db.finalizePlaylistImport(playlistId, totalChannels, status, lastError)
             if (totalChannels > 0) {
                 runCatching { db.buildSearchIndexIncrementally() }
-                    .onFailure { Log.w("CasaImport", "buildSearchIndexIncrementally failed: ${it.message}") }
+                    .onFailure { ActivityLog.failure("Indice","Ricerca",it) }
                 runCatching { db.classifyContentTypesIncrementally() }
                     .onFailure { Log.w("CasaImport", "classifyContentTypesIncrementally failed: ${it.message}") }
                 needsCanonicalRebuild = true

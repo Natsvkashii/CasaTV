@@ -79,6 +79,12 @@ class ServerDatabase private constructor(context: Context) :
     private var vodGlobalIndexesReady: Boolean = false
     private val vodGlobalIndexesLock = Any()
     private val liveCanonLock = Any()
+    private val catalogTask = AtomicBoolean(false)
+    val catalogBusy: Boolean get() = catalogTask.get()
+    val directImport = AtomicBoolean(false)
+    fun incompleteImports(): Boolean = readableDatabase.rawQuery(
+        "SELECT 1 FROM playlists WHERE status='importing' LIMIT 1", null
+    ).use { it.moveToFirst() }
     private val vodCategoryCache = ConcurrentHashMap<String, Pair<Long, List<Pair<String, Int>>>>()
     private val vodCountryCountCache = ConcurrentHashMap<String, Pair<Long, Map<String, Int>>>()
     private val vodCategoryComputeLock = Any()
@@ -240,8 +246,8 @@ class ServerDatabase private constructor(context: Context) :
         super.onConfigure(db)
         runCatching { db.enableWriteAheadLogging() }
         runCatching { db.execSQL("PRAGMA synchronous = NORMAL") }
-        runCatching { db.execSQL("PRAGMA temp_store = MEMORY") }
-        runCatching { db.execSQL("PRAGMA cache_size = -131072") }
+        runCatching { db.execSQL("PRAGMA temp_store = FILE") }
+        runCatching { db.execSQL("PRAGMA cache_size = -32768") }
         runCatching { db.execSQL("PRAGMA mmap_size = 536870912") }
         runCatching { db.execSQL("PRAGMA busy_timeout = 10000") }
     }
@@ -369,6 +375,10 @@ class ServerDatabase private constructor(context: Context) :
     }
 
     fun buildSearchIndexIncrementally() {
+        return ActivityLog.trace("Catalogo", "Indice di ricerca") { buildSearchIndexIncrementallyImpl() }
+    }
+
+    private fun buildSearchIndexIncrementallyImpl() {
         val t0 = System.currentTimeMillis()
         val ftsAvailable = synchronized(writeLock) {
             val db = writableDatabase
@@ -405,6 +415,7 @@ class ServerDatabase private constructor(context: Context) :
         val chunkSize = 5_000L
         while (cursor < maxRowId) {
             val end = (cursor + chunkSize).coerceAtMost(maxRowId)
+            ActivityLog.progress("Indice","fts","Ricerca · riga $cursor / $maxRowId")
             val inserted = synchronized(writeLock) {
                 val db = writableDatabase
                 db.beginTransaction()
@@ -452,6 +463,10 @@ class ServerDatabase private constructor(context: Context) :
     }
 
     fun classifyContentTypesIncrementally() {
+        return ActivityLog.trace("Catalogo", "Classificazione contenuti") { classifyContentTypesIncrementallyImpl() }
+    }
+
+    private fun classifyContentTypesIncrementallyImpl() {
         val t0 = System.currentTimeMillis()
         val dbRead = readableDatabase
         val m3u8FixDone = runCatching {
@@ -516,6 +531,7 @@ class ServerDatabase private constructor(context: Context) :
         var sinceLog = 0L
         val chunkSize = 50_000L
         while (cursor < maxRowId) {
+            ActivityLog.progress("Indice","classify","Classificazione · riga $cursor / $maxRowId")
             val end = (cursor + chunkSize).coerceAtMost(maxRowId)
             val updated = synchronized(writeLock) {
                 val db = writableDatabase
@@ -677,6 +693,16 @@ class ServerDatabase private constructor(context: Context) :
     }
 
     fun rebuildLiveCanonicalMapSync(force: Boolean = false) {
+        if (!catalogTask.compareAndSet(false, true)) return
+        try {
+            if (directImport.get() || (liveCanonReady && incompleteImports())) return
+            ActivityLog.trace("Catalogo","Mappa canali live") { rebuildLiveMap(force) }
+        } finally {
+            catalogTask.set(false)
+        }
+    }
+
+    private fun rebuildLiveMap(force: Boolean) {
         synchronized(liveCanonLock) {
             val t0 = System.currentTimeMillis()
             val dbRead = readableDatabase
@@ -705,123 +731,153 @@ class ServerDatabase private constructor(context: Context) :
                 }
             }
 
-            class GroupBest(
-                var bestId: String,
-                var bestScore: Int,
-                var bestNumber: Int,
-                var count: Int,
-            )
-
+            // Do not hold a read snapshot or a list of every source for the entire rebuild.
             val enabledWhere = enabledChannelWhere()
-            val liveWhere = if (vodClassifyReady) {
-                "c.content_type = 'live'"
-            } else {
+            val liveWhere = if (vodClassifyReady) "c.content_type = 'live'" else
                 "(c.content_type NOT IN ('movie', 'series') AND c.url NOT LIKE '%/movie/%' AND c.url NOT LIKE '%/series/%')"
+            val wdb = writableDatabase
+            val generation = statsGeneration.get()
+            if (appContext.filesDir.usableSpace < 12L * 1024 * 1024 * 1024 + maxRowId * 192L) {
+                ActivityLog.event("Catalogo","Mappa rinviata per spazio insufficiente","WARN")
+                Log.w("CasaDB", "Mappa live rinviata per spazio di lavoro insufficiente")
+                return
             }
-            val groups = HashMap<String, GroupBest>(65_536)
-            val entries = ArrayList<Pair<String, String>>(120_000)
-
-            dbRead.rawQuery(
-                "SELECT c.id, c.name, c.url, c.logo, c.country, c.tvg_id, c.quality, c.number FROM channels c WHERE $liveWhere AND $enabledWhere",
-                null,
-            ).use { cursor ->
-                while (cursor.moveToNext()) {
-                    val id = cursor.getString(0) ?: continue
-                    val name = cursor.getString(1).orEmpty()
-                    val url = cursor.getString(2).orEmpty()
-                    val logo = cursor.getString(3)
-                    val country = cursor.getString(4).orEmpty()
-                    val tvgId = cursor.getString(5).orEmpty()
-                    val quality = cursor.getString(6).orEmpty()
-                    val number = cursor.getInt(7)
-
-                    val (gKey, _) = canonicalLiveGroupKeyAndCountry(name, country, tvgId)
-                    val sc = livePrimaryScore(name, url, logo, quality, number)
-                    entries.add(id to gKey)
-                    val existing = groups[gKey]
-                    if (existing == null) {
-                        groups[gKey] = GroupBest(id, sc, number, 1)
-                    } else {
-                        existing.count += 1
-                        if (sc < existing.bestScore || (sc == existing.bestScore && number < existing.bestNumber)) {
-                            existing.bestId = id
-                            existing.bestScore = sc
-                            existing.bestNumber = number
-                        }
-                    }
-                }
-            }
-
-            synchronized(writeLock) {
-                val wdb = writableDatabase
-                createLiveCanonicalTable(wdb)
-                wdb.execSQL("DROP TABLE IF EXISTS live_canonical_map_tmp")
-                wdb.execSQL(
-                    """
-                    CREATE TABLE live_canonical_map_tmp (
-                        channel_id TEXT PRIMARY KEY,
-                        group_key TEXT NOT NULL,
-                        is_primary INTEGER NOT NULL DEFAULT 0,
-                        source_count INTEGER NOT NULL DEFAULT 1
-                    )
-                    """.trimIndent(),
-                )
-            }
-
-            var i = 0
-            val n = entries.size
-            while (i < n) {
-                val end = (i + 10_000).coerceAtMost(n)
-                synchronized(writeLock) {
-                    val wdb = writableDatabase
-                    wdb.beginTransaction()
-                    try {
-                        wdb.compileStatement(
-                            "INSERT OR REPLACE INTO live_canonical_map_tmp(channel_id, group_key, is_primary, source_count) VALUES (?, ?, ?, ?)",
-                        ).use { stmt ->
-                            for (idx in i until end) {
-                                val (id, gKey) = entries[idx]
-                                val grp = groups[gKey]
-                                val isPrim = if (grp != null && grp.bestId == id) 1L else 0L
-                                val cnt = (grp?.count ?: 1).toLong()
-                                stmt.clearBindings()
-                                stmt.bindString(1, id)
-                                stmt.bindString(2, gKey)
-                                stmt.bindLong(3, isPrim)
-                                stmt.bindLong(4, cnt)
-                                stmt.executeInsert()
-                            }
-                        }
-                        wdb.setTransactionSuccessful()
-                    } finally {
-                        wdb.endTransaction()
-                    }
-                }
-                i = end
-            }
-
-            synchronized(writeLock) {
-                val wdb = writableDatabase
+            fun writeBatch(block: () -> Unit) = synchronized(writeLock) {
+                check(generation == statsGeneration.get()) { "Catalogo modificato durante la ricostruzione" }
                 wdb.beginTransaction()
                 try {
-                    wdb.execSQL("DROP TABLE IF EXISTS live_canonical_map")
-                    wdb.execSQL("ALTER TABLE live_canonical_map_tmp RENAME TO live_canonical_map")
-                    wdb.execSQL("CREATE INDEX IF NOT EXISTS idx_live_canon_group ON live_canonical_map(group_key)")
-                    wdb.execSQL("CREATE INDEX IF NOT EXISTS idx_live_canon_primary ON live_canonical_map(is_primary, channel_id)")
-                    wdb.execSQL("INSERT OR REPLACE INTO search_meta(key, val) VALUES ('live_canon_version', ?)", arrayOf(LIVE_CANON_VERSION))
-                    wdb.execSQL("INSERT OR REPLACE INTO search_meta(key, val) VALUES ('live_canon_max_rowid', ?)", arrayOf(maxRowId.toString()))
+                    block()
                     wdb.setTransactionSuccessful()
                 } finally {
                     wdb.endTransaction()
                 }
             }
-
+            data class Candidate(val id: String, val key: String, val score: Int, val number: Int)
+            val scratch = File(appContext.noBackupFilesDir, "live-winners.db")
+            SQLiteDatabase.deleteDatabase(scratch)
+            var total = 0L
+            try {
+                SQLiteDatabase.openOrCreateDatabase(scratch, null).use { winners ->
+                    winners.execSQL("CREATE TABLE best(k TEXT PRIMARY KEY, id TEXT, score INTEGER, num INTEGER, n INTEGER) WITHOUT ROWID")
+                    writeBatch {
+                        wdb.execSQL("DROP TABLE IF EXISTS live_canonical_map_tmp")
+                        wdb.execSQL("""CREATE TABLE live_canonical_map_tmp(
+                            channel_id TEXT PRIMARY KEY, group_key TEXT NOT NULL,
+                            is_primary INTEGER NOT NULL DEFAULT 0, source_count INTEGER NOT NULL DEFAULT 1)""")
+                    }
+                    var row = 0L
+                    while (row < maxRowId) {
+                        checkDedupeStorage()
+                        val end = minOf(row + 5000L, maxRowId)
+                        val batch = ArrayList<Candidate>()
+                        dbRead.rawQuery(
+                            """SELECT c.id,c.name,c.url,c.logo,c.country,c.tvg_id,c.quality,c.number
+                               FROM channels c WHERE c.rowid > ? AND c.rowid <= ? AND $liveWhere AND $enabledWhere
+                               ORDER BY c.rowid""", arrayOf(row.toString(), end.toString()),
+                        ).use { c ->
+                            while (c.moveToNext()) {
+                                val name = c.getString(1).orEmpty()
+                                val number = c.getInt(7)
+                                val key = canonicalLiveGroupKeyAndCountry(name, c.getString(4).orEmpty(), c.getString(5).orEmpty()).first
+                                val score = livePrimaryScore(name, c.getString(2).orEmpty(), c.getString(3), c.getString(6).orEmpty(), number)
+                                batch.add(Candidate(c.getString(0), key, score, number))
+                            }
+                        }
+                        row = end
+                        if (batch.isEmpty()) continue
+                        winners.beginTransaction()
+                        try {
+                            // Compatible with older Android SQLite versions without UPSERT.
+                            winners.compileStatement("INSERT OR IGNORE INTO best VALUES(?,?,?,?,0)").use { insert ->
+                                winners.compileStatement("""UPDATE best SET n=n+1,
+                                    id=CASE WHEN ?2<score OR (?2=score AND ?3<num) THEN ?1 ELSE id END,
+                                    num=CASE WHEN ?2<score OR (?2=score AND ?3<num) THEN ?3 ELSE num END,
+                                    score=min(score,?2) WHERE k=?4""").use { update ->
+                                    for (v in batch) {
+                                        insert.bindString(1,v.key)
+                                        insert.bindString(2,v.id)
+                                        insert.bindLong(3,v.score.toLong())
+                                        insert.bindLong(4,v.number.toLong())
+                                        insert.execute()
+                                        update.bindString(1,v.id)
+                                        update.bindLong(2,v.score.toLong())
+                                        update.bindLong(3,v.number.toLong())
+                                        update.bindString(4,v.key)
+                                        update.execute()
+                                    }
+                                }
+                            }
+                            winners.setTransactionSuccessful()
+                        } finally {
+                            winners.endTransaction()
+                        }
+                        writeBatch {
+                            wdb.compileStatement("INSERT INTO live_canonical_map_tmp(channel_id,group_key) VALUES(?,?)").use { stmt ->
+                                for (v in batch) {
+                                    stmt.bindString(1,v.id)
+                                    stmt.bindString(2,v.key)
+                                    stmt.execute()
+                                }
+                            }
+                        }
+                        ActivityLog.progress("Catalogo","live","Raggruppamento live · riga $row / $maxRowId")
+                        total += batch.size
+                    }
+                    var offset = 0L
+                    while (offset < total) {
+                        checkDedupeStorage()
+                        val end = minOf(offset + 5000, total)
+                        val best = HashMap<String, Pair<String,Long>>()
+                        dbRead.rawQuery("SELECT DISTINCT group_key FROM live_canonical_map_tmp WHERE rowid>? AND rowid<=?",
+                            arrayOf(offset.toString(),end.toString())).use { c ->
+                            val keys = buildList { while (c.moveToNext()) add(c.getString(0)) }
+                            for (part in keys.chunked(400)) {
+                                val marks = part.joinToString(",") { "?" }
+                                winners.rawQuery("SELECT k,id,n FROM best WHERE k IN ($marks)",part.toTypedArray()).use { b ->
+                                    while (b.moveToNext()) best[b.getString(0)] = b.getString(1) to b.getLong(2)
+                                }
+                            }
+                        }
+                        val rows = dbRead.rawQuery("SELECT rowid,group_key FROM live_canonical_map_tmp WHERE rowid>? AND rowid<=?",
+                            arrayOf(offset.toString(),end.toString())).use { c ->
+                            buildList { while (c.moveToNext()) add(c.getLong(0) to best.getValue(c.getString(1))) }
+                        }
+                        writeBatch {
+                            wdb.compileStatement("UPDATE live_canonical_map_tmp SET is_primary=(channel_id=?),source_count=? WHERE rowid=?").use { stmt ->
+                                for ((id, win) in rows) {
+                                    stmt.bindString(1,win.first)
+                                    stmt.bindLong(2,win.second)
+                                    stmt.bindLong(3,id)
+                                    stmt.execute()
+                                }
+                            }
+                        }
+                        ActivityLog.progress("Catalogo","winner","Scelta canali principali · $end / $total")
+                        offset = end
+                    }
+                }
+                checkDedupeStorage()
+                writeBatch {
+                    wdb.execSQL("DROP TABLE IF EXISTS live_canonical_map")
+                    wdb.execSQL("ALTER TABLE live_canonical_map_tmp RENAME TO live_canonical_map")
+                    wdb.execSQL("CREATE INDEX idx_live_canon_group ON live_canonical_map(group_key)")
+                    wdb.execSQL("CREATE INDEX idx_live_canon_primary ON live_canonical_map(is_primary, channel_id)")
+                    wdb.execSQL("INSERT OR REPLACE INTO search_meta(key, val) VALUES ('live_canon_version', ?)", arrayOf(LIVE_CANON_VERSION))
+                    wdb.execSQL("INSERT OR REPLACE INTO search_meta(key, val) VALUES ('live_canon_max_rowid', ?)", arrayOf(maxRowId.toString()))
+                }
+            } finally {
+                SQLiteDatabase.deleteDatabase(scratch)
+                synchronized(writeLock) { wdb.execSQL("DROP TABLE IF EXISTS live_canonical_map_tmp") }
+            }
             liveCanonReady = true
             invalidateCatalogCache()
-            Log.i("CasaDB", "Live canonical map rebuilt: ${groups.size} unique channels from ${entries.size} live streams in ${System.currentTimeMillis() - t0}ms")
+            Log.i("CasaDB", "Live canonical map rebuilt: $total live streams in ${System.currentTimeMillis() - t0}ms")
             runCatching { refreshCatalogStatsSync() }
         }
     }
+
+    @Volatile var lastWalCheckpoint = ""
+        private set
 
     fun checkpointWal(truncate: Boolean = false) {
         runCatching {
@@ -837,6 +893,8 @@ class ServerDatabase private constructor(context: Context) :
                 }
             }
             val elapsed = System.currentTimeMillis() - t0
+            lastWalCheckpoint = "$mode busy=$busy log=$logPages checkpointed=$checkpointed elapsedMs=$elapsed"
+            ActivityLog.event("SQLite",lastWalCheckpoint,if(busy==0) "INFO" else "WARN")
             if (truncate || logPages > 1000) {
                 Log.i(
                     "CasaDB",
@@ -844,6 +902,7 @@ class ServerDatabase private constructor(context: Context) :
                 )
             }
         }.onFailure {
+            ActivityLog.failure("SQLite","Checkpoint WAL",it)
             Log.w("CasaDB", "WAL checkpoint failed: ${it.message}")
         }
     }
@@ -2077,6 +2136,7 @@ class ServerDatabase private constructor(context: Context) :
                 arrayOf(profileId, itemId, if (favorite) 1 else 0),
             )
         }
+        ActivityLog.event("Preferiti","${if(favorite) "Aggiunto" else "Rimosso"} ${ActivityLog.ref(itemId)} · profilo ${ActivityLog.ref(profileId)}")
     }
 
     fun favoriteIds(profileId: String): Set<String> {
@@ -3354,6 +3414,10 @@ class ServerDatabase private constructor(context: Context) :
 
     /** Replaces the whole playlist: channels removed upstream disappear here too. */
     fun replaceChannels(channels: List<IptvChannel>) {
+        return ActivityLog.trace("Catalogo", "Sostituzione ${channels.size} canali") { replaceChannelsImpl(channels) }
+    }
+
+    private fun replaceChannelsImpl(channels: List<IptvChannel>) {
         synchronized(writeLock) {
             val db = writableDatabase
             db.beginTransaction()
@@ -3385,6 +3449,10 @@ class ServerDatabase private constructor(context: Context) :
     }
 
     fun clearChannels() {
+        return ActivityLog.trace("Catalogo", "Svuotamento canali") { clearChannelsImpl() }
+    }
+
+    private fun clearChannelsImpl() {
         synchronized(writeLock) {
             val db = writableDatabase
             db.beginTransaction()
@@ -3401,6 +3469,10 @@ class ServerDatabase private constructor(context: Context) :
     }
 
     fun clearChannelsAndPlaylists() {
+        return ActivityLog.trace("Catalogo", "Svuotamento catalogo e playlist") { clearChannelsAndPlaylistsImpl() }
+    }
+
+    private fun clearChannelsAndPlaylistsImpl() {
         synchronized(writeLock) {
             val db = writableDatabase
             db.beginTransaction()
@@ -4706,10 +4778,13 @@ class ServerDatabase private constructor(context: Context) :
             put("content_hash", playlist.contentHash)
         }
         writableDatabase.insertWithOnConflict("playlists", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        if (playlist.status == "error") ActivityLog.playlistStatus(playlist.id,playlist.status)
+        ActivityLog.event("Playlist","Salvataggio ${ActivityLog.ref(playlist.id)} · ${playlist.channelCount} canali")
         invalidateCatalogCache()
     }
 
     fun updatePlaylistStatus(id: String, status: String, lastError: String) = synchronized(writeLock) {
+        ActivityLog.playlistStatus(id,status)
         val cv = ContentValues().apply {
             put("status", status)
             put("last_error", lastError)
@@ -4872,7 +4947,8 @@ class ServerDatabase private constructor(context: Context) :
             put("enabled", if (enabled) 1 else 0)
             put("updated_at", System.currentTimeMillis() / 1000)
         }
-        writableDatabase.update("playlists", cv, "id = ?", arrayOf(id))
+        val changed = writableDatabase.update("playlists", cv, "id = ?", arrayOf(id))
+        ActivityLog.event("Playlist","${if(enabled) "Attivazione" else "Disattivazione"} ${ActivityLog.ref(id)} · $changed modificate",if(changed>0) "OK" else "WARN")
         invalidateCatalogCache()
     }
 
@@ -4883,6 +4959,10 @@ class ServerDatabase private constructor(context: Context) :
     )
 
     fun deletePlaylist(id: String, skipOrphanScan: Boolean = false) {
+        return ActivityLog.trace("Catalogo", "Eliminazione playlist ${ActivityLog.ref(id)}") { deletePlaylistImpl(id,skipOrphanScan) }
+    }
+
+    private fun deletePlaylistImpl(id: String, skipOrphanScan: Boolean = false) {
         while (true) {
             val deleted = synchronized(writeLock) {
                 val db = writableDatabase
@@ -4982,6 +5062,7 @@ class ServerDatabase private constructor(context: Context) :
                         db.endTransaction()
                     }
                 }
+                if (updatedChunk > 0) ActivityLog.event("Spostamento","Riassegnati $updatedChunk canali da ${ActivityLog.ref(id)}")
                 if (updatedChunk < 2_000) break
                 runCatching { Thread.sleep(15L) }
             }
@@ -5028,6 +5109,10 @@ class ServerDatabase private constructor(context: Context) :
     }
 
     fun deduplicatePlaylists(fastOnly: Boolean = false): DeduplicateResult {
+        return ActivityLog.trace("Catalogo", "Confronto playlist") { deduplicatePlaylistsImpl(fastOnly) }
+    }
+
+    private fun deduplicatePlaylistsImpl(fastOnly: Boolean = false): DeduplicateResult {
         val all = listPlaylists().filter { it.status != "importing" }
         val rankComparator = compareByDescending<PlaylistEntry> { it.enabled }
             .thenByDescending { it.status == "ok" }
@@ -5104,6 +5189,10 @@ class ServerDatabase private constructor(context: Context) :
     }
 
     fun reclassifyChannelCountries(): Int {
+        return ActivityLog.trace("Catalogo", "Riorganizzazione paesi") { reclassifyChannelCountriesImpl() }
+    }
+
+    private fun reclassifyChannelCountriesImpl(): Int {
         var cursorRowId = 0L
         var totalUpdated = 0
         while (true) {
@@ -5210,6 +5299,7 @@ class ServerDatabase private constructor(context: Context) :
                 }
             }
             deletedTotal += deleted
+            if (deleted > 0) ActivityLog.progress("Playlist",playlist.id,"Preparazione ${ActivityLog.ref(playlist.id)} · $deletedTotal collegamenti rimossi")
             if (deleted < 5_000) break
             try {
                 Thread.sleep(10L)
@@ -5230,17 +5320,54 @@ class ServerDatabase private constructor(context: Context) :
         }
     }
 
+    // A direct refresh keeps the existing associations until the new set is complete.
+    fun beginRefresh(): Int = synchronized(writeLock) {
+        val db = writableDatabase
+        db.execSQL("DROP TABLE IF EXISTS refresh_links")
+        db.execSQL("""CREATE TABLE refresh_links(playlist_id TEXT NOT NULL, channel_id TEXT PRIMARY KEY,
+            position INTEGER NOT NULL) WITHOUT ROWID""")
+        db.compileStatement("SELECT COALESCE(MAX(number),0)+1 FROM channels").use { it.simpleQueryForLong().toInt() }
+    }
+
+    fun publishRefresh(old: PlaylistEntry, fingerprint: String): Int = synchronized(writeLock) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            check(getPlaylist(old.id) == old) { "Playlist modificata durante il refresh" }
+            val n = db.compileStatement("SELECT COUNT(*) FROM refresh_links").use { it.simpleQueryForLong().toInt() }
+            check(n > 0)
+            if (old.status != "importing") db.execSQL("""DELETE FROM playlist_channels WHERE playlist_id=? AND NOT EXISTS
+                (SELECT 1 FROM refresh_links r WHERE r.channel_id=playlist_channels.channel_id)""",arrayOf(old.id))
+            db.execSQL("""INSERT OR REPLACE INTO playlist_channels(playlist_id,channel_id,position)
+                SELECT r.playlist_id,r.channel_id,r.position FROM refresh_links r
+                LEFT JOIN playlist_channels p ON p.playlist_id=r.playlist_id AND p.channel_id=r.channel_id
+                WHERE p.position IS NULL OR p.position!=r.position""")
+            val published = if (old.status == "importing") countPlaylistChannelLinks(old.id) else n
+            check(published >= n)
+            ActivityLog.event("Spostamento","Pubblicazione ${ActivityLog.ref(old.id)} · ${old.channelCount} → $published collegamenti")
+            db.execSQL("UPDATE playlists SET channel_count=?,content_hash=? WHERE id=?", arrayOf(published,fingerprint,old.id))
+            db.setTransactionSuccessful()
+            published
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun endRefresh() = synchronized(writeLock) { writableDatabase.execSQL("DROP TABLE IF EXISTS refresh_links") }
+
     fun upsertChannelBatch(
         playlistId: String,
         batch: List<IptvChannel>,
         startPosition: Int,
         startNumber: Int,
         fastMode: Boolean = false,
+        stageRefresh: Boolean = false,
     ): Pair<Int, Int> {
         if (batch.isEmpty()) return 0 to startNumber
         var nextNumber = startNumber.coerceAtLeast(1)
         var linked = 0
         var chunkStartPos = startPosition
+        val linkTable = if (stageRefresh) "refresh_links" else "playlist_channels"
         val chunks = batch.chunked(if (fastMode) 500 else 300)
         for ((chunkIndex, chunk) in chunks.withIndex()) {
             timedWriteLock("upsertChannelBatch") {
@@ -5268,7 +5395,7 @@ class ServerDatabase private constructor(context: Context) :
                             """.trimIndent(),
                         ).use { updateExisting ->
                             db.compileStatement(
-                                "INSERT OR IGNORE INTO playlist_channels(playlist_id, channel_id, position) VALUES (?, ?, ?)",
+                                "INSERT OR IGNORE INTO $linkTable(playlist_id, channel_id, position) VALUES (?, ?, ?)",
                             ).use { insertLink ->
                                 chunk.forEachIndexed { idx, channel ->
                                     if (vodCanonReady && channel.isVod) {
@@ -5329,7 +5456,7 @@ class ServerDatabase private constructor(context: Context) :
                                     insertLink.bindString(1, playlistId)
                                     insertLink.bindString(2, channel.id)
                                     insertLink.bindLong(3, (chunkStartPos + idx).toLong())
-                                    insertLink.executeInsert()
+                                    insertLink.execute()
                                     linked++
                                 }
                             }
@@ -5350,6 +5477,7 @@ class ServerDatabase private constructor(context: Context) :
                 }
             }
         }
+        ActivityLog.progress("Import",playlistId,"${ActivityLog.ref(playlistId)} · ${startPosition + linked} canali · ${if(stageRefresh) "preparazione collegamenti" else "integrazione"}")
         harvestXtreamAccountsFromChannels(batch, playlistId)
         return linked to nextNumber
     }
@@ -5409,6 +5537,7 @@ class ServerDatabase private constructor(context: Context) :
             db.endTransaction()
             invalidateCatalogCache()
         }
+        ActivityLog.playlistStatus(playlistId,status,totalChannels)
     }
 
     private data class ExistingChannelMeta(
@@ -5424,6 +5553,7 @@ class ServerDatabase private constructor(context: Context) :
     )
 
     fun addChannelsForPlaylist(playlist: PlaylistEntry, channels: List<IptvChannel>) = synchronized(writeLock) {
+        ActivityLog.event("Playlist","Aggiunta ${channels.size} canali · ${ActivityLog.ref(playlist.id)}")
         val db = writableDatabase
         db.beginTransaction()
         try {
@@ -5534,6 +5664,7 @@ class ServerDatabase private constructor(context: Context) :
     }
 
     private fun reindexChannels(db: SQLiteDatabase) {
+        ActivityLog.event("Catalogo","Rinumerazione canali")
         val cursor = db.rawQuery(
             """
             SELECT id FROM channels
@@ -6053,7 +6184,8 @@ class ServerDatabase private constructor(context: Context) :
                     put("updated_at", row.updatedAt)
                 }
                 db.insertWithOnConflict("provider_accounts", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-            }
+            }.onFailure { ActivityLog.failure("Account","Modifica ${ActivityLog.ref(row.playlistId)}",it) }
+            .onSuccess { ActivityLog.event("Account","Verifica ${ActivityLog.ref(row.playlistId)} · ${row.failWindows} finestre di errore") }
         }
     }
 
@@ -6089,13 +6221,12 @@ class ServerDatabase private constructor(context: Context) :
 
     fun findChannelByUrl(url: String): IptvChannel? = runCatching {
         readableDatabase.rawQuery(
-            "SELECT * FROM channels WHERE url = ? LIMIT 1",
-            arrayOf(url.trim()),
+            "SELECT * FROM channels WHERE id = ? AND url = ? LIMIT 1",
+            arrayOf(M3uParser.idFor(url.trim()), url.trim()),
         ).use { c -> if (c.moveToFirst()) readChannel(c) else null }
     }.getOrNull()
 
-    fun countActiveAlternativeSourcesForUrl(url: String): Int {
-        val sample = findChannelByUrl(url) ?: return 0
+    fun countActiveAlternativeSourcesForUrl(url: String, sample: IptvChannel): Int {
         val alternatives = listAlternativeChannels(sample, limit = 8, sortSelfByScore = false)
         ensureSourceMetaLoaded()
         return alternatives.count { alt ->
@@ -6110,56 +6241,31 @@ class ServerDatabase private constructor(context: Context) :
 
     fun deleteChannelsByUrlsChunked(urls: List<String>): Int {
         if (urls.isEmpty()) return 0
-        val favIds = listFavoriteChannelIds()
         var deletedTotal = 0
-        for (urlBatch in urls.distinct().chunked(100)) {
-            val ph = urlBatch.joinToString(",") { "?" }
-            val candidates = readableDatabase.rawQuery(
-                "SELECT id FROM channels WHERE url IN ($ph)",
-                urlBatch.toTypedArray(),
-            ).use { c ->
-                buildList {
-                    while (c.moveToNext()) {
-                        val id = c.getString(0)
-                        if (id !in favIds) add(id)
+        // Only purge exact M3U identities. Unresolved legacy IDs are retained.
+        for (part in urls.distinct().chunked(100)) {
+            val removed = mutableListOf<String>()
+            synchronized(writeLock) {
+                val db = writableDatabase
+                db.beginTransaction()
+                try {
+                    for (url in part) {
+                        val id = M3uParser.idFor(url)
+                        val count = db.delete("channels", """id=? AND url=? AND NOT EXISTS
+                            (SELECT 1 FROM profile_library WHERE item_id=? AND favorite=1)""", arrayOf(id,url,id))
+                        if (count == 0) continue
+                        db.delete("playlist_channels","channel_id=?",arrayOf(id))
+                        db.delete("live_canonical_map","channel_id=?",arrayOf(id))
+                        db.delete("source_health","url=?",arrayOf(url))
+                        removed.add(url)
                     }
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
                 }
             }
-            if (candidates.isNotEmpty()) {
-                for (idChunk in candidates.chunked(200)) {
-                    val idPh = idChunk.joinToString(",") { "?" }
-                    val idArr = idChunk.toTypedArray()
-                    synchronized(writeLock) {
-                        val db = writableDatabase
-                        db.beginTransaction()
-                        try {
-                            db.execSQL("DELETE FROM playlist_channels WHERE channel_id IN ($idPh)", idArr)
-                            db.execSQL("DELETE FROM channels WHERE id IN ($idPh)", idArr)
-                            deletedTotal += idChunk.size
-                            db.setTransactionSuccessful()
-                        } finally {
-                            db.endTransaction()
-                        }
-                    }
-                }
-            }
-            val removedUrls = urlBatch.filter { u ->
-                val ch = findChannelByUrl(u)
-                ch == null || ch.id !in favIds
-            }
-            if (removedUrls.isNotEmpty()) {
-                removedUrls.forEach { u ->
-                    sourceHealthCache.remove(u)
-                    pendingHealthWrites.remove(u)
-                }
-                synchronized(writeLock) {
-                    val db = writableDatabase
-                    for (uChunk in removedUrls.chunked(100)) {
-                        val uPh = uChunk.joinToString(",") { "?" }
-                        runCatching { db.execSQL("DELETE FROM source_health WHERE url IN ($uPh)", uChunk.toTypedArray()) }
-                    }
-                }
-            }
+            removed.forEach { sourceHealthCache.remove(it); pendingHealthWrites.remove(it) }
+            deletedTotal += removed.size
         }
         if (deletedTotal > 0) invalidateCatalogCache()
         return deletedTotal
@@ -6186,6 +6292,10 @@ class ServerDatabase private constructor(context: Context) :
     }
 
     fun incrementalPopulateVodCanonicalCatalog(stopCheck: () -> Boolean, maxBatches: Int = 25): Int {
+        return ActivityLog.trace("Catalogo", "Analisi VOD") { incrementalPopulateVodCanonicalCatalogImpl(stopCheck,maxBatches) }
+    }
+
+    private fun incrementalPopulateVodCanonicalCatalogImpl(stopCheck: () -> Boolean, maxBatches: Int = 25): Int {
         var totalProcessed = 0
         synchronized(bgAnalyticsLock) {
             var lastRowId = runCatching {
@@ -6290,6 +6400,7 @@ class ServerDatabase private constructor(context: Context) :
                 runCatching { Thread.sleep(20L) }
             }
         }
+        ActivityLog.event("Catalogo","$totalProcessed elementi VOD elaborati")
         return totalProcessed
     }
 
@@ -6299,7 +6410,17 @@ class ServerDatabase private constructor(context: Context) :
                 writableDatabase.rawQuery("PRAGMA wal_checkpoint(PASSIVE)", null).use { it.moveToFirst() }
             }
             runCatching {
-                writableDatabase.rawQuery("PRAGMA incremental_vacuum(${pages.coerceIn(256, 131_072)})", null).use { it.moveToFirst() }
+                if (writableDatabase.compileStatement("PRAGMA auto_vacuum").use { it.simpleQueryForLong() } == 2L)
+                    incrementalVacuumLocked(pages.coerceIn(256, 131_072))
+            }
+        }
+    }
+
+    private fun incrementalVacuumLocked(pages: Int) {
+        writableDatabase.rawQuery("PRAGMA incremental_vacuum($pages)", null).use { cursor ->
+            // SQLite releases pages as the statement advances. Run it to completion.
+            while (cursor.moveToNext()) {
+                // The result rows carry no data.
             }
         }
     }
@@ -6333,16 +6454,22 @@ class ServerDatabase private constructor(context: Context) :
         )
     }
 
-    fun compactDatabaseSafe(context: Context = appContext): String {
+    fun compactDatabaseSafe(context: Context = appContext): String =
+        ActivityLog.trace("SQLite","Manutenzione spazio") { compactImpl(context) }
+
+    private fun compactImpl(context: Context): String {
         val info = getDatabaseStorageInfo(context)
+        if (info.autoVacuum == 1) {
+            checkpointWal(truncate = false)
+            return "SQLite FULL attivo. Le pagine libere vengono recuperate al commit. Nessuna riscrittura."
+        }
         if (info.autoVacuum == 2) {
             synchronized(writeLock) {
                 runCatching {
                     writableDatabase.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { it.moveToFirst() }
                 }
-                runCatching {
-                    writableDatabase.rawQuery("PRAGMA incremental_vacuum(65536)", null).use { it.moveToFirst() }
-                }
+                incrementalVacuumLocked(65_536)
+                writableDatabase.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { it.moveToFirst() }
             }
             val after = getDatabaseStorageInfo(context)
             val freedMb = ((info.dbBytes - after.dbBytes) / (1024.0 * 1024.0)).coerceAtLeast(0.0)
@@ -6547,6 +6674,7 @@ class ServerDatabase private constructor(context: Context) :
         if (xtreamAccountsLoaded) {
             affectedHosts.forEach { reloadXtreamHostCache(it) }
         }
+        if (inserted > 0) ActivityLog.event("Account","Integrate $inserted credenziali alternative")
         return inserted
     }
 
@@ -6648,43 +6776,8 @@ class ServerDatabase private constructor(context: Context) :
                 arrayOf(nowSec + cooldownSec, nowSec, normHost, username, password),
             )
         }
+        ActivityLog.event("Account","Sospensione per $cooldownSec s","WARN")
         if (xtreamAccountsLoaded) reloadXtreamHostCache(normHost)
-    }
-
-    fun revokeAndDeleteXtreamAccount(
-        host: String,
-        username: String,
-        password: String,
-        reason: String,
-    ): Int {
-        val normHost = host.trim().lowercase(Locale.US)
-        var deleted = 0
-        var remaining = 0
-        synchronized(writeLock) {
-            val wdb = writableDatabase
-            deleted = wdb.delete(
-                "xtream_accounts",
-                "host = ? AND username = ? AND password = ?",
-                arrayOf(normHost, username, password),
-            )
-            remaining = wdb.rawQuery(
-                "SELECT COUNT(*) FROM xtream_accounts WHERE host = ?",
-                arrayOf(normHost),
-            ).use { if (it.moveToFirst()) it.getInt(0) else 0 }
-        }
-        if (xtreamAccountsLoaded) reloadXtreamHostCache(normHost)
-        if (deleted > 0) {
-            val masked = if (username.length <= 4) "***" else "${username.take(2)}***${username.takeLast(2)}"
-            ServerDiagnosticLogger.get(appContext).log(
-                code = DiagnosticCodes.SRV_XTREAM_CRED_REVOKED,
-                severity = "warn",
-                channelId = normHost,
-                channelName = normHost,
-                message = "Credenziale Xtream revocata su $normHost ($masked · $reason · rimasti $remaining account)",
-                details = mapOf("host" to normHost, "reason" to reason, "remainingAccounts" to remaining),
-            )
-        }
-        return remaining
     }
 
     fun seedXtreamAccountsFromExistingCatalog(maxPlaylists: Int = 1000): Int {
@@ -6773,6 +6866,7 @@ class ServerDatabase private constructor(context: Context) :
     }
 
     fun upsertAutonomousLinks(seeds: List<AutonomousLinkSeed>): AutonomousIngestDbResult {
+        ActivityLog.event("Sorgenti","Integrazione di ${seeds.size} link nella coda")
         if (seeds.isEmpty()) return AutonomousIngestDbResult(0, 0, 0)
         return synchronized(writeLock) {
             val db = writableDatabase
@@ -6843,6 +6937,7 @@ class ServerDatabase private constructor(context: Context) :
             } finally {
                 db.endTransaction()
             }
+            ActivityLog.event("Sorgenti","Coda · $inserted nuovi · $alreadyQueued già in coda · $alreadyImported importati","OK")
             AutonomousIngestDbResult(
                 inserted = inserted,
                 alreadyQueued = alreadyQueued,
@@ -7059,6 +7154,7 @@ class ServerDatabase private constructor(context: Context) :
     }
 
     fun markAutonomousLinkDownloading(id: String, nowSec: Long) = synchronized(writeLock) {
+        ActivityLog.event("Sorgenti","Download ${ActivityLog.ref(id)}")
         writableDatabase.compileStatement(
             "UPDATE autonomous_link_queue SET status = 'downloading', last_attempt_at = ?, updated_at = ? WHERE id = ?",
         ).use { st ->
@@ -7071,6 +7167,7 @@ class ServerDatabase private constructor(context: Context) :
 
     fun markAutonomousLinkImported(id: String, playlistId: String, contentHash: String, nowSec: Long) =
         synchronized(writeLock) {
+            ActivityLog.event("Sorgenti","In coda ${ActivityLog.ref(id)} → ${ActivityLog.ref(playlistId)}")
             writableDatabase.compileStatement(
                 """
                 UPDATE autonomous_link_queue
@@ -7298,6 +7395,7 @@ class ServerDatabase private constructor(context: Context) :
     }
 
     fun retryAutonomousLinkNow(id: String): Boolean = synchronized(writeLock) {
+        ActivityLog.event("Sorgenti","Nuovo tentativo ${ActivityLog.ref(id)}")
         val now = System.currentTimeMillis() / 1000
         writableDatabase.compileStatement(
             "UPDATE autonomous_link_queue SET status = 'pending', next_attempt_at = 0, updated_at = ? WHERE id = ?",
@@ -7319,7 +7417,9 @@ class ServerDatabase private constructor(context: Context) :
     }
 
     fun deleteAutonomousLink(id: String): Boolean = synchronized(writeLock) {
-        writableDatabase.delete("autonomous_link_queue", "id = ?", arrayOf(id)) > 0
+        val n = writableDatabase.delete("autonomous_link_queue", "id = ?", arrayOf(id))
+        ActivityLog.event("Sorgenti","Rimozione ${ActivityLog.ref(id)} · $n righe")
+        n > 0
     }
 
     fun clearCompletedAutonomousLinks(): Int = synchronized(writeLock) {
@@ -7337,13 +7437,35 @@ class ServerDatabase private constructor(context: Context) :
         val streamId = m.groupValues[3]
         if (host.isBlank() || streamId.isBlank()) return null
         val resolvedType = rawType.ifBlank { contentType.lowercase(Locale.US).ifBlank { "live" } }
-        return "$host|$resolvedType|$streamId"
+        // A credential substitution must reproduce the exact path and format.
+        if ('?' in url || '#' in url) return null
+        val tail = url.substringAfterLast('/')
+        return "${url.substringBefore(':').lowercase(Locale.US)}|$host|$resolvedType|$rawType|$tail"
+    }
+
+    // A large WAL can be reusable. Measure pending frames before stopping a run.
+    internal fun checkDedupeStorage() {
+        val file = appContext.getDatabasePath(DB_NAME)
+        check(file.usableSpace > 10L * 1024 * 1024 * 1024) { "Deduplicazione sospesa: spazio insufficiente" }
+        if (File("${file.path}-wal").length() < 512L * 1024 * 1024) return
+        val db = writableDatabase
+        val pageSize = db.compileStatement("PRAGMA page_size").use { it.simpleQueryForLong() }
+        db.rawQuery("PRAGMA wal_checkpoint(PASSIVE)", null).use { c ->
+            check(c.moveToFirst())
+            lastWalCheckpoint = "PASSIVE busy=${c.getInt(0)} log=${c.getLong(1)} checkpointed=${c.getLong(2)}"
+            ActivityLog.progress("SQLite","pending",lastWalCheckpoint)
+            check(c.getInt(0) == 0 &&
+                (c.getLong(1) - c.getLong(2)) * pageSize < 1024L * 1024 * 1024) {
+                "Deduplicazione sospesa: checkpoint WAL occupato o arretrato di almeno 1 GiB"
+            }
+        }
     }
 
     private fun deleteChannelIdsChunked(
         ids: List<String>,
         protectedFavs: Set<String>,
         shouldPause: () -> Boolean = { false },
+        streamReplacements: Map<String, String> = emptyMap(),
     ): Int {
         if (ids.isEmpty()) return 0
         val targets = if (protectedFavs.isEmpty()) ids else ids.filter { it !in protectedFavs }
@@ -7353,16 +7475,80 @@ class ServerDatabase private constructor(context: Context) :
             while (shouldPause()) {
                 runCatching { Thread.sleep(2_000L) }
             }
-            val placeholders = batch.joinToString(",") { "?" }
-            val args = batch.toTypedArray()
             synchronized(writeLock) {
                 val db = writableDatabase
                 db.beginTransaction()
                 try {
+                    if (streamReplacements.isEmpty() && incompleteImports()) return@synchronized
+                    // Recheck both sides and all profiles under the same write transaction.
+                    val idsToCheck = (batch + batch.mapNotNull { streamReplacements[it] }).distinct()
+                    val marks = idsToCheck.joinToString(",") { "?" }
+                    val keys = HashMap<String, String>()
+                    val eligible = HashSet<String>()
+                    db.rawQuery(
+                        """SELECT id FROM channels WHERE id IN ($marks)
+                           AND NOT EXISTS (SELECT 1 FROM profile_library WHERE item_id=channels.id AND favorite=1)
+                           AND (CAST(? AS INTEGER)=1 OR NOT EXISTS (SELECT 1 FROM playlist_channels WHERE channel_id=channels.id))""",
+                        (idsToCheck + if (streamReplacements.isEmpty()) "0" else "1").toTypedArray(),
+                    ).use { c ->
+                        while (c.moveToNext()) eligible.add(c.getString(0))
+                    }
+                    val deletable = if (streamReplacements.isEmpty()) {
+                        batch.filter { it in eligible }
+                    } else {
+                        // A favorite can be the destination. Never trust a stale index entry.
+                        val accounts = HashMap<String, XtreamUrlParts>()
+                        db.rawQuery("""SELECT id,url,content_type FROM channels WHERE id IN ($marks)
+                            AND EXISTS (SELECT 1 FROM playlist_channels pc WHERE pc.channel_id=channels.id)
+                            AND NOT EXISTS (SELECT 1 FROM playlists p WHERE p.id=channels.playlist_id
+                                AND (p.enabled=0 OR p.status='importing'))""",
+                            idsToCheck.toTypedArray()).use { c ->
+                            while (c.moveToNext()) {
+                                val url = c.getString(1) ?: continue
+                                val parts = parseXtreamUrlParts(url) ?: continue
+                                val key = extractXtreamMirrorKey(url, c.getString(2).orEmpty()) ?: continue
+                                keys[c.getString(0)] = key
+                                accounts[c.getString(0)] = parts
+                            }
+                        }
+                        db.compileStatement("SELECT EXISTS(SELECT 1 FROM xtream_accounts WHERE host=? AND username=? AND password=? AND scheme=?)").use { check ->
+                            val verified = mutableMapOf<Triple<String, String, String>, Boolean>()
+                            batch.filter { id ->
+                                val dest = streamReplacements.getValue(id)
+                                val acc = accounts[id] ?: return@filter false
+                                id in eligible && id != dest && keys[id] == keys[dest] &&
+                                    verified.getOrPut(Triple("${acc.scheme}://${acc.host}", acc.username, acc.password)) {
+                                        check.bindString(1, acc.host)
+                                        check.bindString(2, acc.username)
+                                        check.bindString(3, acc.password)
+                                        check.bindString(4, acc.scheme)
+                                        check.simpleQueryForLong() == 1L
+                                    }
+                            }
+                        }
+                    }
+                    if (deletable.isEmpty()) return@synchronized
+                    if (streamReplacements.isNotEmpty()) {
+                        db.compileStatement(
+                            """
+                            INSERT OR IGNORE INTO playlist_channels (playlist_id, channel_id, position)
+                            SELECT playlist_id, ?, position FROM playlist_channels WHERE channel_id = ?
+                            """.trimIndent(),
+                        ).use { transfer ->
+                            for (duplicateId in deletable) {
+                                transfer.bindString(1, streamReplacements.getValue(duplicateId))
+                                transfer.bindString(2, duplicateId)
+                                transfer.executeInsert()
+                            }
+                        }
+                    }
+                    val placeholders = deletable.joinToString(",") { "?" }
+                    val args = deletable.toTypedArray()
                     db.execSQL("DELETE FROM playlist_channels WHERE channel_id IN ($placeholders)", args)
                     db.execSQL("DELETE FROM live_canonical_map WHERE channel_id IN ($placeholders)", args)
                     db.execSQL("DELETE FROM channels WHERE id IN ($placeholders)", args)
                     val ch = db.compileStatement("SELECT changes()").use { it.simpleQueryForLong().toInt() }
+                    if (streamReplacements.isNotEmpty() && ch > 0) ActivityLog.progress("Spostamento","mirror","Lotto · $ch duplicati trasferiti ai canali principali")
                     removedTotal += ch
                     db.setTransactionSuccessful()
                 } finally {
@@ -7378,9 +7564,23 @@ class ServerDatabase private constructor(context: Context) :
         shouldPause: () -> Boolean,
         onProgress: (phase: String, scanned: Int, removedPlaylists: Int, removedOrphans: Int, removedStreams: Int) -> Unit,
     ): StreamDedupeResult {
+        check(catalogTask.compareAndSet(false, true)) { "Catalogo occupato" }
+        try {
+            return dedupeWhileIdle(shouldPause, onProgress)
+        } finally {
+            catalogTask.set(false)
+        }
+    }
+
+    private fun dedupeWhileIdle(
+        shouldPause: () -> Boolean,
+        onProgress: (String, Int, Int, Int, Int) -> Unit,
+    ): StreamDedupeResult {
         val startedMs = System.currentTimeMillis()
-        onProgress("playlists", 0, 0, 0, 0)
-        val removedPlaylists = runCatching { deduplicatePlaylists(fastOnly = true).removedCount }.getOrDefault(0)
+        onProgress("streams", 0, 0, 0, 0)
+        synchronized(writeLock) {
+            writableDatabase.execSQL("CREATE INDEX IF NOT EXISTS idx_dedupe_favorites ON profile_library(item_id) WHERE favorite=1")
+        }
         val protectedFavs = listFavoriteChannelIds()
         var scannedRows = 0
         var removedOrphans = 0
@@ -7415,81 +7615,92 @@ class ServerDatabase private constructor(context: Context) :
             if (it.moveToFirst()) it.getLong(0) else 0L
         }
 
-        // Phase 2 (now FIRST): redundant Xtream mirror copies (keep 1 canonical row per host+type+streamId, harvest creds into xtream_accounts)
-        val seenMirrorCounts = HashMap<String, Int>(65_536)
-        val seenHarvestedCreds = HashSet<String>(512)
-        var cursorRowId = readMetaLong("dedupe_streams_cursor_rowid").coerceIn(0L, maxRowId)
-        var streamsIter = 0
-        while (cursorRowId < maxRowId) {
-            waitWhilePlayback()
-            val endRowId = (cursorRowId + 25_000L).coerceAtMost(maxRowId)
-            val dupIds = ArrayList<String>(512)
-            val harvestedBatch = ArrayList<XtreamAccountRow>(32)
-            readableDatabase.rawQuery(
-                "SELECT rowid, id, url, content_type, playlist_id FROM channels WHERE rowid > ? AND rowid <= ? ORDER BY rowid ASC",
-                arrayOf(cursorRowId.toString(), endRowId.toString()),
-            ).use { c ->
-                while (c.moveToNext()) {
-                    scannedRows++
-                    val id = c.getString(1) ?: continue
-                    val url = c.getString(2).orEmpty()
-                    val ct = c.getString(3).orEmpty()
-                    val plId = c.getString(4).orEmpty()
-                    val parts = parseXtreamUrlParts(url)
-                    if (parts != null) {
-                        val credKey = "${parts.host}|${parts.username}|${parts.password}"
-                        if (seenHarvestedCreds.add(credKey)) {
-                            harvestedBatch.add(
-                                XtreamAccountRow(
-                                    host = parts.host,
-                                    scheme = parts.scheme,
-                                    username = parts.username,
-                                    password = parts.password,
-                                    playlistId = plId,
-                                ),
-                            )
+        // Scan stream mirrors before the potentially slow playlist deletions.
+        val indexFile = File(appContext.noBackupFilesDir, "mirror-index-v1.db")
+        var cursorRowId: Long
+        val seenHarvestedCreds = HashSet<Triple<String, String, String>>()
+        MirrorIndex(indexFile).use { index ->
+            cursorRowId = index.cursor().coerceIn(0L, maxRowId)
+            while (cursorRowId < maxRowId) {
+                waitWhilePlayback()
+                val endRowId = (cursorRowId + 25_000L).coerceAtMost(maxRowId)
+                val firstIds = HashMap<String, String>()
+                val streamKeys = HashMap<String, String>()
+                if (seenHarvestedCreds.size >= 4096) seenHarvestedCreds.clear()
+                val harvestedBatch = ArrayList<XtreamAccountRow>(32)
+                readableDatabase.rawQuery(
+                    "SELECT rowid, id, url, content_type, playlist_id FROM channels WHERE rowid > ? AND rowid <= ? ORDER BY rowid ASC",
+                    arrayOf(cursorRowId.toString(), endRowId.toString()),
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        scannedRows++
+                        val id = c.getString(1) ?: continue
+                        val url = c.getString(2).orEmpty()
+                        val ct = c.getString(3).orEmpty()
+                        val plId = c.getString(4).orEmpty()
+                        val parts = parseXtreamUrlParts(url)
+                        if (parts != null) {
+                            val credKey = Triple(parts.host, parts.username, parts.password)
+                            if (seenHarvestedCreds.add(credKey)) {
+                                harvestedBatch.add(
+                                    XtreamAccountRow(
+                                        host = parts.host,
+                                        scheme = parts.scheme,
+                                        username = parts.username,
+                                        password = parts.password,
+                                        playlistId = plId,
+                                    ),
+                                )
+                            }
                         }
-                    }
-                    val key = extractXtreamMirrorKey(url, ct) ?: continue
-                    val cur = seenMirrorCounts[key] ?: 0
-                    val maxKeep = 1
-                    if (cur >= maxKeep) {
-                        dupIds.add(id)
-                    } else {
-                        if (seenMirrorCounts.size > 250_000) {
-                            seenMirrorCounts.clear()
-                        }
-                        seenMirrorCounts[key] = cur + 1
+                        if (parts == null) continue
+                        val key = extractXtreamMirrorKey(url, ct) ?: continue
+                        firstIds.getOrPut(key) { id }
+                        streamKeys[id] = key
                     }
                 }
-            }
-            if (harvestedBatch.isNotEmpty()) {
-                runCatching { upsertXtreamAccountsBatch(harvestedBatch) }
-            }
-            if (dupIds.isNotEmpty()) {
-                val del = deleteChannelIdsChunked(dupIds, protectedFavs, shouldPause)
-                removedStreams += del
-                sinceWal += del
-                if (sinceWal >= 25_000) {
-                    sinceWal = 0
-                    runIncrementalMaintenance(pages = 8_192)
+                checkDedupeStorage()
+                index.resolve(firstIds)
+                val streamReplacements = HashMap<String, String>()
+                for ((id, key) in streamKeys) {
+                    val canonical = firstIds.getValue(key)
+                    if (id != canonical) streamReplacements[id] = canonical
                 }
+                if (harvestedBatch.isNotEmpty()) {
+                    upsertXtreamAccountsBatch(harvestedBatch)
+                }
+                if (streamReplacements.isNotEmpty()) {
+                    val del = deleteChannelIdsChunked(
+                        streamReplacements.keys.toList(),
+                        protectedFavs,
+                        shouldPause,
+                        streamReplacements,
+                    )
+                    removedStreams += del
+                    sinceWal += del
+                    if (sinceWal >= 25_000) {
+                        sinceWal = 0
+                        runIncrementalMaintenance(pages = 8_192)
+                    }
+                }
+                cursorRowId = endRowId
+                index.advance(cursorRowId)
+                onProgress("streams", scannedRows, 0, 0, removedStreams)
+                runCatching { Thread.sleep(15L) }
             }
-            cursorRowId = endRowId
-            streamsIter++
-            if (streamsIter % 4 == 0) {
-                writeMetaLong("dedupe_streams_cursor_rowid", cursorRowId)
-            }
-            onProgress("streams", scannedRows, removedPlaylists, removedOrphans, removedStreams)
-            runCatching { Thread.sleep(15L) }
         }
-        writeMetaLong("dedupe_streams_cursor_rowid", 0L)
+        SQLiteDatabase.deleteDatabase(indexFile)
         runIncrementalMaintenance(pages = 8_192)
 
-        // Phase 3 (now SECOND): orphan channels no longer referenced in playlist_channels
+        waitWhilePlayback()
+        val removedPlaylists = 0 // Playlist removal requires a separate explicit operation.
+
+        // Recheck orphan status inside each deletion transaction.
         cursorRowId = readMetaLong("dedupe_orphans_cursor_rowid").coerceIn(0L, maxRowId)
         var orphansIter = 0
-        while (cursorRowId < maxRowId) {
+        val skipOrphans = incompleteImports()
+        if (skipOrphans) ActivityLog.event("Deduplica","Orfani rinviati per importazioni incomplete","WARN")
+        while (!skipOrphans && cursorRowId < maxRowId) {
             waitWhilePlayback()
             val endRowId = (cursorRowId + 5_000L).coerceAtMost(maxRowId)
             val orphanIds = ArrayList<String>(256)
@@ -7503,8 +7714,9 @@ class ServerDatabase private constructor(context: Context) :
             ).use { c ->
                 while (c.moveToNext()) orphanIds += c.getString(0)
             }
-            scannedRows += 5_000
+            scannedRows += (endRowId - cursorRowId).toInt()
             if (orphanIds.isNotEmpty()) {
+                checkDedupeStorage()
                 val del = deleteChannelIdsChunked(orphanIds, protectedFavs, shouldPause)
                 removedOrphans += del
                 sinceWal += del
@@ -7527,7 +7739,7 @@ class ServerDatabase private constructor(context: Context) :
         val totalDeleted = removedOrphans + removedStreams
         if (removedPlaylists > 0 || totalDeleted > 0) {
             val playlistCounts = HashMap<String, Int>()
-            runCatching {
+            run {
                 readableDatabase.rawQuery(
                     "SELECT playlist_id, COUNT(*) FROM playlist_channels GROUP BY playlist_id",
                     null,
@@ -7552,7 +7764,7 @@ class ServerDatabase private constructor(context: Context) :
                 wdb.beginTransaction()
                 try {
                     if (playlistIds.isNotEmpty()) {
-                        wdb.compileStatement("UPDATE playlists SET channel_count = ? WHERE id = ?").use { stmt ->
+                        wdb.compileStatement("UPDATE playlists SET channel_count = ? WHERE id = ? AND status != 'importing'").use { stmt ->
                             for (pid in playlistIds) {
                                 stmt.clearBindings()
                                 stmt.bindLong(1, (playlistCounts[pid] ?: 0).toLong())
@@ -7574,7 +7786,8 @@ class ServerDatabase private constructor(context: Context) :
         }
         val durationMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
         val nowSec = System.currentTimeMillis() / 1000
-        val summary = "Playlist rimosse: $removedPlaylists · Orfani rimossi: $removedOrphans · Flussi duplicati rimossi: $removedStreams (${durationMs / 1000}s)"
+        val summary = (if (skipOrphans) "Pulizia orfani rinviata per import incompleti · " else "") +
+            "Playlist rimosse: $removedPlaylists · Orfani rimossi: $removedOrphans · Flussi duplicati rimossi: $removedStreams (${durationMs / 1000}s)"
         synchronized(writeLock) {
             val wdb = writableDatabase
             wdb.execSQL("INSERT OR REPLACE INTO search_meta(key, val) VALUES ('auto_last_dedupe_summary', ?)", arrayOf(summary))

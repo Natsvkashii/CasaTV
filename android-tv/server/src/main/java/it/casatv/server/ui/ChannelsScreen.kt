@@ -1,5 +1,7 @@
 package it.casatv.server.ui
 
+import it.casatv.server.core.ActivityLog
+
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -270,7 +272,7 @@ fun ChannelsScreen(vm: ServerViewModel) {
                                         )
                                     }
                                     Text(
-                                        "${p.channelCount} canali · $statusLabel · " +
+                                        "${ActivityLog.ref(p.id)} · ${p.channelCount} canali · $statusLabel · " +
                                             if (p.url.isNotBlank()) p.url else strings.t("File caricato", "Uploaded file", "Archivo cargado"),
                                         color = if (isError) CasaDanger else CasaDim,
                                         fontSize = 11.sp,

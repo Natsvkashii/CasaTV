@@ -269,6 +269,9 @@ class ServerDiagnosticLogger private constructor(context: Context) {
             }
             throttles[throttleKey] = now
         }
+        if (severity in setOf("error","warn") && code.matches(Regex("SRV_[A-Z0-9_]+"))) {
+            ActivityLog.event("Diagnostica",code,severity.uppercase())
+        }
         val detailsJson = buildJsonObject {
             for ((k, v) in details) {
                 when (v) {

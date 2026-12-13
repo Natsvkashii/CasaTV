@@ -8,6 +8,7 @@ import fi.iki.elonen.NanoHTTPD.IHTTPSession
 import fi.iki.elonen.NanoHTTPD.Method
 import fi.iki.elonen.NanoHTTPD.Response
 import it.casatv.server.BuildConfig
+import it.casatv.server.core.ActivityLog
 import it.casatv.server.core.ClientRow
 import it.casatv.server.core.DiagnosticCodes
 import it.casatv.server.core.DiagnosticLogInput
@@ -274,6 +275,16 @@ class CasaHttpServer(
         if (session.method == Method.OPTIONS) return noContent()
         val path = session.uri.substringBefore('?').ifBlank { "/" }
         val t0 = System.currentTimeMillis()
+        val audit = if (session.method in setOf(Method.POST,Method.PUT,Method.DELETE,Method.PATCH)) {
+            val segments = path.removePrefix("/api/").split('/')
+            val group = segments.firstOrNull()
+            if (group in setOf("playlist","playlists","maintenance","system","sources","channels","settings","mix")) {
+                val action = segments.last().takeIf { it in setOf("upload","upload-start","upload-chunk","upload-finish",
+                    "refresh","toggle","check","retry","ingest","deduplicate","compact-db","xtream-sweep","favorite","reclassify","cleanup","verify") }
+                "${session.method} $group ${action.orEmpty()}".trim()
+            } else null
+        } else null
+        if (audit != null) ActivityLog.event("API","Richiesta $audit")
         var thrownErr: String? = null
         val resp = try {
             when {
@@ -284,8 +295,14 @@ class CasaHttpServer(
                 else -> serveStaticOrHtml(session, path)
             }
         } catch (error: Exception) {
+            if (audit != null) ActivityLog.failure("API",audit,error)
             thrownErr = error.message ?: error.javaClass.simpleName
             errorResponse(Response.Status.INTERNAL_ERROR, error.message ?: "Errore interno")
+        }
+        if (audit != null) {
+            val status = resp.status?.requestStatus ?: 200
+            ActivityLog.event("API","$audit · HTTP $status · ${System.currentTimeMillis()-t0} ms",
+                if (status >= 400) "ERROR" else "INFO")
         }
         val isStreamingOrUpload = path.startsWith("/api/relay/") ||
             path.startsWith("/api/timeshift/") ||
@@ -1358,6 +1375,7 @@ class CasaHttpServer(
             put("id", p.id)
             put("name", p.name)
             put("url", p.url)
+            put("activityRef",ActivityLog.ref(p.id))
             put("sourceType", if (p.url.isBlank()) "file" else "url")
             put("enabled", p.enabled)
             put("channelCount", p.channelCount)
@@ -1978,6 +1996,23 @@ class CasaHttpServer(
 
     private fun systemRoutes(session: IHTTPSession, parts: List<String>): Response {
         val sub = parts.getOrNull(1)
+        if (sub == "activity" && session.method == Method.GET) {
+            requireAdmin(session)?.let { return it }
+            val rows = ActivityLog.page(session.parm("before")?.toLongOrNull() ?: 0L,
+                session.parm("errors") == "1", session.parm("q").orEmpty())
+            return jsonResponse(buildJsonObject {
+                put("storageError",ActivityLog.storageError)
+                putJsonArray("events") {
+                    for (row in rows) add(buildJsonObject {
+                        put("id",row.id)
+                        put("time",row.time)
+                        put("level",row.level)
+                        put("area",row.area)
+                        put("text",row.text)
+                    })
+                }
+            }).apply { addHeader("Cache-Control","no-store") }
+        }
         if (sub == "storage" && session.method == Method.GET) {
             requireAdmin(session)?.let { return it }
             val info = db.getDatabaseStorageInfo(context)
@@ -1990,6 +2025,10 @@ class CasaHttpServer(
                 buildJsonObject {
                     put("ok", true)
                     put("autoVacuum", info.autoVacuum)
+                    put("lastWalCheckpoint", db.lastWalCheckpoint)
+                    put("catalogBusy", db.catalogBusy)
+                    put("directImport", db.directImport.get())
+                    put("mirrorIndexBytes", File(context.noBackupFilesDir, "mirror-index-v1.db").length())
                     put("dbGb", String.format(Locale.US, "%.2f", info.dbBytes / gbDiv).toDouble())
                     put("walMb", String.format(Locale.US, "%.2f", info.walBytes / (1024.0 * 1024.0)).toDouble())
                     put("freelistGb", String.format(Locale.US, "%.2f", info.freelistBytes / gbDiv).toDouble())

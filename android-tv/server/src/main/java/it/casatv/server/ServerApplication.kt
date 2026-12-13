@@ -1,5 +1,7 @@
 package it.casatv.server
 
+import it.casatv.server.core.ActivityLog
+
 import android.app.AlarmManager
 import android.app.Application
 import android.app.PendingIntent
@@ -15,6 +17,8 @@ import java.io.File
 class ServerApplication : Application() {
     override fun onCreate() {
         super.onCreate()
+        ActivityLog.start(this)
+        ActivityLog.event("Server", "Avvio processo · ${BuildConfig.VERSION_NAME}")
         // NanoHTTPD stores multipart uploads in java.io.tmpdir. Android's default
         // temp folder is not always writable, so point it at the app cache.
         val temp = File(cacheDir, "http").apply { mkdirs() }
@@ -23,6 +27,7 @@ class ServerApplication : Application() {
         // Install uncaught exception handler for persistent crash reporting & autonomous recovery
         val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching { ActivityLog.failure("Server","Arresto inatteso",throwable,crash = true) }
             Log.e("CasaTV", "Crash non gestito su ${thread.name}: ${throwable.message}", throwable)
             runCatching {
                 val rt = Runtime.getRuntime()

@@ -660,7 +660,7 @@ async function api(path, opts = {}) {
   }
   const base = state.serverUrl && state.serverUrl !== window.location.origin ? state.serverUrl : '';
   const url = path.startsWith('http') ? path : `${base}${path}`;
-  const isDiagPath = String(path || '').startsWith('/api/diagnostics');
+  const isDiagPath = String(path || '').startsWith('/api/diagnostics') || String(path || '').startsWith('/api/system/activity');
   const cleanEndpoint = String(path || '').split('?')[0];
   const t0 = performance.now();
   let res;
@@ -7908,7 +7908,7 @@ function renderSettingsSources(detail, stats) {
       <div class="playlist-row ${rowClass}">
         <div class="playlist-row-meta">
           <div class="playlist-title-line">
-            <strong>${esc(pl.name || pl.url || 'Playlist')}</strong>
+            <strong>${esc(pl.name || pl.url || 'Playlist')}</strong> <small>${esc(pl.activityRef || '')}</small>
             <span class="playlist-status-pill ${pillClass}"><span class="playlist-status-dot"></span>${statusText}</span>
             <span class="playlist-source-badge">${srcTag}</span>
           </div>
@@ -7998,7 +7998,7 @@ function renderSettingsSources(detail, stats) {
       if (modalFilter === 'ok' && isBroken) return false;
       if (modalFilter === 'error' && !isBroken) return false;
       if (q) {
-        const hay = `${pl.name || ''} ${pl.url || ''}`.toLowerCase();
+        const hay = `${pl.activityRef || ''} ${pl.name || ''} ${pl.url || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -8389,6 +8389,90 @@ function applyLocalM3u(text, label) {
   navigate('channels');
 }
 
+function mountActivityTerminal(detail) {
+  if (!state.adminUnlocked) return;
+  const card = document.createElement('section');
+  card.className = 'settings-card activity-terminal';
+  card.innerHTML = `
+    <div class="settings-card-head"><h3>${t('Terminale del server','Server terminal','Terminal del servidor')}</h3>
+      <p>${t('Ultimi 7 giorni · eventi più recenti in alto','Last 7 days · newest first','Últimos 7 días · más recientes primero')}</p></div>
+    <div class="activity-controls">
+      <input class="casa-input" type="search" maxlength="80" placeholder="${t('Cerca operazione o codice','Find action or code','Buscar acción o código')}" />
+      <label><input type="checkbox"> ${t('Solo errori','Errors only','Solo errores')}</label>
+      <button type="button" class="casa-btn ghost sm" data-pause></button>
+      <button type="button" class="casa-btn ghost sm" data-older disabled>${t('Precedenti','Older','Anteriores')}</button>
+    </div>
+    <div class="activity-state" role="status"></div>
+    <div class="activity-output" tabindex="0" role="log" aria-live="off"></div>`;
+  detail.prepend(card);
+  const output = card.querySelector('.activity-output');
+  const status = card.querySelector('.activity-state');
+  const pause = card.querySelector('[data-pause]');
+  const older = card.querySelector('[data-older]');
+  const query = card.querySelector('[type=search]');
+  const errors = card.querySelector('[type=checkbox]');
+  let cursor = 0, paused = false, timer, revision = 0, last = 0;
+  function controls() {
+    pause.textContent = paused ? t('In diretta','Go live','En directo') : t('Pausa','Pause','Pausa');
+    status.textContent = cursor ? t('Cronologia','History','Historial') : paused
+      ? t('Vista in pausa · registrazione attiva','Paused · still recording','Pausa · grabación activa')
+      : t('● In diretta','● Live','● En directo');
+  }
+  async function load() {
+    if (!card.isConnected || !state.adminUnlocked) return;
+    const current = ++revision;
+    try {
+      const params = new URLSearchParams({ before: String(cursor), errors: errors.checked ? '1' : '0', q: query.value });
+      const data = await api('/api/system/activity?' + params);
+      if (revision !== current || !card.isConnected || !state.adminUnlocked) return;
+      controls();
+      if (data.storageError) status.textContent = t('Errore di scrittura','Write error','Error de escritura');
+      const rows = data.events;
+      older.disabled = rows.length < 100;
+      last = rows.at(-1)?.id || 0;
+      if (output.dataset.first !== String(rows[0]?.id || 0)) {
+        const fragment = document.createDocumentFragment();
+        for (const row of rows) {
+          const line = document.createElement('div');
+          const head = document.createElement('strong');
+          head.className = 'activity-' + row.level;
+          head.textContent = new Date(row.time).toLocaleString() + '  ' + row.level + '  ' + row.area;
+          line.append(head, document.createTextNode('  ' + row.text));
+          fragment.append(line);
+        }
+        if (!rows.length) fragment.append(t('Nessun evento','No events','Sin eventos'));
+        output.replaceChildren(fragment);
+        output.dataset.first = String(rows[0]?.id || 0);
+        output.scrollTop = 0;
+      }
+    } catch (_) {
+      if (current === revision) status.textContent = t('Registro non disponibile','Log unavailable','Registro no disponible');
+    } finally {
+      if (revision === current && !paused && card.isConnected) timer = setTimeout(load, 1000);
+    }
+  }
+  function reset(before = 0) {
+    clearTimeout(timer);
+    revision++;
+    cursor = before;
+    paused = !!before;
+    delete output.dataset.first;
+    controls();
+    timer = setTimeout(load, 200);
+  }
+  pause.onclick = () => {
+    if (paused) return reset();
+    paused = true;
+    clearTimeout(timer);
+    revision++;
+    controls();
+  };
+  older.onclick = () => reset(last);
+  query.oninput = errors.onchange = () => reset();
+  controls();
+  load();
+}
+
 function renderSettingsServer(detail) {
   const sys = state.system;
   const res = sys?.resources || {};
@@ -8677,6 +8761,7 @@ function renderSettingsServer(detail) {
       renderCurrentScreen();
     }),
   );
+  mountActivityTerminal(detail);
 }
 
 async function loadDiagnosticLogs() {
@@ -8913,6 +8998,7 @@ function renderSettingsLogs(detail) {
       toast(err.message, 'err');
     }
   });
+  mountActivityTerminal(detail);
 }
 
 function renderSettingsGuide(detail) {

@@ -66,6 +66,7 @@ fun SettingsScreen(vm: ServerViewModel) {
             .padding(bottom = 26.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        ActivityTerminal()
         Panel {
             SectionTitle(strings.t("Lingua dell'app e del server", "App and server language", "Idioma de la app y del servidor"))
             Row(

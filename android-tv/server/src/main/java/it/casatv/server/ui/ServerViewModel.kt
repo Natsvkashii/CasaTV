@@ -1,5 +1,7 @@
 package it.casatv.server.ui
 
+import it.casatv.server.core.ActivityLog
+
 import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
@@ -111,12 +113,14 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setLanguage(code: String) {
+        ActivityLog.event("Android","Lingua")
         Prefs.setLanguage(context, code)
         _language.value = code.take(2).lowercase()
         refresh()
     }
 
     fun importPlaylist(url: String) {
+        ActivityLog.event("Android","Importazione URL")
         val clean = url.trim()
         if (clean.isBlank()) {
             _message.value = playlistStrings().t(
@@ -144,6 +148,7 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
             } catch (error: Exception) {
+                ActivityLog.failure("Android","Importazione URL",error)
                 _message.value = error.message ?: "Errore importazione"
             } finally {
                 _playlistBusy.value = false
@@ -153,6 +158,7 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun importPlaylistFile(uri: Uri) {
+        ActivityLog.event("Android","Importazione file")
         viewModelScope.launch {
             _playlistBusy.value = true
             try {
@@ -171,6 +177,7 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
             } catch (error: Exception) {
+                ActivityLog.failure("Android","Importazione file",error)
                 _message.value = error.message ?: "Errore importazione"
             } finally {
                 _playlistBusy.value = false
@@ -220,6 +227,7 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun refreshPlaylist() {
+        ActivityLog.event("Android","Aggiornamento playlist")
         viewModelScope.launch {
             _playlistBusy.value = true
             try {
@@ -231,6 +239,7 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
                     "Actualizado: $count canales",
                 )
             } catch (error: Exception) {
+                ActivityLog.failure("Android","Aggiornamento playlist",error)
                 _message.value = error.message ?: "Errore aggiornamento"
             } finally {
                 _playlistBusy.value = false
@@ -284,6 +293,7 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun saveSettings(serverName: String, port: Int, autoStart: Boolean) {
+        ActivityLog.event("Android","Modifica configurazione")
         val cleanName = serverName.trim().ifBlank { "CasaTV" }
         val validPort = port.coerceIn(1024, 65535)
         Prefs.setServerName(context, cleanName)
@@ -296,12 +306,14 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setTimeshiftMaxHours(hours: Int) {
+        ActivityLog.event("Android","Durata timeshift")
         val valid = hours.coerceIn(1, 12)
         Prefs.setTimeshiftMaxHours(context, valid)
         _timeshiftMaxHours.value = valid
     }
 
     fun setServerRelayEnabled(enabled: Boolean) {
+        ActivityLog.event("Android","Relay server")
         Prefs.setServerRelayEnabled(context, enabled)
         _serverRelayEnabled.value = enabled
     }
@@ -346,6 +358,7 @@ class ServerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setUpdateFrequency(freq: UpdateFrequency) {
+        ActivityLog.event("Android","Frequenza aggiornamenti")
         updater.setFrequency(freq)
         _updateFrequency.value = freq
     }

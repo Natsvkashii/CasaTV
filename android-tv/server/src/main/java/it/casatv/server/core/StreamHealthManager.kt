@@ -101,6 +101,7 @@ class StreamHealthManager private constructor(context: Context) {
                         db.incrementalPopulateVodCanonicalCatalog(stopCheck = ::isBusy, maxBatches = 15)
                     }
                 }.onFailure { err ->
+                    ActivityLog.failure("Analisi","Manutenzione automatica",err)
                     Log.w("CasaHealth", "Background health cycle error: ${err.message}")
                 }
                 delay(CYCLE_INTERVAL_MS)
@@ -108,7 +109,7 @@ class StreamHealthManager private constructor(context: Context) {
         }
     }
 
-    private fun isBusy(): Boolean = isPlaybackActive() || isImportActive()
+    private fun isBusy(): Boolean = db.catalogBusy || db.directImport.get() || isPlaybackActive() || isImportActive()
 
     private suspend fun waitUntilIdle(maxWaitMs: Long = 300_000L) {
         val startedWait = System.currentTimeMillis()
@@ -273,6 +274,7 @@ class StreamHealthManager private constructor(context: Context) {
         lastSummary = summary
         lastVerifyAtMs.set(System.currentTimeMillis())
         Log.i("CasaHealth", summary)
+        ActivityLog.event("Analisi",summary,"OK")
         return summary
     }
 
@@ -327,6 +329,7 @@ class StreamHealthManager private constructor(context: Context) {
     suspend fun runSafeCleanup(purgeConfirmedDeadPlaylists: Boolean = false): String {
         if (isBusy()) return "skipped_busy"
         currentPhase = "cleanup"
+        ActivityLog.event("Analisi","Pulizia sorgenti")
         val now = System.currentTimeMillis()
         val snap = db.snapshotSourceHealth()
         val favIds = db.listFavoriteChannelIds()
@@ -339,9 +342,9 @@ class StreamHealthManager private constructor(context: Context) {
                 continue
             }
             if (h.state == "quarantine" && h.quarantinedAt > 0L) {
-                val ch = db.findChannelByUrl(url)
-                if (ch != null && ch.id in favIds) continue // Never auto-purge a favorite stream
-                val activeAlts = db.countActiveAlternativeSourcesForUrl(url)
+                val ch = db.findChannelByUrl(url) ?: continue
+                if (ch.id in favIds) continue // Never auto-purge a favorite stream
+                val activeAlts = db.countActiveAlternativeSourcesForUrl(url, ch)
                 val holdMs = when {
                     activeAlts >= 2 && !h.isIntermittent -> 14L * 86_400_000L
                     activeAlts >= 2 && h.isIntermittent -> 45L * 86_400_000L
@@ -371,7 +374,7 @@ class StreamHealthManager private constructor(context: Context) {
             val eligible = acc.state == "purge_ready" ||
                 (purgeConfirmedDeadPlaylists && acc.state == "quarantine" && acc.failWindows >= 2 &&
                     acc.xtreamStatus.lowercase(Locale.ROOT) in setOf("expired", "banned", "disabled", "authfailed"))
-            if (eligible) {
+            if (purgeConfirmedDeadPlaylists && eligible) {
                 // Final safety check before deleting playlist
                 val finalCheck = runCatching { playlistManager.deepCheckPlaylist(acc.playlistId) }.getOrNull()
                 if (finalCheck?.status == "ok") {
@@ -394,6 +397,7 @@ class StreamHealthManager private constructor(context: Context) {
         val msg = "Pulizia completata: $purgedStreams flussi morti rimossi, $purgedPlaylists playlist scadute eliminate, manutenzione WAL eseguita"
         lastSummary = msg
         Log.i("CasaHealth", msg)
+        ActivityLog.event("Analisi",msg,"OK")
         return msg
     }
 
@@ -446,11 +450,11 @@ class StreamHealthManager private constructor(context: Context) {
                     )
                 when {
                     isHardDead -> {
-                        db.revokeAndDeleteXtreamAccount(
+                        db.markXtreamAccountCooldown(
                             host = hostPort,
                             username = creds.username,
                             password = creds.password,
-                            reason = "HTTP $httpStatus -> ${res.status}",
+                            cooldownSec = 86400L,
                         )
                     }
                     res.reachable && res.active && res.maxCons > 0 && res.activeCons >= res.maxCons -> {
@@ -512,11 +516,11 @@ class StreamHealthManager private constructor(context: Context) {
                 )
             when {
                 isHardDead -> {
-                    db.revokeAndDeleteXtreamAccount(
+                    db.markXtreamAccountCooldown(
                         host = acc.host,
                         username = acc.username,
                         password = acc.password,
-                        reason = "Sweep -> ${res.status}",
+                        cooldownSec = 86400L,
                     )
                     revokedCount++
                 }
@@ -541,8 +545,9 @@ class StreamHealthManager private constructor(context: Context) {
             }
             delay(250L)
         }
-        val msg = "Sweep credenziali Xtream: $okCount attive, $revokedCount scadute/revocate rimosse, $cooldownCount in cooldown"
+        val msg = "Sweep credenziali Xtream: $okCount attive, $revokedCount scadute/revocate sospese, $cooldownCount in cooldown"
         Log.i("CasaHealth", msg)
+        ActivityLog.event("Analisi",msg,"OK")
         return msg
     }
 

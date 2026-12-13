@@ -143,7 +143,7 @@ class AutonomousSourceManager private constructor(context: Context) {
     private fun isPlaybackBusy(): Boolean =
         playbackActiveCheck?.invoke() ?: db.hasActivePlayingClient()
 
-    private fun isDiskSpaceGuarded(): Boolean = runCatching {
+    internal fun isDiskSpaceGuarded(): Boolean = runCatching {
         val statFs = android.os.StatFs(app.filesDir.absolutePath)
         val total = statFs.totalBytes
         val avail = statFs.availableBytes
@@ -160,6 +160,7 @@ class AutonomousSourceManager private constructor(context: Context) {
             val nowMs = System.currentTimeMillis()
             if (nowMs - lastDiskGuardLogMs >= 3_600_000L) {
                 lastDiskGuardLogMs = nowMs
+                ActivityLog.event("Sorgenti","Download M3U sospesi per spazio disco · raccolta credenziali attiva","WARN")
                 Log.w(TAG, "Disk guard attivo (>=75% o <55GB liberi): download M3U in pausa, raccolta sole credenziali Xtream")
             }
             val pending = db.pickNextDueAutonomousLinks(nowSec = nowMs / 1000L, limit = 10, excludedHosts = emptySet())
@@ -205,6 +206,7 @@ class AutonomousSourceManager private constructor(context: Context) {
             (url.contains("username=", ignoreCase = true) || url.contains("password=", ignoreCase = true))
 
     private suspend fun processEntry(entry: AutonomousLinkEntry) {
+        ActivityLog.event("Sorgenti","Analisi sorgente ${ActivityLog.ref(entry.id)}")
         val importEngine = PlaylistImportEngine.get(app)
         if (importEngine.pendingQueueCount() >= MAX_IMPORT_BACKPRESSURE + 1) return
 
@@ -221,6 +223,7 @@ class AutonomousSourceManager private constructor(context: Context) {
                     contentHash = "",
                     nowSec = System.currentTimeMillis() / 1000L,
                 )
+                ActivityLog.event("Sorgenti","Account integrato ${ActivityLog.ref(entry.id)} · download evitato","OK")
                 Log.i(TAG, "Saved Xtream cred to pool & skipped M3U download for $hostKey ($activeForHost active playlists)")
                 wakeSignal.set(true)
                 return
@@ -246,6 +249,7 @@ class AutonomousSourceManager private constructor(context: Context) {
                 runCatching { cleanFile.delete() }
                 val reason = "Contenuto identico a '${dupPlaylist.name}' (${res.keptStreams} flussi)"
                 db.markAutonomousLinkDuplicate(entry.id, reason, fp, System.currentTimeMillis() / 1000L)
+                ActivityLog.event("Sorgenti","Duplicato ignorato ${ActivityLog.ref(entry.id)}")
                 Log.i(TAG, "Skipped duplicate link ${entry.host}: $reason")
                 return
             }
@@ -301,6 +305,7 @@ class AutonomousSourceManager private constructor(context: Context) {
             if (hostKey.isNotEmpty()) {
                 hostBackoffUntilMs[hostKey] = failMs + HOST_BACKOFF_MS
             }
+            ActivityLog.failure("Sorgenti","${ActivityLog.ref(entry.id)} · tentativo $nextAttemptNum · ${if (prunedDead) "rimosso" else "riprogrammato"}",err)
             if (prunedDead) {
                 Log.w(TAG, "Pruned dead link after ${nextAttemptNum} attempts: ${entry.url} ($msg)")
                 runCatching {
@@ -349,7 +354,6 @@ class AutonomousSourceManager private constructor(context: Context) {
                 throw IllegalStateException("Risposta HTML invece di playlist M3U")
             }
             val seenStreamHashes = HashSet<Long>(8192)
-            val seenMirrorHashes = HashSet<Long>(8192)
             var keptStreams = 0
             var intraDupesRemoved = 0
             var inspectedLines = 0
@@ -393,18 +397,7 @@ class AutonomousSourceManager private constructor(context: Context) {
                                 pendingMeta.clear()
                                 continue
                             }
-                            val mirrorKey = db.extractXtreamMirrorKey(trimmed, "")
-                            if (mirrorKey != null) {
-                                val mh = fnv1a64(mirrorKey)
-                                if (seenMirrorHashes.size > 300_000) {
-                                    seenMirrorHashes.clear()
-                                }
-                                if (!seenMirrorHashes.add(mh)) {
-                                    intraDupesRemoved++
-                                    pendingMeta.clear()
-                                    continue
-                                }
-                            }
+                            // Keep distinct credentials until the transactional merge has saved them.
                             if (!wroteHeader) {
                                 out.write("#EXTM3U")
                                 out.newLine()
@@ -444,7 +437,7 @@ class AutonomousSourceManager private constructor(context: Context) {
     }
 
     private fun maybeScheduleAutoDedupe() {
-        if (dedupeState.get().running) return
+        if (dedupeState.get().running || db.catalogBusy || db.directImport.get()) return
         if (isPlaybackBusy()) return
         if (activeDownloadUrls.isNotEmpty()) return
         if (PlaylistImportEngine.get(app).hasActiveImport()) return
@@ -460,15 +453,27 @@ class AutonomousSourceManager private constructor(context: Context) {
         val initSnap = DedupeRunSnapshot(
             running = true,
             trigger = trigger,
-            phase = "playlists",
+            phase = "streams",
             startedAt = System.currentTimeMillis() / 1000L,
         )
-        dedupeState.set(initSnap)
+        if (!dedupeState.compareAndSet(current, initSnap)) return dedupeState.get()
         dedupeScope.launch {
+            ActivityLog.event("Deduplica","Avvio ${if(trigger=="auto") "automatico" else "manuale"}")
+            var lastPhase = ""
             try {
                 val res = db.cleanupDuplicateStreamsIncremental(
-                    shouldPause = { isPlaybackBusy() || PlaylistImportEngine.get(app).hasActiveImport() },
+                    shouldPause = { db.directImport.get() || isPlaybackBusy() || PlaylistImportEngine.get(app).hasActiveImport() },
                     onProgress = { phase, scanned, remPl, remOrph, remStr ->
+                        val label = when(phase) {
+                            "streams" -> "Flussi"
+                            "orphans" -> "Orfani"
+                            "finalize" -> "Aggiornamento conteggi"
+                            else -> "Playlist"
+                        }
+                        val line = "$label · $scanned esaminati · $remStr duplicati · $remOrph orfani · $remPl playlist rimosse"
+                        if (phase != lastPhase) ActivityLog.event("Deduplica",line)
+                        else ActivityLog.progress("Deduplica",phase,line)
+                        lastPhase = phase
                         dedupeState.updateAndGetCompat {
                             it.copy(
                                 running = true,
@@ -481,6 +486,7 @@ class AutonomousSourceManager private constructor(context: Context) {
                         }
                     },
                 )
+                ActivityLog.event("Deduplica","Fine · ${res.scannedRows} esaminati · ${res.removedDuplicateStreams} duplicati · ${res.removedOrphans} orfani · ${res.durationMs} ms","OK")
                 dedupeState.set(
                     DedupeRunSnapshot(
                         running = false,
@@ -509,6 +515,7 @@ class AutonomousSourceManager private constructor(context: Context) {
                     )
                 }
             } catch (err: Throwable) {
+                ActivityLog.failure("Deduplica","Fase $lastPhase",err)
                 Log.w(TAG, "Dedupe cleanup failed: ${err.message}")
                 dedupeState.set(
                     DedupeRunSnapshot(
