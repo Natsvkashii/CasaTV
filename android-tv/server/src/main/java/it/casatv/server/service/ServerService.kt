@@ -188,6 +188,13 @@ class ServerService : Service() {
             registerMdns(port)
             startPlaylistAutoRefresh()
             AutonomousSourceManager.get(this).start()
+            it.casatv.server.core.UnifiedBookStore.get(this).playbackActiveCheck = {
+                AutonomousSourceManager.get(this).isPlaybackBusy()
+            }
+            serviceScope.launch {
+                delay(5_000L)
+                it.casatv.server.core.UnifiedBookStore.get(this@ServerService).startOrResumeMigration()
+            }
             startLogoPrewarm()
             serviceScope.launch {
                 val pruned = runCatching { ServerDatabase.get(this@ServerService).pruneOldDiagnosticLogs() }.getOrDefault(0)

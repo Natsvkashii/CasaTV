@@ -145,10 +145,10 @@ class PlaylistImportEngine private constructor(context: Context) {
             while (hasActiveImport() || db.isCatalogFrozen()) delay(4_000L)
             runCatching { db.buildSearchIndexIncrementally() }
                 .onFailure { ActivityLog.failure("Indice","Ricerca",it) }
-            while (hasActiveImport() || db.isCatalogFrozen()) delay(4_000L)
+            while (hasActiveImport() || db.isCatalogFrozen() || UnifiedBookStore.get(app).isMigrating()) delay(4_000L)
             runCatching { db.classifyContentTypesIncrementally() }
                 .onFailure { Log.w("CasaImport", "classifyContentTypesIncrementally failed: ${it.message}") }
-            if (db.isCatalogFrozen()) return@launch
+            if (db.isCatalogFrozen() || UnifiedBookStore.get(app).isMigrating()) return@launch
             if (pendingQueueCount.get() > 0 || activeJobId != null) {
                 needsCanonicalRebuild = true
             } else {

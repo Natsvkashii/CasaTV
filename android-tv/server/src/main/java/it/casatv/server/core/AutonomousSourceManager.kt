@@ -145,7 +145,7 @@ class AutonomousSourceManager private constructor(context: Context) {
 
     fun dedupeSnapshot(): DedupeRunSnapshot = dedupeState.get()
 
-    private fun isPlaybackBusy(): Boolean =
+    internal fun isPlaybackBusy(): Boolean =
         playbackActiveCheck?.invoke() ?: db.hasActivePlayingClient()
 
     internal fun isDiskSpaceGuarded(): Boolean = runCatching {
@@ -160,7 +160,7 @@ class AutonomousSourceManager private constructor(context: Context) {
     private var lastDiskGuardLogMs = 0L
 
     private suspend fun runWorkerTick() {
-        if (isPlaybackBusy() || db.isCatalogFrozen()) return
+        if (isPlaybackBusy() || db.isCatalogFrozen() || UnifiedBookStore.get(app).isMigrating()) return
         if (isDiskSpaceGuarded()) {
             val nowMs = System.currentTimeMillis()
             if (nowMs - lastDiskGuardLogMs >= 3_600_000L) {
@@ -442,7 +442,7 @@ class AutonomousSourceManager private constructor(context: Context) {
     }
 
     private fun maybeScheduleAutoDedupe() {
-        if (dedupeState.get().running || db.catalogBusy || db.directImport.get() || db.isCatalogFrozen()) return
+        if (dedupeState.get().running || db.catalogBusy || db.directImport.get() || db.isCatalogFrozen() || UnifiedBookStore.get(app).isMigrating()) return
         if (isPlaybackBusy()) return
         if (activeDownloadUrls.isNotEmpty()) return
         if (PlaylistImportEngine.get(app).hasActiveImport()) return
@@ -822,7 +822,7 @@ class AutonomousSourceManager private constructor(context: Context) {
 
     private fun maybeScheduleHostConsolidation() {
         if (hostConsolidationDone || hostConsolidationRunning.get()) return
-        if (isPlaybackBusy() || db.isCatalogFrozen() || db.catalogBusy || db.directImport.get()) return
+        if (isPlaybackBusy() || db.isCatalogFrozen() || db.catalogBusy || db.directImport.get() || UnifiedBookStore.get(app).isMigrating()) return
         if (PlaylistImportEngine.get(app).hasActiveImport()) return
         val now = System.currentTimeMillis()
         if (now - lastHostConsolidationAttemptMs < 60_000L) return

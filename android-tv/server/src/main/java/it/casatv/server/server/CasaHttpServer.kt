@@ -2014,6 +2014,9 @@ class CasaHttpServer(
         if (sub == "mac-sync") {
             return macSyncRoutes(session, parts)
         }
+        if (sub == "unified-book") {
+            return unifiedBookRoutes(session, parts)
+        }
         if (sub == "activity" && session.method == Method.GET) {
             requireAdmin(session)?.let { return it }
             val rows = ActivityLog.page(session.parm("before")?.toLongOrNull() ?: 0L,
@@ -2309,6 +2312,78 @@ class CasaHttpServer(
         }
 
         return errorResponse(Response.Status.NOT_FOUND, "Endpoint mac-sync non trovato")
+    }
+
+    private fun unifiedBookRoutes(session: IHTTPSession, parts: List<String>): Response {
+        requireAdmin(session)?.let { return it }
+        val action = parts.getOrNull(2).orEmpty()
+        val book = it.casatv.server.core.UnifiedBookStore.get(context)
+
+        fun snapshotJson(): kotlinx.serialization.json.JsonObject {
+            val s = book.statusSnapshot()
+            return buildJsonObject {
+                put("ok", true)
+                put("phase", s.phase)
+                put("active", s.active)
+                put("ready", s.ready)
+                put("migrating", s.migrating)
+                put("pausedForPlayback", s.pausedForPlayback)
+                put("scannedRows", s.scannedRows)
+                put("maxRowId", s.maxRowId)
+                put("progressPercent", s.progressPercent)
+                put("entitiesCount", s.entitiesCount)
+                put("xtreamSourcesCount", s.xtreamSourcesCount)
+                put("rawSourcesCount", s.rawSourcesCount)
+                put("hostsCount", s.hostsCount)
+                put("bookDbBytes", s.bookDbBytes)
+                put("userDbBytes", s.userDbBytes)
+                put("legacyDbBytes", s.legacyDbBytes)
+                put("rowsPerSec", s.rowsPerSec)
+                put("etaSeconds", s.etaSeconds)
+                put("nativeCacheMb", s.nativeCacheMb)
+                put("mmapMb", s.mmapMb)
+                put("deviceTotalRamMb", s.deviceTotalRamMb)
+                put("deviceAvailRamMb", s.deviceAvailRamMb)
+                put("lastError", s.lastError)
+            }
+        }
+
+        if (action == "status" && session.method == Method.GET) {
+            return jsonResponse(snapshotJson())
+        }
+        if (action == "start" && session.method == Method.POST) {
+            val body = runCatching { session.jsonBody() }.getOrNull()
+            val force = body?.bool("force") ?: false
+            val started = book.startOrResumeMigration(forceRestart = force)
+            return jsonResponse(
+                buildJsonObject {
+                    put("ok", true)
+                    put("started", started)
+                    put("status", snapshotJson())
+                },
+            )
+        }
+        if (action == "toggle" && session.method == Method.POST) {
+            val body = runCatching { session.jsonBody() }.getOrNull()
+            val enable = body?.bool("active") ?: true
+            if (enable && !book.isReady()) {
+                return errorResponse(Response.Status.CONFLICT, "Libro Unico non ancora pronto")
+            }
+            it.casatv.server.core.Prefs.setUnifiedBookActive(context, enable)
+            db.invalidateCatalogStatsCache()
+            return jsonResponse(snapshotJson())
+        }
+        if (action == "sync-user" && session.method == Method.POST) {
+            session.drainBodyIfPresent()
+            val counts = book.syncUserDatabase()
+            return jsonResponse(
+                buildJsonObject {
+                    put("ok", true)
+                    for ((k, v) in counts) put(k, v)
+                },
+            )
+        }
+        return errorResponse(Response.Status.NOT_FOUND, "Endpoint unified-book non trovato")
     }
 
     private fun system(session: IHTTPSession): Response {

@@ -19,6 +19,7 @@ object Prefs {
     const val KEY_SERVER_RELAY_ENABLED = "server_relay_enabled"
     const val KEY_COUNTRY_RECLASS_VERSION = "country_reclass_version"
     const val KEY_CATALOG_FROZEN = "catalog_frozen"
+    const val KEY_UNIFIED_BOOK_ACTIVE = "unified_book_active"
 
     const val DEFAULT_PORT = 8787
     const val DEFAULT_ADMIN_PIN = "0000"
@@ -123,5 +124,12 @@ object Prefs {
 
     fun setCatalogFrozen(context: Context, frozen: Boolean) {
         get(context).edit().putBoolean(KEY_CATALOG_FROZEN, frozen).commit()
+    }
+
+    fun isUnifiedBookActive(context: Context): Boolean =
+        get(context).getBoolean(KEY_UNIFIED_BOOK_ACTIVE, false)
+
+    fun setUnifiedBookActive(context: Context, active: Boolean) {
+        get(context).edit().putBoolean(KEY_UNIFIED_BOOK_ACTIVE, active).commit()
     }
 }

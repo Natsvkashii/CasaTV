@@ -1,5 +1,6 @@
 package it.casatv.server.core
 
+import android.app.ActivityManager
 import android.content.ContentValues
 import android.content.Context
 import android.database.Cursor
@@ -287,14 +288,29 @@ class ServerDatabase private constructor(context: Context) :
     private fun enabledChannelWhere(): String =
         if (hasDisabledPlaylists()) "c.playlist_id NOT IN (SELECT id FROM playlists WHERE enabled = 0)" else "1 = 1"
 
+    private fun computeNativeCacheKbAndMmapBytes(): Pair<Int, Long> {
+        val totalMemBytes = runCatching {
+            val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val mi = ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(mi)
+            mi.totalMem
+        }.getOrDefault(0L)
+        return when {
+            totalMemBytes >= 6L * 1024L * 1024L * 1024L -> 262_144 to 1_073_741_824L // 256 MiB cache + 1 GiB mmap
+            totalMemBytes >= 3L * 1024L * 1024L * 1024L -> 131_072 to 536_870_912L   // 128 MiB cache + 512 MiB mmap
+            else -> 32_768 to 268_435_456L                                           // 32 MiB cache + 256 MiB mmap
+        }
+    }
+
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
+        val (cacheKb, mmapBytes) = computeNativeCacheKbAndMmapBytes()
         runCatching { db.enableWriteAheadLogging() }
         runCatching { db.execSQL("PRAGMA synchronous = NORMAL") }
         runCatching { db.execSQL("PRAGMA temp_store = FILE") }
-        runCatching { db.execSQL("PRAGMA cache_size = -32768") }
-        runCatching { db.execSQL("PRAGMA mmap_size = 536870912") }
-        runCatching { db.execSQL("PRAGMA busy_timeout = 10000") }
+        runCatching { db.execSQL("PRAGMA cache_size = -$cacheKb") }
+        runCatching { db.execSQL("PRAGMA mmap_size = $mmapBytes") }
+        runCatching { db.execSQL("PRAGMA busy_timeout = 15000") }
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -649,7 +665,7 @@ class ServerDatabase private constructor(context: Context) :
         }
     }
 
-    private fun canonicalLiveGroupKeyAndCountry(name: String, rawCountry: String, tvgId: String): Pair<String, String> {
+    internal fun canonicalLiveGroupKeyAndCountry(name: String, rawCountry: String, tvgId: String): Pair<String, String> {
         var working = name.trim()
         var inferredCountry = rawCountry.trim().uppercase(Locale.ROOT).let {
             if (it == "UK") "GB" else if (it.length == 2 && it.all { ch -> ch in 'A'..'Z' }) it else ""
@@ -694,7 +710,7 @@ class ServerDatabase private constructor(context: Context) :
         return "$effectiveCountry|$working" to effectiveCountry
     }
 
-    private fun livePrimaryScore(
+    internal fun livePrimaryScore(
         name: String,
         url: String,
         logo: String?,
@@ -2589,6 +2605,10 @@ class ServerDatabase private constructor(context: Context) :
 
     /** Non-blocking summary for /healthz, /api/config, and /api/system probes during large DB transactions. */
     fun fastCatalogStatsSummary(): CatalogStatsSummary {
+        val book = UnifiedBookStore.get(appContext)
+        if (book.isActive()) {
+            runCatching { return book.fastCatalogStatsSummary() }
+        }
         val s = statsCache
             ?: staleStatsCache?.also { triggerBackgroundStatsRefresh() }
             ?: loadPersistedCatalogStats()?.also { persisted ->
@@ -2650,6 +2670,10 @@ class ServerDatabase private constructor(context: Context) :
     fun getChannelsByIds(ids: Collection<String>): Map<String, IptvChannel> {
         val unique = ids.asSequence().filter { it.isNotBlank() }.distinct().toList()
         if (unique.isEmpty()) return emptyMap()
+        val book = UnifiedBookStore.get(appContext)
+        if (book.isActive()) {
+            runCatching { return book.getChannelsByIds(unique) }
+        }
         val out = LinkedHashMap<String, IptvChannel>(unique.size)
         val db = readableDatabase
         for (chunk in unique.chunked(400)) {
@@ -2747,6 +2771,25 @@ class ServerDatabase private constructor(context: Context) :
         limit: Int = 100,
         offset: Int = 0,
     ): Pair<List<IptvChannel>, Int> {
+        val book = UnifiedBookStore.get(appContext)
+        if (book.isActive()) {
+            runCatching {
+                return book.queryChannels(
+                    country = country,
+                    category = category,
+                    categories = categories,
+                    languageCodes = languageCodes,
+                    vodLangCountries = vodLangCountries,
+                    vodLangCategories = vodLangCategories,
+                    query = query,
+                    favoriteOnlyProfileId = favoriteOnlyProfileId,
+                    contentType = contentType,
+                    sortByName = sortByName,
+                    limit = limit,
+                    offset = offset,
+                )
+            }
+        }
         if (!query.isNullOrBlank()) {
             return searchChannelsFast(
                 country = country,
@@ -3277,6 +3320,10 @@ class ServerDatabase private constructor(context: Context) :
 
     fun getChannel(id: String?): IptvChannel? {
         if (id.isNullOrBlank()) return null
+        val book = UnifiedBookStore.get(appContext)
+        if (book.isActive()) {
+            runCatching { return book.getChannel(id) }
+        }
         return readableDatabase.rawQuery(
             "SELECT c.* FROM channels c WHERE c.id = ? LIMIT 1",
             arrayOf(id),
@@ -3326,6 +3373,10 @@ class ServerDatabase private constructor(context: Context) :
         sortSelfByScore: Boolean = true,
         dynamicScoreAdjustment: ((String) -> Int)? = null,
     ): List<IptvChannel> {
+        val book = UnifiedBookStore.get(appContext)
+        if (book.isActive()) {
+            runCatching { return book.listAlternativeChannels(channel, limit) }
+        }
         val targetKey = normalizeAlternativeName(channel.name)
         val (canonKey, _) = canonicalLiveGroupKeyAndCountry(channel.name, channel.country, channel.tvgId)
         val baseTvgId = channel.tvgId.substringBefore('@').trim()
@@ -4353,6 +4404,10 @@ class ServerDatabase private constructor(context: Context) :
     }
 
     fun listVodCountryCounts(contentType: String = "vod"): Map<String, Int> {
+        val book = UnifiedBookStore.get(appContext)
+        if (book.isActive()) {
+            runCatching { return book.listVodCountryCounts(contentType) }
+        }
         val normType = contentType.trim().lowercase(java.util.Locale.ROOT).ifBlank { "vod" }
         val now = System.currentTimeMillis()
         val existing = vodCountryCountCache[normType]
@@ -4465,8 +4520,14 @@ class ServerDatabase private constructor(context: Context) :
 
         // Language-scoped categories are filtered instantaneously in memory from the cached global list
         // instead of executing an unindexed OR-scan across 18M+ rows.
+        if (normCountry.isEmpty() && cleanCountries.isEmpty() && cleanLangCats.isEmpty()) {
+            val book = UnifiedBookStore.get(appContext)
+            if (book.isActive()) {
+                runCatching { return book.listVodCategories(null, normType, limit) }
+            }
+        }
+        val global = if (normCountry.isEmpty() && (cleanCountries.isNotEmpty() || cleanLangCats.isNotEmpty())) listVodCategories(null, normType, 300) else emptyList()
         if (normCountry.isEmpty() && (cleanCountries.isNotEmpty() || cleanLangCats.isNotEmpty())) {
-            val global = listVodCategories(null, normType, 300)
             if (cleanLangCats.isNotEmpty()) {
                 val catSet = cleanLangCats.toHashSet()
                 val matched = global.filter { it.first in catSet }
@@ -4559,6 +4620,10 @@ class ServerDatabase private constructor(context: Context) :
     }
 
     fun listSeriesEpisodes(channel: IptvChannel, limit: Int = 600): List<IptvChannel> {
+        val book = UnifiedBookStore.get(appContext)
+        if (book.isActive()) {
+            runCatching { return book.listSeriesEpisodes(channel, limit) }
+        }
         val db = readableDatabase
         val enabledWhere = enabledChannelWhere()
         val parsedTarget = M3uParser.parseSeriesEpisode(channel.name)
@@ -5525,6 +5590,10 @@ class ServerDatabase private constructor(context: Context) :
         }
         ActivityLog.progress("Import",playlistId,"${ActivityLog.ref(playlistId)} · ${startPosition + linked} canali · ${if(stageRefresh) "preparazione collegamenti" else "integrazione"}")
         harvestXtreamAccountsFromChannels(batch, playlistId)
+        val book = UnifiedBookStore.get(appContext)
+        if (book.isActive() || book.isReady()) {
+            runCatching { book.ingestChannelsBatch(batch, playlistId) }
+        }
         return linked to nextNumber
     }
 
@@ -7022,6 +7091,40 @@ class ServerDatabase private constructor(context: Context) :
     fun listXtreamAccountsForHost(host: String): List<XtreamAccountRow> {
         ensureXtreamAccountsLoaded()
         return xtreamAccountsByHost[host.trim().lowercase(Locale.US)].orEmpty()
+    }
+
+    fun pickBestXtreamUrlForSource(
+        scheme: String,
+        host: String,
+        typeSeg: String,
+        streamId: Long,
+        ext: String,
+        query: String,
+    ): String? = listAllXtreamUrlsForSource(scheme, host, typeSeg, streamId, ext, query, limit = 1).firstOrNull()
+
+    fun listAllXtreamUrlsForSource(
+        scheme: String,
+        host: String,
+        typeSeg: String,
+        streamId: Long,
+        ext: String,
+        query: String,
+        limit: Int = 4,
+    ): List<String> {
+        val pool = listXtreamAccountsForHost(host)
+        if (pool.isEmpty()) return emptyList()
+        val nowSec = System.currentTimeMillis() / 1000L
+        val healthy = pool.filter { it.cooldownUntil <= nowSec }
+        val candidates = if (healthy.isNotEmpty()) healthy else pool
+        val typePart = if (typeSeg.isNotBlank()) "$typeSeg/" else ""
+        val queryPart = if (query.isNotEmpty()) "?$query" else ""
+        val out = ArrayList<String>(minOf(limit, candidates.size))
+        for (acc in candidates) {
+            if (out.size >= limit) break
+            val effScheme = acc.scheme.ifBlank { scheme }.ifBlank { "http" }
+            out.add("$effScheme://$host/$typePart${acc.username}/${acc.password}/$streamId$ext$queryPart")
+        }
+        return out
     }
 
     fun upsertXtreamAccountsBatch(accounts: Collection<XtreamAccountRow>): Int {
