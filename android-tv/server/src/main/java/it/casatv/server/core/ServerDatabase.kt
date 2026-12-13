@@ -2785,6 +2785,7 @@ class ServerDatabase private constructor(context: Context) :
                     favoriteOnlyProfileId = favoriteOnlyProfileId,
                     contentType = contentType,
                     sortByName = sortByName,
+                    dedupVod = dedupVod,
                     limit = limit,
                     offset = offset,
                 )

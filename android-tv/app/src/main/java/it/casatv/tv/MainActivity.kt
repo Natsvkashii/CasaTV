@@ -51,7 +51,7 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             val themeMode by vm.themeMode.collectAsStateWithLifecycle()
-            CasaTvTheme(darkTheme = themeMode.equals("dark", ignoreCase = true)) {
+            CasaTvTheme(darkTheme = BuildConfig.IS_PREVIEW_DECK || themeMode.equals("dark", ignoreCase = true)) {
                 CasaTvApp(vm)
             }
         }

@@ -27,17 +27,17 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -84,6 +84,7 @@ private val DeckCanvas = Color(0xFF0C1217)
 private val DeckRailBg = Color(0xFF10171D)
 private val DeckCardBg = Color(0xFF131C23)
 private val DeckCardElevated = Color(0xFF19252E)
+private val DeckLogoBoxBg = Color(0xFF0E161D)
 private val DeckAccent = Color(0xFF38D4F5)
 private val DeckStroke = Color(0xFF23323D)
 private val DeckTextDim = Color(0xFF8CA0B0)
@@ -98,10 +99,17 @@ private enum class DeckSection(val label: String) {
     FAVORITES("Preferiti"),
 }
 
+private fun vodDisplayTitle(channel: Channel): String =
+    if (channel.contentType == "series") {
+        channel.seriesTitle?.takeIf { it.isNotBlank() } ?: channel.name
+    } else {
+        channel.name
+    }
+
 /**
- * Experimental side-by-side "CasaTV Preview" TV interface modeled on the
- * unified slate + cyan IPTVDeck design language. Shares the live ViewModel,
- * database, player, EPG, and detail overlays cleanly with standard CasaTV.
+ * Side-by-side "CasaTV Preview" TV interface tuned cleanly for 960x540dp
+ * Android TV viewports, with uncropped channel logos, portrait 2:3 VOD
+ * posters, even left rail spacing with Settings, and separated Favorites.
  */
 @Composable
 fun DeckPreviewShellScreen(
@@ -124,6 +132,7 @@ fun DeckPreviewShellScreen(
     val vodGenres by vm.vodGenres.collectAsStateWithLifecycle()
     val vodSelectedGenre by vm.vodSelectedGenre.collectAsStateWithLifecycle()
     val favorites by vm.favorites.collectAsStateWithLifecycle()
+    val favoritesFilter by vm.favoritesFilter.collectAsStateWithLifecycle()
     val searchQuery by vm.searchQuery.collectAsStateWithLifecycle()
     val searchResults by vm.searchResults.collectAsStateWithLifecycle()
     val searchLoading by vm.searchLoading.collectAsStateWithLifecycle()
@@ -170,113 +179,126 @@ fun DeckPreviewShellScreen(
             .background(DeckCanvas),
     ) {
         Row(modifier = Modifier.fillMaxSize()) {
-            // Left Persistent Navigation Rail
+            // Evenly spaced Left Navigation Rail fitting cleanly within 540dp
             Column(
                 modifier = Modifier
-                    .width(if (railExpanded) 216.dp else 74.dp)
+                    .width(if (railExpanded) 184.dp else 58.dp)
                     .fillMaxHeight()
                     .background(DeckRailBg)
                     .border(1.dp, DeckStroke.copy(alpha = 0.55f))
                     .onFocusChanged { railExpanded = it.hasFocus }
-                    .padding(horizontal = 10.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.SpaceBetween,
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    // Brand Mark + Active Country Badge
-                    Row(
+                // Brand Mark
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = if (railExpanded) Arrangement.Start else Arrangement.Center,
+                ) {
+                    Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 6.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            .size(28.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(DeckAccent.copy(alpha = 0.18f))
+                            .border(1.dp, DeckAccent.copy(alpha = 0.5f), RoundedCornerShape(8.dp)),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(DeckAccent.copy(alpha = 0.18f))
-                                .border(1.dp, DeckAccent.copy(alpha = 0.5f), RoundedCornerShape(10.dp)),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.PlayArrow,
-                                contentDescription = "CasaTV Preview",
-                                tint = DeckAccent,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                        if (railExpanded) {
-                            Column {
-                                Text(
-                                    text = "CasaTV",
-                                    color = Color.White,
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                                Text(
-                                    text = "Preview Deck",
-                                    color = DeckAccent,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                            }
-                        }
-                    }
-
-                    Spacer(Modifier.height(6.dp))
-
-                    val navIcons: List<Pair<DeckSection, ImageVector>> = listOf(
-                        DeckSection.HOME to Icons.Filled.Home,
-                        DeckSection.SEARCH to Icons.Filled.Search,
-                        DeckSection.TV_GUIDE to Icons.Filled.List,
-                        DeckSection.CHANNELS to CasaIcons.Tv,
-                        DeckSection.MOVIES to Icons.Filled.PlayArrow,
-                        DeckSection.SERIES to CasaIcons.Layers,
-                        DeckSection.FAVORITES to Icons.Filled.Favorite,
-                    )
-                    navIcons.forEach { (item, icon) ->
-                        DeckRailItem(
-                            icon = icon,
-                            label = item.label,
-                            expanded = railExpanded,
-                            selected = section == item,
-                            onClick = { section = item },
+                        Icon(
+                            imageVector = Icons.Filled.PlayArrow,
+                            contentDescription = "CasaTV Preview",
+                            tint = DeckAccent,
+                            modifier = Modifier.size(16.dp),
                         )
                     }
+                    if (railExpanded) {
+                        Spacer(Modifier.width(8.dp))
+                        Column {
+                            Text(
+                                text = "CasaTV",
+                                color = Color.White,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text = "Preview",
+                                color = DeckAccent,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
 
+                Spacer(Modifier.height(2.dp))
+
+                val navIcons: List<Pair<DeckSection, ImageVector>> = listOf(
+                    DeckSection.HOME to Icons.Filled.Home,
+                    DeckSection.SEARCH to Icons.Filled.Search,
+                    DeckSection.TV_GUIDE to Icons.Filled.List,
+                    DeckSection.CHANNELS to CasaIcons.Tv,
+                    DeckSection.MOVIES to Icons.Filled.PlayArrow,
+                    DeckSection.SERIES to CasaIcons.Layers,
+                    DeckSection.FAVORITES to Icons.Filled.Favorite,
+                )
+                navIcons.forEach { (item, icon) ->
                     DeckRailItem(
-                        icon = CasaIcons.Radio,
-                        label = "Mix TV",
+                        icon = icon,
+                        label = item.label,
                         expanded = railExpanded,
-                        selected = false,
-                        onClick = { vm.openMixSection() },
+                        selected = section == item,
+                        onClick = { section = item },
                     )
                 }
 
-                // Bottom Utility Rail Actions
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    DeckRailItem(
-                        icon = CasaIcons.History,
-                        label = "Cronologia",
-                        expanded = railExpanded,
-                        selected = false,
-                        onClick = onOpenHistory,
-                    )
-                    DeckRailItem(
-                        icon = Icons.Filled.Settings,
-                        label = "Impostazioni",
-                        expanded = railExpanded,
-                        selected = false,
-                        onClick = onOpenSettings,
-                    )
-                }
+                DeckRailItem(
+                    icon = CasaIcons.Radio,
+                    label = "Mix TV",
+                    expanded = railExpanded,
+                    selected = false,
+                    onClick = { vm.openMixSection() },
+                )
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 3.dp)
+                        .height(1.dp)
+                        .background(DeckStroke.copy(alpha = 0.65f)),
+                )
+
+                DeckRailItem(
+                    icon = CasaIcons.History,
+                    label = "Registrazioni",
+                    expanded = railExpanded,
+                    selected = false,
+                    onClick = onOpenRecordings,
+                )
+                DeckRailItem(
+                    icon = CasaIcons.Public,
+                    label = "Cronologia",
+                    expanded = railExpanded,
+                    selected = false,
+                    onClick = onOpenHistory,
+                )
+                DeckRailItem(
+                    icon = Icons.Filled.Settings,
+                    label = "Impostazioni",
+                    expanded = railExpanded,
+                    selected = false,
+                    onClick = onOpenSettings,
+                )
             }
 
             // Main Content Canvas
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxHeight(),
+                    .fillMaxHeight()
+                    .background(DeckCanvas),
             ) {
                 when (section) {
                     DeckSection.HOME -> DeckHomeScreen(
@@ -328,33 +350,34 @@ fun DeckPreviewShellScreen(
                     DeckSection.FAVORITES -> DeckFavoritesScreen(
                         vm = vm,
                         favorites = favorites,
+                        favoritesFilter = favoritesFilter,
                     )
                 }
 
-                // Top-Right Persistent Clock + Profile Avatar Pill (Screenshots #1, #2, #6, #7)
+                // Compact Top-Right Clock + Settings Shortcut + Profile Pill
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(top = 14.dp, end = 22.dp)
+                        .padding(top = 8.dp, end = 16.dp)
                         .clip(RoundedCornerShape(999.dp))
-                        .background(Color(0xCC0D141A))
+                        .background(Color(0xD80D141A))
                         .border(1.dp, DeckStroke, RoundedCornerShape(999.dp))
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
                         text = "PREVIEW",
                         color = DeckAccent,
-                        fontSize = 10.sp,
+                        fontSize = 9.sp,
                         fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 0.8.sp,
+                        letterSpacing = 0.7.sp,
                     )
                     if (clockText.isNotBlank()) {
                         Text(
                             text = clockText,
                             color = Color.White,
-                            fontSize = 14.sp,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
@@ -366,7 +389,7 @@ fun DeckPreviewShellScreen(
                             modifier = Modifier
                                 .clip(CircleShape)
                                 .border(
-                                    width = if (pFocused) 2.dp else 0.dp,
+                                    width = if (pFocused) 1.5.dp else 0.dp,
                                     color = if (pFocused) DeckAccent else Color.Transparent,
                                     shape = CircleShape,
                                 )
@@ -377,7 +400,7 @@ fun DeckPreviewShellScreen(
                             ProfileAvatarBadge(
                                 avatar = activeProf.avatar,
                                 name = activeProf.name,
-                                size = 28.dp,
+                                size = 22.dp,
                             )
                         }
                     }
@@ -412,8 +435,8 @@ private fun DeckRailItem(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(44.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .height(34.dp)
+            .clip(RoundedCornerShape(9.dp))
             .background(bg)
             .border(
                 width = if (focused) 1.5.dp else 1.dp,
@@ -422,10 +445,10 @@ private fun DeckRailItem(
                     selected -> DeckAccent.copy(alpha = 0.45f)
                     else -> Color.Transparent
                 },
-                shape = RoundedCornerShape(12.dp),
+                shape = RoundedCornerShape(9.dp),
             )
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            .padding(horizontal = if (expanded) 12.dp else 0.dp),
+            .padding(horizontal = if (expanded) 10.dp else 0.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = if (expanded) Arrangement.Start else Arrangement.Center,
     ) {
@@ -433,14 +456,14 @@ private fun DeckRailItem(
             imageVector = icon,
             contentDescription = label,
             tint = if (selected || focused) DeckAccent else Color(0xFFB5C4D0),
-            modifier = Modifier.size(20.dp),
+            modifier = Modifier.size(17.dp),
         )
         if (expanded) {
-            Spacer(Modifier.width(12.dp))
+            Spacer(Modifier.width(9.dp))
             Text(
                 text = label,
                 color = if (selected || focused) Color.White else Color(0xFFB5C4D0),
-                fontSize = 14.sp,
+                fontSize = 12.sp,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -470,38 +493,21 @@ private fun DeckHomeScreen(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = 28.dp),
-        verticalArrangement = Arrangement.spacedBy(22.dp),
+        contentPadding = PaddingValues(bottom = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // Hero Spotlight Banner (Screenshots #1 & #2)
+        // Compact Hero Spotlight Banner (no stretched/cropped images)
         item(key = "hero") {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(310.dp),
-            ) {
-                val heroImg = hero?.logo?.let { vm.resolveServerMediaUrl(it) }
-                if (!heroImg.isNullOrBlank()) {
-                    AsyncImage(
-                        model = ImageRequest.Builder(LocalContext.current).data(heroImg).build(),
-                        contentDescription = hero?.name,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.horizontalGradient(
-                                listOf(
-                                    DeckCanvas.copy(alpha = 0.96f),
-                                    DeckCanvas.copy(alpha = 0.72f),
-                                    Color.Transparent,
-                                ),
-                            ),
+                    .height(194.dp)
+                    .background(
+                        Brush.horizontalGradient(
+                            listOf(Color(0xFF0E1B24), Color(0xFF132531), DeckCanvas),
                         ),
-                )
+                    ),
+            ) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -512,105 +518,124 @@ private fun DeckHomeScreen(
                         ),
                 )
 
-                Column(
+                Row(
                     modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .padding(horizontal = 28.dp, vertical = 22.dp)
-                        .fillMaxWidth(0.7f),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                        .fillMaxSize()
+                        .padding(start = 20.dp, end = 24.dp, top = 28.dp, bottom = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(18.dp),
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
+                    if (hero != null) {
+                        val isVodHero = hero.isVodContent
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(DeckAccent.copy(alpha = 0.22f))
-                                .border(1.dp, DeckAccent.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
-                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                                .size(
+                                    width = if (isVodHero) 84.dp else 96.dp,
+                                    height = if (isVodHero) 124.dp else 72.dp,
+                                )
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(DeckLogoBoxBg)
+                                .border(1.dp, DeckStroke, RoundedCornerShape(10.dp))
+                                .padding(if (isVodHero) 2.dp else 8.dp),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            Text(
-                                text = "IN EVIDENZA",
-                                color = DeckAccent,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
+                            ChannelLogo(
+                                channel = hero,
+                                displayTitle = vodDisplayTitle(hero),
+                                modifier = Modifier.fillMaxSize(),
                             )
                         }
-                        if (hero != null && !hero.country.isNullOrBlank()) {
-                            CountryFlagIcon(countryCode = hero.country, width = 18.dp, height = 12.dp)
+                    }
+
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(DeckAccent.copy(alpha = 0.2f))
+                                    .border(1.dp, DeckAccent.copy(alpha = 0.5f), RoundedCornerShape(5.dp))
+                                    .padding(horizontal = 7.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    text = "IN EVIDENZA",
+                                    color = DeckAccent,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                            if (hero != null && !hero.country.isNullOrBlank()) {
+                                CountryFlagIcon(countryCode = hero.country, width = 16.dp, height = 11.dp)
+                            }
                         }
-                    }
 
-                    Text(
-                        text = hero?.name ?: "CasaTV Preview",
-                        color = Color.White,
-                        fontSize = 32.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-
-                    if (hero != null) {
                         Text(
-                            text = hero.subtitle,
-                            color = DeckTextDim,
-                            fontSize = 14.sp,
+                            text = hero?.let { vodDisplayTitle(it) } ?: "CasaTV Preview",
+                            color = Color.White,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.ExtraBold,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
-                    }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        DeckHeroButton(
-                            label = "Guarda",
-                            primary = true,
-                            onClick = {
-                                if (hero != null) {
-                                    if (hero.isVodContent) vm.openVodItem(hero, vodItems)
-                                    else vm.startPlayback(hero, zapQueue)
-                                } else {
-                                    onOpenChannels()
-                                }
-                            },
-                        )
-                        DeckHeroButton(
-                            label = "Guida TV",
-                            primary = false,
-                            onClick = onOpenGuide,
-                        )
-                        DeckHeroButton(
-                            label = "Registrazioni",
-                            primary = false,
-                            onClick = onOpenRecordings,
-                        )
+                        if (hero != null) {
+                            Text(
+                                text = hero.subtitle,
+                                color = DeckTextDim,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            DeckHeroButton(
+                                label = "Guarda",
+                                primary = true,
+                                onClick = {
+                                    if (hero != null) {
+                                        if (hero.isVodContent) vm.openVodItem(hero, vodItems)
+                                        else vm.startPlayback(hero, zapQueue)
+                                    } else {
+                                        onOpenChannels()
+                                    }
+                                },
+                            )
+                            DeckHeroButton(
+                                label = "Guida TV",
+                                primary = false,
+                                onClick = onOpenGuide,
+                            )
+                            DeckHeroButton(
+                                label = "Registrazioni",
+                                primary = false,
+                                onClick = onOpenRecordings,
+                            )
+                        }
                     }
                 }
             }
         }
 
-        // Continue Watching 16:9 Row
+        // Continue Watching Row (Portrait poster inset + progress bar)
         if (vodContinue.isNotEmpty()) {
             item(key = "continue") {
                 DeckSectionHeader(
                     title = "Continua a guardare",
                     subtitle = "${vodContinue.size} in corso",
                 )
-                Spacer(Modifier.height(10.dp))
                 LazyRow(
-                    contentPadding = PaddingValues(horizontal = 28.dp),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     items(vodContinue, key = { "cont_${it.id}" }) { ch ->
-                        DeckWideCard(
+                        DeckContinueCard(
                             channel = ch,
-                            resolvedLogo = ch.logo?.let { vm.resolveServerMediaUrl(it) },
-                            subtitle = if (ch.durationMs > 0 && ch.positionMs > 0) {
-                                val rem = ((ch.durationMs - ch.positionMs) / 60_000L).coerceAtLeast(1L)
-                                "$rem min rimanenti"
-                            } else {
-                                ch.subtitle
-                            },
-                            progress = if (ch.durationMs > 0) (ch.positionMs.toFloat() / ch.durationMs.toFloat()).coerceIn(0.05f, 1f) else 0f,
                             onClick = { vm.openVodItem(ch, vodContinue) },
                         )
                     }
@@ -623,12 +648,11 @@ private fun DeckHomeScreen(
             item(key = "epg_now") {
                 DeckSectionHeader(
                     title = "In onda adesso · Guida TV",
-                    subtitle = "${epgNowChannels.size} canali con programmazione EPG",
+                    subtitle = "${epgNowChannels.size} canali con EPG",
                 )
-                Spacer(Modifier.height(10.dp))
                 LazyRow(
-                    contentPadding = PaddingValues(horizontal = 28.dp),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     items(epgNowChannels, key = { "epg_home_${it.id}" }) { ch ->
                         val nowProg = ch.now
@@ -649,24 +673,21 @@ private fun DeckHomeScreen(
             }
         }
 
-        // Quick Live Channels Row
+        // Quick Live Channels Row (uncropped logos)
         if (zapQueue.isNotEmpty()) {
             item(key = "live_row") {
                 DeckSectionHeader(
                     title = "Canali Live",
                     subtitle = "${zapQueue.size} disponibili",
                 )
-                Spacer(Modifier.height(10.dp))
                 LazyRow(
-                    contentPadding = PaddingValues(horizontal = 28.dp),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     items(zapQueue.take(20), key = { "live_home_${it.id}" }) { ch ->
-                        DeckWideCard(
+                        DeckLiveChannelCard(
                             channel = ch,
-                            resolvedLogo = ch.logo?.let { vm.resolveServerMediaUrl(it) },
                             subtitle = ch.now?.title ?: ch.subtitle,
-                            progress = 0f,
                             onClick = { vm.startPlayback(ch, zapQueue) },
                         )
                     }
@@ -699,31 +720,31 @@ private fun DeckChannelsSplitScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 22.dp, vertical = 16.dp),
+            .padding(horizontal = 18.dp, vertical = 12.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(
                 text = "Canali",
                 color = Color.White,
-                fontSize = 26.sp,
+                fontSize = 20.sp,
                 fontWeight = FontWeight.Bold,
             )
             if (!tvCountry.isNullOrBlank()) {
-                CountryFlagIcon(countryCode = tvCountry, width = 22.dp, height = 15.dp)
+                CountryFlagIcon(countryCode = tvCountry, width = 18.dp, height = 12.dp)
                 Text(
                     text = tvCountry.uppercase(Locale.ROOT),
                     color = DeckAccent,
-                    fontSize = 13.sp,
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
             }
         }
 
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(8.dp))
 
         if (loading && channels.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -734,14 +755,14 @@ private fun DeckChannelsSplitScreen(
 
         Row(
             modifier = Modifier.fillMaxSize(),
-            horizontalArrangement = Arrangement.spacedBy(18.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            // Left Channel List (Screenshot #7)
             LazyColumn(
                 modifier = Modifier
                     .weight(0.56f)
                     .fillMaxHeight(),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 itemsIndexed(channels, key = { _, ch -> ch.id }) { idx, ch ->
                     val isFav = ch.favorite || favorites.any { it.id == ch.id }
@@ -755,7 +776,7 @@ private fun DeckChannelsSplitScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
+                            .clip(RoundedCornerShape(10.dp))
                             .background(
                                 when {
                                     focused -> DeckCardElevated
@@ -770,54 +791,63 @@ private fun DeckChannelsSplitScreen(
                                     isSelected -> DeckAccent.copy(alpha = 0.5f)
                                     else -> DeckStroke.copy(alpha = 0.55f)
                                 },
-                                shape = RoundedCornerShape(12.dp),
+                                shape = RoundedCornerShape(10.dp),
                             )
                             .onFocusChanged { if (it.isFocused) selectedChannel = ch }
                             .clickable(interactionSource = interaction, indication = null) {
                                 vm.startPlayback(ch, channels)
                             }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Text(
                             text = "${ch.number ?: (idx + 1)}",
                             color = DeckTextDim,
-                            fontSize = 13.sp,
-                            modifier = Modifier.width(34.dp),
+                            fontSize = 11.sp,
+                            modifier = Modifier.width(28.dp),
                         )
-                        ChannelLogo(
-                            channel = ch,
-                            modifier = Modifier.size(38.dp),
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(DeckLogoBoxBg)
+                                .padding(4.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            ChannelLogo(
+                                channel = ch,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
                         Column(
                             modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
                                 Text(
                                     text = ch.name,
                                     color = Color.White,
-                                    fontSize = 15.sp,
+                                    fontSize = 13.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f, fill = false),
                                 )
                                 if (!ch.country.isNullOrBlank()) {
-                                    CountryFlagIcon(countryCode = ch.country, width = 16.dp, height = 11.dp)
+                                    CountryFlagIcon(countryCode = ch.country, width = 14.dp, height = 10.dp)
                                 }
                                 if (ch.quality.isNotBlank()) {
                                     Text(
                                         text = ch.quality,
                                         color = DeckTextDim,
-                                        fontSize = 10.sp,
+                                        fontSize = 9.sp,
                                         modifier = Modifier
                                             .border(1.dp, DeckStroke, RoundedCornerShape(4.dp))
-                                            .padding(horizontal = 4.dp, vertical = 1.dp),
+                                            .padding(horizontal = 3.dp, vertical = 1.dp),
                                     )
                                 }
                                 if (isFav) {
@@ -825,7 +855,7 @@ private fun DeckChannelsSplitScreen(
                                         imageVector = Icons.Filled.Favorite,
                                         contentDescription = "Preferito",
                                         tint = Color(0xFFFF5A6E),
-                                        modifier = Modifier.size(14.dp),
+                                        modifier = Modifier.size(12.dp),
                                     )
                                 }
                             }
@@ -837,7 +867,7 @@ private fun DeckChannelsSplitScreen(
                                 Text(
                                     text = "$localStr  ${nowProg.title}",
                                     color = DeckAccent,
-                                    fontSize = 12.sp,
+                                    fontSize = 11.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -845,7 +875,7 @@ private fun DeckChannelsSplitScreen(
                                 Text(
                                     text = ch.subtitle,
                                     color = DeckTextDim,
-                                    fontSize = 12.sp,
+                                    fontSize = 11.sp,
                                     maxLines = 1,
                                 )
                             }
@@ -854,7 +884,7 @@ private fun DeckChannelsSplitScreen(
                                 Text(
                                     text = "Successivo · ${nextProg.title}",
                                     color = DeckTextDim,
-                                    fontSize = 11.sp,
+                                    fontSize = 10.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -864,22 +894,22 @@ private fun DeckChannelsSplitScreen(
                 }
             }
 
-            // Right Live Preview + Upcoming Dual-Timezone Schedule (Screenshot #7)
+            // Right Live Preview + Upcoming Schedule
             val focusedCh = selectedChannel
             val focusedEpg = focusedCh?.let { epgMap[it.id] }
             Column(
                 modifier = Modifier
                     .weight(0.44f)
                     .fillMaxHeight(),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(210.dp)
-                        .clip(RoundedCornerShape(16.dp))
+                        .height(168.dp)
+                        .clip(RoundedCornerShape(12.dp))
                         .background(Color(0xFF0A0F14))
-                        .border(1.dp, DeckStroke, RoundedCornerShape(16.dp)),
+                        .border(1.dp, DeckStroke, RoundedCornerShape(12.dp)),
                 ) {
                     if (focusedCh != null && focusedCh.streamUrl.isNotBlank()) {
                         ChannelLivePreviewBox(
@@ -898,18 +928,17 @@ private fun DeckChannelsSplitScreen(
                         Text(
                             text = focusedCh.name,
                             color = Color.White,
-                            fontSize = 15.sp,
+                            fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier
                                 .align(Alignment.BottomStart)
-                                .padding(14.dp),
+                                .padding(10.dp),
                         )
                     }
                 }
 
-                // Action Row: Play & Favorite
                 if (focusedCh != null) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         DeckHeroButton(
                             label = "Guarda ora",
                             primary = true,
@@ -923,22 +952,21 @@ private fun DeckChannelsSplitScreen(
                     }
                 }
 
-                // Upcoming Schedule List with BOTH Local & Origin Timezones
                 Column(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
+                        .clip(RoundedCornerShape(12.dp))
                         .background(DeckCardBg)
-                        .border(1.dp, DeckStroke, RoundedCornerShape(16.dp))
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                        .border(1.dp, DeckStroke, RoundedCornerShape(12.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     val tzLabel = focusedEpg?.originTimezone?.substringAfterLast('/')
                     Text(
                         text = if (tzLabel != null) "Programmazione (Ora TV / $tzLabel)" else "Programmazione canale",
                         color = DeckAccent,
-                        fontSize = 12.sp,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                     )
                     val schedule = focusedEpg?.programs.orEmpty()
@@ -946,12 +974,12 @@ private fun DeckChannelsSplitScreen(
                         Text(
                             text = "Nessuna guida EPG associata a questo canale. Puoi scegliere i paesi EPG nella sezione Guida TV.",
                             color = DeckTextDim,
-                            fontSize = 13.sp,
+                            fontSize = 11.sp,
                         )
                     } else {
                         LazyColumn(
                             modifier = Modifier.fillMaxSize(),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
                             items(schedule.take(10), key = { "${it.start}_${it.title}" }) { prog ->
                                 val (localStr, originStr) = formatDualProgramTimes(
@@ -963,14 +991,14 @@ private fun DeckChannelsSplitScreen(
                                 Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(8.dp))
+                                        .clip(RoundedCornerShape(7.dp))
                                         .background(Color(0xFF101820))
-                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                        .padding(horizontal = 8.dp, vertical = 5.dp),
                                 ) {
                                     Text(
                                         text = prog.title,
                                         color = Color.White,
-                                        fontSize = 13.sp,
+                                        fontSize = 12.sp,
                                         fontWeight = FontWeight.Medium,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
@@ -978,7 +1006,7 @@ private fun DeckChannelsSplitScreen(
                                     Text(
                                         text = if (originStr != null) "TV: $localStr  •  Origine: $originStr" else localStr,
                                         color = DeckTextDim,
-                                        fontSize = 11.sp,
+                                        fontSize = 10.sp,
                                     )
                                 }
                             }
@@ -1001,21 +1029,30 @@ private fun DeckVodCatalogScreen(
     onOpenItem: (Channel) -> Unit,
     onLoadMore: () -> Unit,
 ) {
+    val dedupItems = remember(items) {
+        val seen = HashSet<String>(items.size)
+        items.filter { ch ->
+            val key = "${ch.contentType}|${vodDisplayTitle(ch).lowercase(Locale.ROOT)}"
+            seen.add(key)
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 24.dp, vertical = 16.dp),
+            .padding(horizontal = 20.dp, vertical = 12.dp),
     ) {
         Text(
             text = title,
             color = Color.White,
-            fontSize = 26.sp,
+            fontSize = 20.sp,
             fontWeight = FontWeight.Bold,
         )
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(6.dp))
 
         if (genres.isNotEmpty()) {
             LazyRow(
+                contentPadding = PaddingValues(vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 item(key = "all_genres") {
@@ -1033,62 +1070,26 @@ private fun DeckVodCatalogScreen(
                     )
                 }
             }
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(6.dp))
         }
 
-        if (loading && items.isEmpty()) {
+        if (loading && dedupItems.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = DeckAccent)
             }
         } else {
             LazyVerticalGrid(
-                columns = GridCells.Adaptive(minSize = 160.dp),
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                columns = GridCells.Adaptive(minSize = 118.dp),
+                contentPadding = PaddingValues(top = 8.dp, bottom = 14.dp, start = 4.dp, end = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
-                items(items, key = { it.id }) { item ->
-                    val interaction = remember { MutableInteractionSource() }
-                    val focused by interaction.collectIsFocusedAsState()
-                    val scale = if (focused) 1.03f else 1f
-                    Column(
-                        modifier = Modifier
-                            .graphicsLayer { scaleX = scale; scaleY = scale }
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(DeckCardBg)
-                            .border(
-                                width = if (focused) 2.dp else 1.dp,
-                                color = if (focused) DeckAccent else DeckStroke.copy(alpha = 0.6f),
-                                shape = RoundedCornerShape(12.dp),
-                            )
-                            .clickable(interactionSource = interaction, indication = null) {
-                                onOpenItem(item)
-                            }
-                            .padding(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(190.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(Color(0xFF0A1015)),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            ChannelLogo(
-                                channel = item,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        }
-                        Text(
-                            text = item.name,
-                            color = Color.White,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                items(dedupItems, key = { it.id }) { item ->
+                    DeckVodPosterCard(
+                        channel = item,
+                        onClick = { onOpenItem(item) },
+                    )
                 }
                 item(key = "load_more") {
                     DeckGenreChip(
@@ -1112,13 +1113,13 @@ private fun DeckSearchScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 24.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+            .padding(horizontal = 20.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text(
             text = "Cerca in CasaTV",
             color = Color.White,
-            fontSize = 26.sp,
+            fontSize = 20.sp,
             fontWeight = FontWeight.Bold,
         )
         TvUniversalSearchBar(
@@ -1134,7 +1135,8 @@ private fun DeckSearchScreen(
             }
         } else {
             LazyVerticalGrid(
-                columns = GridCells.Adaptive(minSize = 210.dp),
+                columns = GridCells.Adaptive(minSize = 160.dp),
+                contentPadding = PaddingValues(top = 8.dp, bottom = 14.dp, start = 4.dp, end = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.fillMaxSize(),
@@ -1147,16 +1149,18 @@ private fun DeckSearchScreen(
                 }) { res ->
                     if (res is GlobalSearchResult.ChannelResult) {
                         val ch = res.channel
-                        DeckWideCard(
-                            channel = ch,
-                            resolvedLogo = ch.logo?.let { vm.resolveServerMediaUrl(it) },
-                            subtitle = ch.subtitle,
-                            progress = 0f,
-                            onClick = {
-                                if (ch.isVodContent) vm.openVodItem(ch, emptyList())
-                                else vm.startPlayback(ch, listOf(ch))
-                            },
-                        )
+                        if (ch.isVodContent) {
+                            DeckVodPosterCard(
+                                channel = ch,
+                                onClick = { vm.openVodItem(ch, emptyList()) },
+                            )
+                        } else {
+                            DeckLiveChannelCard(
+                                channel = ch,
+                                subtitle = ch.subtitle,
+                                onClick = { vm.startPlayback(ch, listOf(ch)) },
+                            )
+                        }
                     }
                 }
             }
@@ -1168,45 +1172,80 @@ private fun DeckSearchScreen(
 private fun DeckFavoritesScreen(
     vm: MainViewModel,
     favorites: List<Channel>,
+    favoritesFilter: String,
 ) {
+    val liveCount = remember(favorites) { favorites.count { !it.isVodContent } }
+    val movieCount = remember(favorites) { favorites.count { it.contentType == "movie" || (it.isVodContent && it.contentType != "series") } }
+    val seriesCount = remember(favorites) { favorites.count { it.contentType == "series" } }
+
+    val filtered = remember(favorites, favoritesFilter) {
+        when (favoritesFilter) {
+            "series" -> favorites.filter { it.contentType == "series" }
+            "movie" -> favorites.filter { it.contentType == "movie" || (it.isVodContent && it.contentType != "series") }
+            else -> favorites.filter { !it.isVodContent }
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 24.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+            .padding(horizontal = 20.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text(
-            text = "Preferiti (${favorites.size})",
+            text = "Preferiti (${filtered.size})",
             color = Color.White,
-            fontSize = 26.sp,
+            fontSize = 20.sp,
             fontWeight = FontWeight.Bold,
         )
-        if (favorites.isEmpty()) {
+
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            DeckGenreChip(
+                label = "Canali TV ($liveCount)",
+                selected = favoritesFilter == "live",
+                onClick = { vm.setFavoritesFilter("live") },
+            )
+            DeckGenreChip(
+                label = "Film ($movieCount)",
+                selected = favoritesFilter == "movie",
+                onClick = { vm.setFavoritesFilter("movie") },
+            )
+            DeckGenreChip(
+                label = "Serie TV ($seriesCount)",
+                selected = favoritesFilter == "series",
+                onClick = { vm.setFavoritesFilter("series") },
+            )
+        }
+
+        if (filtered.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(
-                    text = "Nessun preferito salvato per questo profilo.",
+                    text = "Nessun preferito in questa categoria per questo profilo.",
                     color = DeckTextDim,
-                    fontSize = 15.sp,
+                    fontSize = 13.sp,
                 )
             }
         } else {
             LazyVerticalGrid(
-                columns = GridCells.Adaptive(minSize = 220.dp),
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                columns = GridCells.Adaptive(minSize = if (favoritesFilter == "live") 168.dp else 118.dp),
+                contentPadding = PaddingValues(top = 8.dp, bottom = 14.dp, start = 4.dp, end = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
-                items(favorites, key = { "fav_${it.id}" }) { ch ->
-                    DeckWideCard(
-                        channel = ch,
-                        resolvedLogo = ch.logo?.let { vm.resolveServerMediaUrl(it) },
-                        subtitle = ch.subtitle,
-                        progress = 0f,
-                        onClick = {
-                            if (ch.isVodContent) vm.openVodItem(ch, favorites)
-                            else vm.startPlayback(ch, favorites)
-                        },
-                    )
+                items(filtered, key = { "fav_${it.id}" }) { ch ->
+                    if (ch.isVodContent) {
+                        DeckVodPosterCard(
+                            channel = ch,
+                            onClick = { vm.openVodItem(ch, filtered) },
+                        )
+                    } else {
+                        DeckLiveChannelCard(
+                            channel = ch,
+                            subtitle = ch.subtitle,
+                            onClick = { vm.startPlayback(ch, filtered) },
+                        )
+                    }
                 }
             }
         }
@@ -1221,20 +1260,20 @@ private fun DeckSectionHeader(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 28.dp),
+            .padding(horizontal = 20.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.Bottom,
     ) {
         Text(
             text = title,
             color = Color.White,
-            fontSize = 19.sp,
+            fontSize = 15.sp,
             fontWeight = FontWeight.Bold,
         )
         Text(
             text = subtitle,
             color = DeckTextDim,
-            fontSize = 12.sp,
+            fontSize = 11.sp,
         )
     }
 }
@@ -1247,7 +1286,7 @@ private fun DeckHeroButton(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    val scale = if (focused) 1.04f else 1f
+    val scale = if (focused) 1.02f else 1f
     Box(
         modifier = Modifier
             .graphicsLayer { scaleX = scale; scaleY = scale }
@@ -1265,75 +1304,160 @@ private fun DeckHeroButton(
                 shape = RoundedCornerShape(999.dp),
             )
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            .padding(horizontal = 20.dp, vertical = 10.dp),
+            .padding(horizontal = 14.dp, vertical = 7.dp),
     ) {
         Text(
             text = label,
             color = if (primary) Color(0xFF041016) else Color.White,
-            fontSize = 14.sp,
+            fontSize = 12.sp,
             fontWeight = FontWeight.Bold,
         )
     }
 }
 
+/** Uncropped padded channel logo card for Live TV sections. */
 @Composable
-private fun DeckWideCard(
+private fun DeckLiveChannelCard(
     channel: Channel,
-    resolvedLogo: String?,
     subtitle: String,
-    progress: Float,
     onClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    val scale = if (focused) 1.03f else 1f
+    val scale = if (focused) 1.015f else 1f
     Column(
         modifier = Modifier
-            .width(226.dp)
+            .width(176.dp)
             .graphicsLayer { scaleX = scale; scaleY = scale }
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(12.dp))
             .background(if (focused) DeckCardElevated else DeckCardBg)
             .border(
                 width = if (focused) 2.dp else 1.dp,
                 color = if (focused) DeckAccent else DeckStroke.copy(alpha = 0.6f),
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(12.dp),
             )
             .clickable(interactionSource = interaction, indication = null, onClick = onClick),
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(122.dp)
-                .background(Color(0xFF0A1015)),
+                .height(90.dp)
+                .background(DeckLogoBoxBg)
+                .padding(10.dp),
             contentAlignment = Alignment.Center,
         ) {
-            if (!resolvedLogo.isNullOrBlank()) {
-                AsyncImage(
-                    model = ImageRequest.Builder(LocalContext.current).data(resolvedLogo).build(),
-                    contentDescription = channel.name,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            } else {
-                ChannelLogo(channel = channel, modifier = Modifier.size(64.dp))
-            }
+            ChannelLogo(channel = channel, modifier = Modifier.fillMaxSize())
             if (!channel.country.isNullOrBlank()) {
                 CountryFlagIcon(
                     countryCode = channel.country,
-                    width = 18.dp,
-                    height = 12.dp,
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(8.dp),
+                    width = 16.dp,
+                    height = 11.dp,
+                    modifier = Modifier.align(Alignment.TopEnd),
+                )
+            }
+        }
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = channel.name,
+                color = Color.White,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = subtitle,
+                color = DeckTextDim,
+                fontSize = 10.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/** Compact Continue-Watching card using portrait poster inset on left + progress bar. */
+@Composable
+private fun DeckContinueCard(
+    channel: Channel,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val scale = if (focused) 1.015f else 1f
+    val progress = if (channel.durationMs > 0) {
+        (channel.positionMs.toFloat() / channel.durationMs.toFloat()).coerceIn(0.05f, 1f)
+    } else 0f
+    val remText = if (channel.durationMs > 0 && channel.positionMs > 0) {
+        val rem = ((channel.durationMs - channel.positionMs) / 60_000L).coerceAtLeast(1L)
+        "$rem min rimanenti"
+    } else {
+        channel.subtitle
+    }
+
+    Row(
+        modifier = Modifier
+            .width(224.dp)
+            .height(92.dp)
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (focused) DeckCardElevated else DeckCardBg)
+            .border(
+                width = if (focused) 2.dp else 1.dp,
+                color = if (focused) DeckAccent else DeckStroke.copy(alpha = 0.6f),
+                shape = RoundedCornerShape(12.dp),
+            )
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .width(54.dp)
+                .fillMaxHeight()
+                .clip(RoundedCornerShape(7.dp))
+                .background(DeckLogoBoxBg),
+            contentAlignment = Alignment.Center,
+        ) {
+            ChannelLogo(
+                channel = channel,
+                displayTitle = vodDisplayTitle(channel),
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight(),
+            verticalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = vodDisplayTitle(channel),
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = remText,
+                    color = DeckTextDim,
+                    fontSize = 10.sp,
+                    maxLines = 1,
                 )
             }
             if (progress > 0f) {
                 Box(
                     modifier = Modifier
-                        .align(Alignment.BottomStart)
                         .fillMaxWidth()
                         .height(3.dp)
-                        .background(Color.White.copy(alpha = 0.2f)),
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color.White.copy(alpha = 0.16f)),
                 ) {
                     Box(
                         modifier = Modifier
@@ -1344,26 +1468,67 @@ private fun DeckWideCard(
                 }
             }
         }
-        Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+    }
+}
+
+/** Portrait 2:3 poster card tailored to movie & series cover artwork (no cropping). */
+@Composable
+private fun DeckVodPosterCard(
+    channel: Channel,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val scale = if (focused) 1.015f else 1f
+    val title = vodDisplayTitle(channel)
+
+    Column(
+        modifier = Modifier
+            .width(118.dp)
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (focused) DeckCardElevated else DeckCardBg)
+            .border(
+                width = if (focused) 2.dp else 1.dp,
+                color = if (focused) DeckAccent else DeckStroke.copy(alpha = 0.6f),
+                shape = RoundedCornerShape(10.dp),
+            )
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(166.dp)
+                .clip(RoundedCornerShape(7.dp))
+                .background(Color(0xFF0A1015)),
+            contentAlignment = Alignment.Center,
         ) {
-            Text(
-                text = channel.name,
-                color = Color.White,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            ChannelLogo(
+                channel = channel,
+                displayTitle = title,
+                modifier = Modifier.fillMaxSize(),
             )
-            Text(
-                text = subtitle,
-                color = DeckTextDim,
-                fontSize = 11.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            if (!channel.country.isNullOrBlank()) {
+                CountryFlagIcon(
+                    countryCode = channel.country,
+                    width = 16.dp,
+                    height = 11.dp,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(4.dp),
+                )
+            }
         }
+        Text(
+            text = title,
+            color = Color.White,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -1376,51 +1541,60 @@ private fun DeckEpgHighlightCard(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    val scale = if (focused) 1.03f else 1f
+    val scale = if (focused) 1.015f else 1f
     val logoChannel = remember(channel.id, channel.logo) { channel.toChannel() }
     Column(
         modifier = Modifier
-            .width(248.dp)
+            .width(214.dp)
             .graphicsLayer { scaleX = scale; scaleY = scale }
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(12.dp))
             .background(if (focused) DeckCardElevated else DeckCardBg)
             .border(
                 width = if (focused) 2.dp else 1.dp,
                 color = if (focused) DeckAccent else DeckStroke.copy(alpha = 0.65f),
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(12.dp),
             )
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            ChannelLogo(channel = logoChannel, modifier = Modifier.size(34.dp))
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(DeckLogoBoxBg)
+                    .padding(3.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                ChannelLogo(channel = logoChannel, modifier = Modifier.fillMaxSize())
+            }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = channel.name,
                     color = DeckTextDim,
-                    fontSize = 11.sp,
+                    fontSize = 10.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     text = title,
                     color = Color.White,
-                    fontSize = 14.sp,
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            CountryFlagIcon(countryCode = channel.country, width = 16.dp, height = 11.dp)
+            CountryFlagIcon(countryCode = channel.country, width = 15.dp, height = 10.dp)
         }
         Text(
             text = timeLabel,
             color = DeckAccent,
-            fontSize = 11.sp,
+            fontSize = 10.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -1452,12 +1626,12 @@ private fun DeckGenreChip(
                 shape = RoundedCornerShape(999.dp),
             )
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 7.dp),
+            .padding(horizontal = 12.dp, vertical = 5.dp),
     ) {
         Text(
             text = label,
             color = if (selected) Color(0xFF041016) else Color.White,
-            fontSize = 12.sp,
+            fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold,
         )
     }

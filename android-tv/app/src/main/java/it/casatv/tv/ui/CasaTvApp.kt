@@ -45,6 +45,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
@@ -129,7 +130,7 @@ fun CasaTvApp(vm: MainViewModel) {
         Box(
             Modifier
                 .fillMaxSize()
-                .background(CasaBackground),
+                .background(if (BuildConfig.IS_PREVIEW_DECK) Color(0xFF0C1217) else CasaBackground),
         ) {
             Box(
                 modifier = Modifier
@@ -149,7 +150,9 @@ fun CasaTvApp(vm: MainViewModel) {
                         }
                     },
             ) {
-                BackgroundGlow()
+                if (!BuildConfig.IS_PREVIEW_DECK) {
+                    BackgroundGlow()
+                }
                 if (!showStartupIntro || underlyingMounted) {
                     if (profileGate) {
                         ProfileGateScreen(vm, introActive = showStartupIntro)
@@ -190,12 +193,12 @@ fun CasaTvApp(vm: MainViewModel) {
                             onBack = { inSettings = false },
                         )
                     } else {
-                        Box(
-                            Modifier
-                                .fillMaxSize()
-                                .padding(top = 10.dp, bottom = 10.dp),
-                        ) {
-                            if (BuildConfig.IS_PREVIEW_DECK) {
+                        if (BuildConfig.IS_PREVIEW_DECK) {
+                            Box(
+                                Modifier
+                                    .fillMaxSize()
+                                    .background(Color(0xFF0C1217)),
+                            ) {
                                 DeckPreviewShellScreen(
                                     vm = vm,
                                     onOpenSettings = { inSettings = true },
@@ -203,7 +206,13 @@ fun CasaTvApp(vm: MainViewModel) {
                                     onOpenHistory = { inHistory = true },
                                     onOpenUpdate = { vm.checkForUpdates(silent = false) },
                                 )
-                            } else {
+                            }
+                        } else {
+                            Box(
+                                Modifier
+                                    .fillMaxSize()
+                                    .padding(top = 10.dp, bottom = 10.dp),
+                            ) {
                                 TvModeScreen(
                                     vm = vm,
                                     onOpenSettings = { inSettings = true },

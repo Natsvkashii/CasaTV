@@ -1146,6 +1146,7 @@ class UnifiedBookStore private constructor(context: Context) {
         favoriteOnlyProfileId: String? = null,
         contentType: String? = null,
         sortByName: Boolean = false,
+        dedupVod: Boolean = false,
         limit: Int = 100,
         offset: Int = 0,
     ): Pair<List<IptvChannel>, Int> {
@@ -1240,6 +1241,39 @@ class UnifiedBookStore private constructor(context: Context) {
             )
             val sliced = ranked.drop(offset).take(limit + 1)
             rows.addAll(sliced)
+        } else if (dedupVod) {
+            val needDistinct = offset + limit + 1
+            val seenKeys = HashSet<String>(needDistinct * 2)
+            val distinctRows = ArrayList<EntityRow>(minOf(needDistinct, limit + offset + 32))
+            var rawOffset = 0
+            val batchSize = 1500
+            val maxScan = 18000
+            while (distinctRows.size < needDistinct && rawOffset < maxScan) {
+                val queryArgs = (args + batchSize.toString() + rawOffset.toString()).toTypedArray()
+                val sql = "SELECT e.id, e.canonical_id, e.content_type, e.name, e.country, e.language, e.category, e.logo, e.tvg_id, e.quality, e.number, e.source_count, e.added_at FROM entities e WHERE $nonMatchWhere $orderSql LIMIT ? OFFSET ?"
+                var fetched = 0
+                db.rawQuery(sql, queryArgs).use { c ->
+                    while (c.moveToNext()) {
+                        fetched++
+                        val r = readEntityRow(c)
+                        if (languageCodes.isNotEmpty() && M3uParser.normalizeLanguage(r.language) !in languageCodes) {
+                            continue
+                        }
+                        val key = canonicalVodListKey(r)
+                        if (seenKeys.add(key)) {
+                            distinctRows.add(r)
+                            if (distinctRows.size >= needDistinct) break
+                        }
+                    }
+                }
+                if (fetched < batchSize) break
+                rawOffset += batchSize
+            }
+            val pageSlice = distinctRows.drop(offset).take(limit + 1)
+            val hasMore = pageSlice.size > limit
+            val pageRows = pageSlice.take(limit)
+            val total = if (hasMore) offset + pageRows.size + 1 else offset + pageRows.size
+            return resolvePrimaryUrlsBatch(db, pageRows) to total
         } else {
             val queryArgs = (args + (limit + 1).toString() + offset.toString()).toTypedArray()
             val sql = "SELECT e.id, e.canonical_id, e.content_type, e.name, e.country, e.language, e.category, e.logo, e.tvg_id, e.quality, e.number, e.source_count, e.added_at FROM entities e WHERE $nonMatchWhere $orderSql LIMIT ? OFFSET ?"
@@ -1919,6 +1953,20 @@ class UnifiedBookStore private constructor(context: Context) {
         private const val EXT_MARKER = "\u0001"
         private val STREAM_TAIL_ID_RE = Regex("""^(\d+)(\.[A-Za-z0-9]+)?(?:\?(.*))?$""", RegexOption.IGNORE_CASE)
         private val TOKEN_RE = Regex("[\\p{L}\\p{N}]+")
+        private val VOD_QUALITY_RE = Regex("""\s*(?:\[[^\]]*\]|\([^\)]*\)|\b(?:4K|UHD|FHD|HD|SD|HEVC|H\.?265|SUB\s*ITA|MULTI)\b)\s*""", RegexOption.IGNORE_CASE)
+
+        private fun canonicalVodListKey(row: EntityRow): String {
+            val base = if (row.contentType == "series") {
+                M3uParser.extractSeriesBaseTitle(row.name)?.takeIf { it.isNotBlank() } ?: row.name
+            } else {
+                row.name
+            }
+            val norm = base.lowercase(Locale.ROOT)
+                .replace(VOD_QUALITY_RE, " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            return "${row.contentType}|${norm.ifEmpty { row.id }}"
+        }
 
         @Volatile
         private var instance: UnifiedBookStore? = null

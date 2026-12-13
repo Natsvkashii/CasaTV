@@ -142,31 +142,31 @@ fun TvGuideScreen(
         modifier = modifier
             .fillMaxSize()
             .background(DeckBg)
-            .padding(horizontal = 18.dp, vertical = 14.dp),
-        horizontalArrangement = Arrangement.spacedBy(16.dp),
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         // Left Filter Rail: strict selected-countries control + country filter pills
         Column(
             modifier = Modifier
-                .width(228.dp)
+                .width(182.dp)
                 .fillMaxHeight()
-                .clip(RoundedCornerShape(16.dp))
+                .clip(RoundedCornerShape(12.dp))
                 .background(DeckSurface)
-                .border(1.dp, DeckBorder, RoundedCornerShape(16.dp))
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+                .border(1.dp, DeckBorder, RoundedCornerShape(12.dp))
+                .padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Text(
                 text = "GUIDA TV",
                 color = DeckCyan,
-                fontSize = 11.sp,
+                fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
-                letterSpacing = 1.1.sp,
+                letterSpacing = 1.0.sp,
             )
             Text(
                 text = "Solo paesi selezionati",
                 color = Color.White,
-                fontSize = 15.sp,
+                fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
             )
 
@@ -245,24 +245,24 @@ fun TvGuideScreen(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxHeight(),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // Top Spotlight Split (Screenshot #6)
+            // Top Spotlight Split (scaled for 960x540dp)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(166.dp),
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    .height(120.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 // Live Video Preview Card
                 val previewCh = focusedChannel
                 Box(
                     modifier = Modifier
-                        .width(276.dp)
+                        .width(210.dp)
                         .fillMaxHeight()
-                        .clip(RoundedCornerShape(16.dp))
+                        .clip(RoundedCornerShape(12.dp))
                         .background(Color(0xFF0A0F14))
-                        .border(1.dp, DeckBorder, RoundedCornerShape(16.dp)),
+                        .border(1.dp, DeckBorder, RoundedCornerShape(12.dp)),
                 ) {
                     if (previewCh != null && previewCh.url.isNotBlank()) {
                         ChannelLivePreviewBox(
@@ -307,23 +307,24 @@ fun TvGuideScreen(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
-                        .clip(RoundedCornerShape(16.dp))
+                        .clip(RoundedCornerShape(12.dp))
                         .background(DeckSurface)
-                        .border(1.dp, DeckBorder, RoundedCornerShape(16.dp))
-                        .padding(horizontal = 18.dp, vertical = 14.dp),
+                        .border(1.dp, DeckBorder, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.SpaceBetween,
                 ) {
                     val ch = focusedChannel
                     val prog = focusedProgram ?: ch?.now ?: ch?.programs?.firstOrNull()
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
                             text = prog?.title?.ifBlank { "Nessuna programmazione disponibile" }
                                 ?: ch?.name ?: "Guida TV",
                             color = Color.White,
-                            fontSize = 21.sp,
+                            fontSize = 15.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(end = 132.dp),
                         )
                         if (ch != null && prog != null) {
                             val (localRange, originStr) = formatDualProgramTimes(
@@ -334,18 +335,18 @@ fun TvGuideScreen(
                             )
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 Box(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(6.dp))
                                         .background(DeckCyan.copy(alpha = 0.16f))
-                                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                                        .padding(horizontal = 7.dp, vertical = 2.dp),
                                 ) {
                                     Text(
                                         text = "Ora TV: $localRange",
                                         color = DeckCyan,
-                                        fontSize = 12.sp,
+                                        fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold,
                                     )
                                 }
@@ -354,23 +355,15 @@ fun TvGuideScreen(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(6.dp))
                                             .background(Color.White.copy(alpha = 0.08f))
-                                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                                            .padding(horizontal = 7.dp, vertical = 2.dp),
                                     ) {
                                         Text(
                                             text = "Origine: $originStr",
                                             color = Color.White,
-                                            fontSize = 12.sp,
+                                            fontSize = 11.sp,
                                             fontWeight = FontWeight.Medium,
                                         )
                                     }
-                                }
-                                if (prog.category.isNotBlank()) {
-                                    Text(
-                                        text = prog.category,
-                                        color = DeckMuted,
-                                        fontSize = 12.sp,
-                                        maxLines = 1,
-                                    )
                                 }
                             }
                         } else if (ch != null) {
@@ -473,9 +466,9 @@ private fun EpgTimelineGrid(
     val nowSec = guide?.serverNow?.takeIf { it > 0L } ?: (System.currentTimeMillis() / 1000L)
     val startBase = remember(nowSec) { (nowSec / 1800L) * 1800L - 1800L }
     val slotCount = 8 // 4 hours visible at 30-min intervals
-    val dpPerMinute = 4.2f
+    val dpPerMinute = 3.6f
     val slotWidthDp: Dp = (30f * dpPerMinute).dp
-    val channelColWidth = 216.dp
+    val channelColWidth = 184.dp
     val horizontalScroll = rememberScrollState()
     val localZone = ZoneId.systemDefault()
     val dayLabel = remember(nowSec) { DAY_HEADER_FMT.format(Instant.ofEpochSecond(nowSec).atZone(localZone)).uppercase(Locale.ITALIAN) }
@@ -488,9 +481,9 @@ private fun EpgTimelineGrid(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(44.dp)
+                .height(34.dp)
                 .background(Color(0xFF0E161C))
-                .padding(horizontal = 10.dp),
+                .padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
@@ -553,14 +546,14 @@ private fun EpgTimelineGrid(
         // Scrollable channel + program rows
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(vertical = 8.dp, horizontal = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            contentPadding = PaddingValues(vertical = 8.dp, horizontal = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             items(channels, key = { it.id }) { ch ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(66.dp),
+                        .height(58.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -580,15 +573,24 @@ private fun EpgTimelineGrid(
                             )
                             .onFocusChanged { if (it.isFocused) onFocusItem(ch, ch.now ?: ch.programs.firstOrNull()) }
                             .clickable(interactionSource = chInteraction, indication = null) { onPlayChannel(ch) }
-                            .padding(horizontal = 10.dp),
+                            .padding(horizontal = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         val logoChannel = remember(ch.id, ch.logo) { ch.toChannel() }
-                        ChannelLogo(
-                            channel = logoChannel,
-                            modifier = Modifier.size(38.dp),
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(Color(0xFF0E161D))
+                                .padding(3.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            ChannelLogo(
+                                channel = logoChannel,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = ch.name,
@@ -667,13 +669,13 @@ private fun EpgTimelineGrid(
                                     .clickable(interactionSource = pInteraction, indication = null) {
                                         onPlayChannel(ch)
                                     }
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
                                 verticalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 Text(
                                     text = prog.title,
                                     color = Color.White,
-                                    fontSize = 13.sp,
+                                    fontSize = 12.sp,
                                     fontWeight = if (isNow) FontWeight.Bold else FontWeight.Medium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -681,7 +683,7 @@ private fun EpgTimelineGrid(
                                 Text(
                                     text = if (originRange != null) "$localRange  •  $originRange" else localRange,
                                     color = if (isNow) DeckCyan else DeckMuted,
-                                    fontSize = 11.sp,
+                                    fontSize = 10.sp,
                                     fontWeight = if (isNow) FontWeight.SemiBold else FontWeight.Normal,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
