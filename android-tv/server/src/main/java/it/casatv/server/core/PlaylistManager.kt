@@ -204,7 +204,7 @@ class PlaylistManager(context: Context) {
     // Never discard the partial links during recovery.
     fun recoverLocalRefresh(row: PlaylistEntry, file: java.io.File) {
         if (row.status != "importing" || row.channelCount != 0 || row.url.isBlank()) return
-        if (db.getPlaylist(row.id) != row || db.catalogBusy || app.filesDir.usableSpace < 16L * 1024 * 1024 * 1024) return
+        if (db.getPlaylist(row.id) != row || db.catalogBusy || db.isCatalogFrozen() || app.filesDir.usableSpace < 16L * 1024 * 1024 * 1024) return
         ActivityLog.event("Recupero","Ripresa da file locale ${ActivityLog.ref(row.id)}")
         val result = ingestStreamingFile(file, row.id, row.name, row.url)
         if (result.channelCount > 0 && result.status != "importing") file.delete()
@@ -499,7 +499,7 @@ class PlaylistManager(context: Context) {
         }
         var updated = 0
         for (entry in enabledRemote) {
-            if (db.catalogBusy || PlaylistImportEngine.get(app).hasActiveImport() ||
+            if (db.catalogBusy || db.isCatalogFrozen() || PlaylistImportEngine.get(app).hasActiveImport() ||
                 AutonomousSourceManager.get(app).isDiskSpaceGuarded()) break
             runCatching { refreshPlaylist(entry.id) }
                 .onSuccess { if (it != null && it.channelCount > 0) updated++ }

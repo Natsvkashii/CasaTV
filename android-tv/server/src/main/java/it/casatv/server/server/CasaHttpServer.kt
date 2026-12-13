@@ -1061,6 +1061,9 @@ class CasaHttpServer(
                     },
                 )
                 Method.POST -> {
+                    if (db.isCatalogFrozen()) {
+                        return errorResponse(Response.Status.CONFLICT, "Catalogo bloccato in modalità manutenzione Mac Sync")
+                    }
                     val body = session.jsonBody()
                     val profile = db.createProfile(
                         name = body.string("name", "Profilo"),
@@ -1421,6 +1424,9 @@ class CasaHttpServer(
         }
 
         if (parts.size >= 2 && parts[1] == "deduplicate" && session.method == Method.POST) {
+            if (db.isCatalogFrozen()) {
+                return errorResponse(Response.Status.CONFLICT, "Catalogo bloccato in modalità manutenzione Mac Sync")
+            }
             session.drainBodyIfPresent()
             val res = db.deduplicatePlaylists()
             return jsonResponse(buildJsonObject {
@@ -1590,6 +1596,9 @@ class CasaHttpServer(
                     )
                 }
                 Method.POST -> {
+                    if (db.isCatalogFrozen()) {
+                        return errorResponse(Response.Status.CONFLICT, "Catalogo bloccato in modalità manutenzione Mac Sync")
+                    }
                     val body = session.jsonBody()
                     val url = body.string("url").trim()
                     val content = body.string("content")
@@ -1674,6 +1683,9 @@ class CasaHttpServer(
         if (parts.size >= 2) {
             val id = decodeSegment(parts[1])
             if (parts.size == 2 && session.method == Method.DELETE) {
+                if (db.isCatalogFrozen()) {
+                    return errorResponse(Response.Status.CONFLICT, "Catalogo bloccato in modalità manutenzione Mac Sync")
+                }
                 playlist.deletePlaylist(id)
                 mixPool.invalidate()
                 return jsonResponse(buildJsonObject { put("ok", true) })
@@ -1951,6 +1963,9 @@ class CasaHttpServer(
         }
 
         if (parts.size >= 2 && parts[1] == "deduplicate" && session.method == Method.POST) {
+            if (db.isCatalogFrozen()) {
+                return errorResponse(Response.Status.CONFLICT, "Catalogo bloccato in modalità manutenzione Mac Sync")
+            }
             session.drainBodyIfPresent()
             val snap = mgr.triggerDuplicateCleanup("manual")
             return jsonResponse(buildJsonObject {
@@ -1996,6 +2011,9 @@ class CasaHttpServer(
 
     private fun systemRoutes(session: IHTTPSession, parts: List<String>): Response {
         val sub = parts.getOrNull(1)
+        if (sub == "mac-sync") {
+            return macSyncRoutes(session, parts)
+        }
         if (sub == "activity" && session.method == Method.GET) {
             requireAdmin(session)?.let { return it }
             val rows = ActivityLog.page(session.parm("before")?.toLongOrNull() ?: 0L,
@@ -2025,6 +2043,7 @@ class CasaHttpServer(
                 buildJsonObject {
                     put("ok", true)
                     put("autoVacuum", info.autoVacuum)
+                    put("catalogFrozen", db.isCatalogFrozen())
                     put("lastWalCheckpoint", db.lastWalCheckpoint)
                     put("catalogBusy", db.catalogBusy)
                     put("directImport", db.directImport.get())
@@ -2080,6 +2099,160 @@ class CasaHttpServer(
             }
         }
         return system(session)
+    }
+
+    private fun macSyncRoutes(session: IHTTPSession, parts: List<String>): Response {
+        requireAdmin(session)?.let { return it }
+        val action = parts.getOrNull(2).orEmpty()
+        val engine = it.casatv.server.core.PlaylistImportEngine.get(context)
+
+        if (action == "status" && session.method == Method.GET) {
+            val info = db.getDatabaseStorageInfo(context)
+            val (snapId, snapAt, snapBytes) = db.getSnapshotState()
+            val (xtAccounts, xtHosts) = db.xtreamAccountStats()
+            return jsonResponse(
+                buildJsonObject {
+                    put("ok", true)
+                    put("catalogFrozen", db.isCatalogFrozen())
+                    put("catalogBusy", db.catalogBusy)
+                    put("directImport", db.directImport.get())
+                    put("hasActiveImport", engine.hasActiveImport())
+                    put("incompleteImports", db.incompleteImports())
+                    put("dbBytes", info.dbBytes)
+                    put("walBytes", info.walBytes)
+                    put("diskFreeBytes", info.diskFreeBytes)
+                    put("autoVacuum", info.autoVacuum)
+                    put("xtreamAccounts", xtAccounts)
+                    put("xtreamHosts", xtHosts)
+                    if (snapId != null) put("activeSnapshotId", snapId) else put("activeSnapshotId", JsonNull)
+                    put("activeSnapshotStartedAtMs", snapAt)
+                    put("activeSnapshotBytes", snapBytes)
+                },
+            )
+        }
+
+        if (action == "freeze" && session.method == Method.POST) {
+            val body = session.jsonBody()
+            val enable = body.bool("enabled") ?: true
+            db.setCatalogFrozen(enable)
+            return jsonResponse(
+                buildJsonObject {
+                    put("ok", true)
+                    put("catalogFrozen", db.isCatalogFrozen())
+                    put("catalogBusy", db.catalogBusy)
+                    put("directImport", db.directImport.get())
+                    put("hasActiveImport", engine.hasActiveImport())
+                },
+            )
+        }
+
+        if (action == "snapshot" && parts.getOrNull(3) == "begin" && session.method == Method.POST) {
+            session.drainBodyIfPresent()
+            return try {
+                val manifest = db.beginConsistentSnapshot()
+                jsonResponse(
+                    buildJsonObject {
+                        put("ok", true)
+                        put("snapshotId", manifest.snapshotId)
+                        put("dbBytes", manifest.dbBytes)
+                        put("pageSize", manifest.pageSize)
+                        put("pageCount", manifest.pageCount)
+                        put("startedAtMs", manifest.startedAtMs)
+                    },
+                )
+            } catch (e: Exception) {
+                errorResponse(Response.Status.CONFLICT, e.message ?: "Impossibile avviare snapshot")
+            }
+        }
+
+        if (action == "snapshot" && parts.getOrNull(3) == "chunk" && session.method == Method.GET) {
+            val snapId = session.parm("id").trim()
+            val offset = session.parm("offset").toLongOrNull() ?: 0L
+            val length = session.parm("length").toIntOrNull() ?: (4 * 1024 * 1024)
+            val pair = db.readSnapshotChunk(snapId, offset, length)
+                ?: return errorResponse(Response.Status.NOT_FOUND, "Snapshot non attivo o id non valido")
+            val (bytes, sha256) = pair
+            return newFixedLengthResponse(
+                Response.Status.OK,
+                "application/octet-stream",
+                java.io.ByteArrayInputStream(bytes),
+                bytes.size.toLong(),
+            ).apply {
+                addHeader("X-Chunk-Sha256", sha256)
+                addHeader("X-Snapshot-Id", snapId)
+                addHeader("X-No-Gzip", "1")
+                addHeader("Cache-Control", "no-store")
+            }
+        }
+
+        if (action == "snapshot" && parts.getOrNull(3) == "end" && session.method == Method.POST) {
+            val body = runCatching { session.jsonBody() }.getOrNull()
+            val snapId = body?.string("snapshotId")?.takeIf { it.isNotBlank() } ?: session.parm("id").takeIf { it.isNotBlank() }
+            val closed = db.endConsistentSnapshot(snapId)
+            return jsonResponse(buildJsonObject {
+                put("ok", true)
+                put("closed", closed)
+            })
+        }
+
+        if (action == "user-state" && session.method == Method.GET) {
+            val raw = db.exportUserStateJson().toString()
+            return newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", raw).apply {
+                addHeader("Cache-Control", "no-store")
+            }
+        }
+
+        if (action == "restore" && parts.getOrNull(3) == "chunk" && session.method == Method.POST) {
+            val stageId = session.parm("id").replace(Regex("[^A-Za-z0-9_-]"), "").take(64)
+            val offset = session.parm("offset").toLongOrNull() ?: -1L
+            val expectedSha = session.parm("sha256").trim().takeIf { it.isNotBlank() }
+            if (stageId.length < 4 || offset < 0L) {
+                return errorResponse(Response.Status.BAD_REQUEST, "Parametri restore chunk non validi")
+            }
+            val contentLength = session.header("content-length").toIntOrNull()?.coerceIn(0, 16 * 1024 * 1024) ?: 0
+            val rawBytes = try {
+                val buf = ByteArray(contentLength)
+                var read = 0
+                while (read < contentLength) {
+                    val n = session.inputStream.read(buf, read, contentLength - read)
+                    if (n < 0) break
+                    read += n
+                }
+                if (read < contentLength) buf.copyOf(read) else buf
+            } catch (e: Exception) {
+                return errorResponse(Response.Status.BAD_REQUEST, e.message ?: "Errore lettura chunk")
+            }
+            val ok = db.stageRestoreChunk(stageId, offset, rawBytes, expectedSha)
+            if (!ok) {
+                return errorResponse(Response.Status.BAD_REQUEST, "Verifica SHA-256 fallita per il chunk")
+            }
+            return jsonResponse(buildJsonObject {
+                put("ok", true)
+                put("bytes", rawBytes.size)
+            })
+        }
+
+        if (action == "restore" && parts.getOrNull(3) == "verify" && session.method == Method.POST) {
+            session.drainBodyIfPresent()
+            val v = db.verifyStagedDatabase()
+            return jsonResponse(
+                buildJsonObject {
+                    put("ok", v.exists && v.quickCheckOk)
+                    put("exists", v.exists)
+                    put("dbBytes", v.dbBytes)
+                    put("quickCheckOk", v.quickCheckOk)
+                    put("quickCheckMessage", v.quickCheckMessage)
+                    put("channelsCount", v.channelsCount)
+                    put("playlistsCount", v.playlistsCount)
+                    put("profilesCount", v.profilesCount)
+                    put("favoritesCount", v.favoritesCount)
+                    put("watchHistoryCount", v.watchHistoryCount)
+                    put("xtreamAccountsCount", v.xtreamAccountsCount)
+                },
+            )
+        }
+
+        return errorResponse(Response.Status.NOT_FOUND, "Endpoint mac-sync non trovato")
     }
 
     private fun system(session: IHTTPSession): Response {

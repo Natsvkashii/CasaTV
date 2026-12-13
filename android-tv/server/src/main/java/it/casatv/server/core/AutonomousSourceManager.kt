@@ -155,7 +155,7 @@ class AutonomousSourceManager private constructor(context: Context) {
     private var lastDiskGuardLogMs = 0L
 
     private suspend fun runWorkerTick() {
-        if (isPlaybackBusy()) return
+        if (isPlaybackBusy() || db.isCatalogFrozen()) return
         if (isDiskSpaceGuarded()) {
             val nowMs = System.currentTimeMillis()
             if (nowMs - lastDiskGuardLogMs >= 3_600_000L) {
@@ -437,7 +437,7 @@ class AutonomousSourceManager private constructor(context: Context) {
     }
 
     private fun maybeScheduleAutoDedupe() {
-        if (dedupeState.get().running || db.catalogBusy || db.directImport.get()) return
+        if (dedupeState.get().running || db.catalogBusy || db.directImport.get() || db.isCatalogFrozen()) return
         if (isPlaybackBusy()) return
         if (activeDownloadUrls.isNotEmpty()) return
         if (PlaylistImportEngine.get(app).hasActiveImport()) return
@@ -449,7 +449,7 @@ class AutonomousSourceManager private constructor(context: Context) {
 
     fun triggerDuplicateCleanup(trigger: String = "manual"): DedupeRunSnapshot {
         val current = dedupeState.get()
-        if (current.running) return current
+        if (current.running || db.isCatalogFrozen()) return current
         val initSnap = DedupeRunSnapshot(
             running = true,
             trigger = trigger,

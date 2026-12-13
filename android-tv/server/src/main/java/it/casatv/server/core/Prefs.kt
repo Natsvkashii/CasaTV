@@ -18,6 +18,7 @@ object Prefs {
     const val KEY_TIMESHIFT_MAX_HOURS = "timeshift_max_hours"
     const val KEY_SERVER_RELAY_ENABLED = "server_relay_enabled"
     const val KEY_COUNTRY_RECLASS_VERSION = "country_reclass_version"
+    const val KEY_CATALOG_FROZEN = "catalog_frozen"
 
     const val DEFAULT_PORT = 8787
     const val DEFAULT_ADMIN_PIN = "0000"
@@ -115,5 +116,12 @@ object Prefs {
 
     fun setCountryReclassVersion(context: Context, version: Int) {
         get(context).edit().putInt(KEY_COUNTRY_RECLASS_VERSION, version).apply()
+    }
+
+    fun isCatalogFrozen(context: Context): Boolean =
+        get(context).getBoolean(KEY_CATALOG_FROZEN, false)
+
+    fun setCatalogFrozen(context: Context, frozen: Boolean) {
+        get(context).edit().putBoolean(KEY_CATALOG_FROZEN, frozen).commit()
     }
 }

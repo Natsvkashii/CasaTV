@@ -9,7 +9,9 @@ import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.RandomAccessFile
 import java.net.URI
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -82,6 +84,49 @@ class ServerDatabase private constructor(context: Context) :
     private val catalogTask = AtomicBoolean(false)
     val catalogBusy: Boolean get() = catalogTask.get()
     val directImport = AtomicBoolean(false)
+    private val snapshotLock = Any()
+    @Volatile
+    private var activeSnapshotId: String? = null
+    @Volatile
+    private var activeSnapshotStartedAtMs: Long = 0L
+    @Volatile
+    private var activeSnapshotBytes: Long = 0L
+    @Volatile
+    private var activeStageId: String? = null
+
+    data class SnapshotManifest(
+        val snapshotId: String,
+        val dbBytes: Long,
+        val pageSize: Long,
+        val pageCount: Long,
+        val startedAtMs: Long,
+    )
+
+    data class StagedVerifyResult(
+        val exists: Boolean,
+        val dbBytes: Long,
+        val quickCheckOk: Boolean,
+        val quickCheckMessage: String,
+        val channelsCount: Long,
+        val playlistsCount: Long,
+        val profilesCount: Long,
+        val favoritesCount: Long,
+        val watchHistoryCount: Long,
+        val xtreamAccountsCount: Long,
+    )
+
+    fun isCatalogFrozen(): Boolean = Prefs.isCatalogFrozen(appContext)
+
+    fun setCatalogFrozen(frozen: Boolean) {
+        Prefs.setCatalogFrozen(appContext, frozen)
+        ActivityLog.event(
+            "Manutenzione",
+            if (frozen) "Modalità freeze catalogo attivata (streaming e preferiti attivi)" else "Modalità freeze catalogo disattivata",
+        )
+    }
+
+    fun getSnapshotState(): Triple<String?, Long, Long> =
+        Triple(activeSnapshotId, activeSnapshotStartedAtMs, activeSnapshotBytes)
     fun incompleteImports(): Boolean = readableDatabase.rawQuery(
         "SELECT 1 FROM playlists WHERE status='importing' LIMIT 1", null
     ).use { it.moveToFirst() }
@@ -880,6 +925,7 @@ class ServerDatabase private constructor(context: Context) :
         private set
 
     fun checkpointWal(truncate: Boolean = false) {
+        if (activeSnapshotId != null) return
         runCatching {
             val mode = if (truncate) "TRUNCATE" else "PASSIVE"
             val t0 = System.currentTimeMillis()
@@ -6405,6 +6451,7 @@ class ServerDatabase private constructor(context: Context) :
     }
 
     fun runIncrementalMaintenance(pages: Int = 8_192) {
+        if (activeSnapshotId != null) return
         synchronized(writeLock) {
             runCatching {
                 writableDatabase.rawQuery("PRAGMA wal_checkpoint(PASSIVE)", null).use { it.moveToFirst() }
@@ -6492,6 +6539,304 @@ class ServerDatabase private constructor(context: Context) :
         val beforeGb = info.dbBytes / (1024.0 * 1024.0 * 1024.0)
         val afterGb = after.dbBytes / (1024.0 * 1024.0 * 1024.0)
         return "Compattazione + auto_vacuum=INCREMENTAL completata: DB ${String.format(Locale.US, "%.2f", beforeGb)} GB -> ${String.format(Locale.US, "%.2f", afterGb)} GB"
+    }
+
+    private fun sha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        val hex = CharArray(digest.size * 2)
+        val digits = "0123456789abcdef"
+        for (i in digest.indices) {
+            val v = digest[i].toInt() and 0xFF
+            hex[i * 2] = digits[v ushr 4]
+            hex[i * 2 + 1] = digits[v and 0x0F]
+        }
+        return String(hex)
+    }
+
+    fun beginConsistentSnapshot(): SnapshotManifest {
+        check(isCatalogFrozen()) { "Attiva prima il freeze del catalogo (/api/system/mac-sync/freeze)" }
+        check(!catalogBusy && !directImport.get()) { "Manutenzione o importazione diretta ancora in corso" }
+        synchronized(snapshotLock) {
+            var dbLen = 0L
+            var pageSize = 4096L
+            var pageCount = 0L
+            synchronized(writeLock) {
+                val wdb = writableDatabase
+                var busy = 1
+                for (attempt in 0 until 3) {
+                    busy = wdb.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { c ->
+                        if (c.moveToFirst()) c.getInt(0) else 1
+                    }
+                    if (busy == 0) break
+                    Thread.sleep(400L)
+                }
+                check(busy == 0) { "Impossibile svuotare il WAL per snapshot coerente (busy=$busy)" }
+                wdb.rawQuery("PRAGMA wal_autocheckpoint = 0", null).use { it.moveToFirst() }
+                pageSize = wdb.rawQuery("PRAGMA page_size", null).use { if (it.moveToFirst()) it.getLong(0) else 4096L }
+                pageCount = wdb.rawQuery("PRAGMA page_count", null).use { if (it.moveToFirst()) it.getLong(0) else 0L }
+                val dbFile = appContext.getDatabasePath(DB_NAME)
+                dbLen = dbFile.length()
+            }
+            val snapId = "snap_" + UUID.randomUUID().toString().replace("-", "").take(16)
+            val nowMs = System.currentTimeMillis()
+            activeSnapshotId = snapId
+            activeSnapshotStartedAtMs = nowMs
+            activeSnapshotBytes = dbLen
+            ActivityLog.event("MacSync", "Snapshot coerente avviato: $snapId (${dbLen / (1024L * 1024L)} MiB)")
+            return SnapshotManifest(
+                snapshotId = snapId,
+                dbBytes = dbLen,
+                pageSize = pageSize,
+                pageCount = pageCount,
+                startedAtMs = nowMs,
+            )
+        }
+    }
+
+    fun readSnapshotChunk(snapshotId: String, offset: Long, length: Int): Pair<ByteArray, String>? {
+        val currentId = activeSnapshotId ?: return null
+        if (snapshotId != currentId) return null
+        if (offset < 0L) return null
+        val dbFile = appContext.getDatabasePath(DB_NAME)
+        val totalLen = dbFile.length()
+        if (offset >= totalLen) return ByteArray(0) to sha256Hex(ByteArray(0))
+        val clamped = length.coerceIn(1, 16 * 1024 * 1024)
+        val toRead = minOf(clamped.toLong(), totalLen - offset).toInt()
+        val buf = ByteArray(toRead)
+        RandomAccessFile(dbFile, "r").use { raf ->
+            raf.seek(offset)
+            var readTotal = 0
+            while (readTotal < toRead) {
+                val n = raf.read(buf, readTotal, toRead - readTotal)
+                if (n < 0) break
+                readTotal += n
+            }
+            val actual = if (readTotal == toRead) buf else buf.copyOf(readTotal)
+            return actual to sha256Hex(actual)
+        }
+    }
+
+    fun endConsistentSnapshot(snapshotId: String? = null): Boolean {
+        synchronized(snapshotLock) {
+            val cur = activeSnapshotId ?: return false
+            if (!snapshotId.isNullOrBlank() && snapshotId != cur) return false
+            synchronized(writeLock) {
+                runCatching {
+                    writableDatabase.rawQuery("PRAGMA wal_autocheckpoint = 1000", null).use { it.moveToFirst() }
+                }
+            }
+            activeSnapshotId = null
+            activeSnapshotStartedAtMs = 0L
+            activeSnapshotBytes = 0L
+            ActivityLog.event("MacSync", "Snapshot terminato: $cur (autocheckpoint ripristinato)")
+            return true
+        }
+    }
+
+    fun exportUserStateJson(): JSONObject {
+        val db = readableDatabase
+        val root = JSONObject()
+        root.put("exportedAtMs", System.currentTimeMillis())
+
+        val profilesArr = JSONArray()
+        db.rawQuery(
+            "SELECT id, name, avatar, language, country, created_at, updated_at, pin_hash, pin_prompt_dismissed FROM profiles",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                profilesArr.put(
+                    JSONObject().apply {
+                        put("id", c.getString(0))
+                        put("name", c.getString(1))
+                        put("avatar", c.getString(2))
+                        put("language", c.getString(3))
+                        put("country", c.getString(4))
+                        put("created_at", c.getLong(5))
+                        put("updated_at", c.getLong(6))
+                        put("pin_hash", c.getString(7) ?: "")
+                        put("pin_prompt_dismissed", c.getInt(8))
+                    },
+                )
+            }
+        }
+        root.put("profiles", profilesArr)
+
+        val libArr = JSONArray()
+        db.rawQuery(
+            """
+            SELECT pl.profile_id, pl.item_id, pl.favorite, COALESCE(pl.last_played_at, 0),
+                   COALESCE(pl.watch_count, 0), COALESCE(pl.position_ms, 0),
+                   COALESCE(pl.duration_ms, 0), COALESCE(pl.watched, 0),
+                   COALESCE(c.url, '')
+            FROM profile_library pl
+            LEFT JOIN channels c ON c.id = pl.item_id
+            """.trimIndent(),
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                libArr.put(
+                    JSONObject().apply {
+                        put("profile_id", c.getString(0))
+                        put("item_id", c.getString(1))
+                        put("favorite", c.getInt(2))
+                        put("last_played_at", c.getLong(3))
+                        put("watch_count", c.getInt(4))
+                        put("position_ms", c.getLong(5))
+                        put("duration_ms", c.getLong(6))
+                        put("watched", c.getInt(7))
+                        put("channel_url", c.getString(8) ?: "")
+                    },
+                )
+            }
+        }
+        root.put("profile_library", libArr)
+
+        val histArr = JSONArray()
+        db.rawQuery(
+            """
+            SELECT wh.id, wh.profile_id, wh.item_id, wh.channel_name, wh.content_type,
+                   wh.country, wh.logo, wh.started_at, wh.ended_at, wh.duration_sec,
+                   wh.device_name, COALESCE(c.url, '')
+            FROM watch_history wh
+            LEFT JOIN channels c ON c.id = wh.item_id
+            """.trimIndent(),
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                histArr.put(
+                    JSONObject().apply {
+                        put("id", c.getLong(0))
+                        put("profile_id", c.getString(1))
+                        put("item_id", c.getString(2))
+                        put("channel_name", c.getString(3))
+                        put("content_type", c.getString(4))
+                        put("country", c.getString(5))
+                        put("logo", c.getString(6))
+                        put("started_at", c.getLong(7))
+                        put("ended_at", c.getLong(8))
+                        put("duration_sec", c.getLong(9))
+                        put("device_name", c.getString(10))
+                        put("channel_url", c.getString(11) ?: "")
+                    },
+                )
+            }
+        }
+        root.put("watch_history", histArr)
+
+        val prefsArr = JSONArray()
+        db.rawQuery("SELECT group_key, preferred_url, updated_at FROM channel_source_prefs", null).use { c ->
+            while (c.moveToNext()) {
+                prefsArr.put(
+                    JSONObject().apply {
+                        put("group_key", c.getString(0))
+                        put("preferred_url", c.getString(1))
+                        put("updated_at", c.getLong(2))
+                    },
+                )
+            }
+        }
+        root.put("channel_source_prefs", prefsArr)
+
+        val xtArr = JSONArray()
+        db.rawQuery(
+            """
+            SELECT host, scheme, username, password, playlist_id, xtream_status,
+                   exp_date, max_connections, fail_count, cooldown_until,
+                   last_fail_at, last_ok_at, last_checked_at, added_at
+            FROM xtream_accounts
+            """.trimIndent(),
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                xtArr.put(
+                    JSONObject().apply {
+                        put("host", c.getString(0))
+                        put("scheme", c.getString(1))
+                        put("username", c.getString(2))
+                        put("password", c.getString(3))
+                        put("playlist_id", c.getString(4))
+                        put("xtream_status", c.getString(5))
+                        put("exp_date", c.getLong(6))
+                        put("max_connections", c.getInt(7))
+                        put("fail_count", c.getInt(8))
+                        put("cooldown_until", c.getLong(9))
+                        put("last_fail_at", c.getLong(10))
+                        put("last_ok_at", c.getLong(11))
+                        put("last_checked_at", c.getLong(12))
+                        put("added_at", c.getLong(13))
+                    },
+                )
+            }
+        }
+        root.put("xtream_accounts", xtArr)
+
+        val plArr = JSONArray()
+        db.rawQuery("SELECT id, name, enabled FROM playlists", null).use { c ->
+            while (c.moveToNext()) {
+                plArr.put(
+                    JSONObject().apply {
+                        put("id", c.getString(0))
+                        put("name", c.getString(1))
+                        put("enabled", c.getInt(2))
+                    },
+                )
+            }
+        }
+        root.put("playlists", plArr)
+
+        return root
+    }
+
+    private fun stagedDbFile(): File = File(appContext.getDatabasePath(DB_NAME).parentFile, "$DB_NAME.staged")
+
+    fun stageRestoreChunk(stageId: String, offset: Long, bytes: ByteArray, expectedSha256: String?): Boolean {
+        if (stageId.isBlank() || offset < 0L) return false
+        if (!expectedSha256.isNullOrBlank()) {
+            val actual = sha256Hex(bytes)
+            if (!actual.equals(expectedSha256.trim(), ignoreCase = true)) {
+                return false
+            }
+        }
+        synchronized(snapshotLock) {
+            val target = stagedDbFile()
+            target.parentFile?.mkdirs()
+            if (offset == 0L && activeStageId != stageId) {
+                if (target.exists()) target.delete()
+                activeStageId = stageId
+            }
+            RandomAccessFile(target, "rw").use { raf ->
+                raf.seek(offset)
+                raf.write(bytes)
+            }
+            return true
+        }
+    }
+
+    fun verifyStagedDatabase(): StagedVerifyResult {
+        val target = stagedDbFile()
+        if (!target.exists() || target.length() == 0L) {
+            return StagedVerifyResult(false, 0L, false, "File staged non trovato", 0, 0, 0, 0, 0, 0)
+        }
+        return SQLiteDatabase.openDatabase(target.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { sdb ->
+            val qc = sdb.rawQuery("PRAGMA quick_check", null).use { c ->
+                if (c.moveToFirst()) c.getString(0) ?: "" else ""
+            }
+            fun countQuery(sql: String): Long = runCatching {
+                sdb.rawQuery(sql, null).use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
+            }.getOrDefault(0L)
+            StagedVerifyResult(
+                exists = true,
+                dbBytes = target.length(),
+                quickCheckOk = qc.equals("ok", ignoreCase = true),
+                quickCheckMessage = qc,
+                channelsCount = countQuery("SELECT COUNT(*) FROM channels"),
+                playlistsCount = countQuery("SELECT COUNT(*) FROM playlists"),
+                profilesCount = countQuery("SELECT COUNT(*) FROM profiles"),
+                favoritesCount = countQuery("SELECT COUNT(*) FROM profile_library WHERE favorite = 1"),
+                watchHistoryCount = countQuery("SELECT COUNT(*) FROM watch_history"),
+                xtreamAccountsCount = countQuery("SELECT COUNT(*) FROM xtream_accounts"),
+            )
+        }
     }
 
     fun normalizeXtreamHostPort(scheme: String, hostAuthority: String): String {

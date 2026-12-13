@@ -139,15 +139,16 @@ class PlaylistImportEngine private constructor(context: Context) {
             runCatching { db.warmPersistedCatalogStatsOnly() }
                 .onFailure { Log.w("CasaImport", "warmPersistedCatalogStatsOnly failed: ${it.message}") }
             delay(1_500L)
-            while (hasActiveImport()) delay(4_000L)
+            while (hasActiveImport() || db.isCatalogFrozen()) delay(4_000L)
             runCatching { db.warmCatalogStats() }
                 .onFailure { Log.w("CasaImport", "warmCatalogStats failed: ${it.message}") }
-            while (hasActiveImport()) delay(4_000L)
+            while (hasActiveImport() || db.isCatalogFrozen()) delay(4_000L)
             runCatching { db.buildSearchIndexIncrementally() }
                 .onFailure { ActivityLog.failure("Indice","Ricerca",it) }
-            while (hasActiveImport()) delay(4_000L)
+            while (hasActiveImport() || db.isCatalogFrozen()) delay(4_000L)
             runCatching { db.classifyContentTypesIncrementally() }
                 .onFailure { Log.w("CasaImport", "classifyContentTypesIncrementally failed: ${it.message}") }
+            if (db.isCatalogFrozen()) return@launch
             if (pendingQueueCount.get() > 0 || activeJobId != null) {
                 needsCanonicalRebuild = true
             } else {
@@ -160,10 +161,12 @@ class PlaylistImportEngine private constructor(context: Context) {
         workerScope.launch {
             runCatching { db.ensurePerformanceIndexes() }
                 .onFailure { Log.w("CasaImport", "ensurePerformanceIndexes failed: ${it.message}") }
-            runCatching { cleanupStaleArtifacts(afterRecovery = false) }
-            runCatching { ActivityLog.trace("Recupero","Controllo importazioni") { recoverPendingImports() } }
-                .onFailure { Log.w("CasaImport", "recoverPendingImports failed: ${it.message}") }
-            runCatching { cleanupStaleArtifacts(afterRecovery = true) }
+            if (!db.isCatalogFrozen()) {
+                runCatching { cleanupStaleArtifacts(afterRecovery = false) }
+                runCatching { ActivityLog.trace("Recupero","Controllo importazioni") { recoverPendingImports() } }
+                    .onFailure { Log.w("CasaImport", "recoverPendingImports failed: ${it.message}") }
+                runCatching { cleanupStaleArtifacts(afterRecovery = true) }
+            }
             for (item in queue) {
                 pendingQueueCount.updateAndGet { (it - 1).coerceAtLeast(0) }
                 activeJobId = item.jobId

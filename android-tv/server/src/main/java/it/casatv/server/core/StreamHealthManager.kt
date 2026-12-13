@@ -109,7 +109,7 @@ class StreamHealthManager private constructor(context: Context) {
         }
     }
 
-    private fun isBusy(): Boolean = db.catalogBusy || db.directImport.get() || isPlaybackActive() || isImportActive()
+    private fun isBusy(): Boolean = db.isCatalogFrozen() || db.catalogBusy || db.directImport.get() || isPlaybackActive() || isImportActive()
 
     private suspend fun waitUntilIdle(maxWaitMs: Long = 300_000L) {
         val startedWait = System.currentTimeMillis()

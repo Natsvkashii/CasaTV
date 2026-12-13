@@ -323,6 +323,7 @@ class ServerService : Service() {
                 val nowSeconds = System.currentTimeMillis() / 1000
                 if (nowSeconds - lastImport >= PLAYLIST_REFRESH_INTERVAL_SECONDS &&
                     !it.casatv.server.core.AutonomousSourceManager.get(this@ServerService).isDiskSpaceGuarded() &&
+                    !ServerDatabase.get(this@ServerService).isCatalogFrozen() &&
                     !ServerDatabase.get(this@ServerService).catalogBusy) {
                     val refreshed = runCatching { playlistManager.refreshAllEnabled() }.getOrDefault(0)
                     if (refreshed > 0) startLogoPrewarm()
