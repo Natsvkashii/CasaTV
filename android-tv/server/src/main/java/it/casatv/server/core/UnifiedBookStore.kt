@@ -13,6 +13,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -65,6 +67,8 @@ class UnifiedBookStore private constructor(context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val migratingFlag = AtomicBoolean(false)
+    private val statsRefreshing = AtomicBoolean(false)
+    private val fastIndexesEnsured = AtomicBoolean(false)
     @Volatile
     private var pausedForPlayback = false
     @Volatile
@@ -156,6 +160,7 @@ class UnifiedBookStore private constructor(context: Context) {
                 Prefs.setUnifiedBookActive(app, true)
                 legacyDb.invalidateCatalogStatsCache()
             }
+            ensureFastReadIndexesAsync()
             return false
         }
         if (!migratingFlag.compareAndSet(false, true)) return false
@@ -546,6 +551,7 @@ class UnifiedBookStore private constructor(context: Context) {
                 bdb.execSQL("CREATE INDEX IF NOT EXISTS idx_entities_type_name ON entities(content_type, name COLLATE NOCASE, number)")
                 bdb.execSQL("CREATE INDEX IF NOT EXISTS idx_entities_country_num ON entities(country, number)")
                 bdb.execSQL("CREATE INDEX IF NOT EXISTS idx_entities_number ON entities(number)")
+                bdb.execSQL("CREATE INDEX IF NOT EXISTS idx_entities_type_num ON entities(content_type, number)")
                 bdb.execSQL(
                     """
                     UPDATE entities SET source_count = MAX(1,
@@ -833,51 +839,185 @@ class UnifiedBookStore private constructor(context: Context) {
     /* Fast Unified Book Reads (<10ms over ~350K canonical entities)       */
     /* ------------------------------------------------------------------ */
 
+    fun ensureFastReadIndexesAsync() {
+        if (!isReady() || !fastIndexesEnsured.compareAndSet(false, true)) return
+        scope.launch {
+            runCatching {
+                val bdb = bookHelper.writableDatabase
+                synchronized(writeLock) {
+                    bdb.execSQL("CREATE INDEX IF NOT EXISTS idx_entities_type_num ON entities(content_type, number)")
+                }
+                Log.i(TAG, "Indice veloce idx_entities_type_num verificato su casatv-book.db")
+            }.onFailure { err ->
+                Log.w(TAG, "Creazione idx_entities_type_num fallita: ${err.message}")
+            }
+            refreshStatsAndVodCachesAsync()
+        }
+    }
+
+    fun refreshStatsAndVodCachesAsync() {
+        if (!isReady() || !statsRefreshing.compareAndSet(false, true)) return
+        scope.launch {
+            try {
+                val db = bookHelper.readableDatabase
+                val liveCount = queryLong(db, "SELECT COUNT(*) FROM entities WHERE content_type = 'live'").toInt()
+                val movieCount = queryLong(db, "SELECT COUNT(*) FROM entities WHERE content_type = 'movie'").toInt()
+                val seriesCount = queryLong(db, "SELECT COUNT(*) FROM entities WHERE content_type = 'series'").toInt()
+                val totalSources = (queryLong(db, "SELECT COUNT(*) FROM xtream_sources") + queryLong(db, "SELECT COUNT(*) FROM raw_sources")).toInt()
+
+                val byCountry = ArrayList<Pair<String, Int>>()
+                db.rawQuery(
+                    "SELECT country, COUNT(*) FROM entities WHERE content_type = 'live' AND country != '' GROUP BY country ORDER BY COUNT(*) DESC",
+                    null,
+                ).use { c -> while (c.moveToNext()) byCountry.add(c.getString(0) to c.getInt(1)) }
+
+                val byLang = ArrayList<Pair<String, Int>>()
+                db.rawQuery(
+                    "SELECT language, COUNT(*) FROM entities WHERE content_type = 'live' AND language != '' GROUP BY language ORDER BY COUNT(*) DESC LIMIT 40",
+                    null,
+                ).use { c -> while (c.moveToNext()) byLang.add(c.getString(0) to c.getInt(1)) }
+
+                val byCat = ArrayList<Pair<String, Int>>()
+                db.rawQuery(
+                    "SELECT category, COUNT(*) FROM entities WHERE content_type = 'live' AND category != '' GROUP BY category ORDER BY COUNT(*) DESC LIMIT 120",
+                    null,
+                ).use { c -> while (c.moveToNext()) byCat.add(c.getString(0) to c.getInt(1)) }
+
+                val summary = CatalogStatsSummary(
+                    liveChannels = liveCount,
+                    liveStreams = totalSources,
+                    movies = movieCount,
+                    series = seriesCount,
+                    totalItems = totalSources + movieCount + seriesCount,
+                    countries = byCountry.size,
+                    byCountry = byCountry,
+                    byLanguage = byLang,
+                    byCategory = byCat,
+                )
+                cachedStats = summary
+
+                val wdb = bookHelper.writableDatabase
+                synchronized(writeLock) {
+                    savePersistedStats(wdb, summary)
+                }
+
+                // Warm global VOD categories cache + persist in book_meta
+                val now = System.currentTimeMillis()
+                for (t in listOf("movie", "series", "vod")) {
+                    val tc = when (t) {
+                        "movie" -> "content_type = 'movie'"
+                        "series" -> "content_type = 'series'"
+                        else -> "content_type IN ('movie', 'series')"
+                    }
+                    val list = ArrayList<Pair<String, Int>>()
+                    db.rawQuery(
+                        "SELECT category, COUNT(*) FROM entities WHERE $tc AND category != '' GROUP BY category ORDER BY COUNT(*) DESC LIMIT 200",
+                        null,
+                    ).use { c -> while (c.moveToNext()) list.add(c.getString(0) to c.getInt(1)) }
+                    vodCatCache["$t:"] = now to list
+                    synchronized(writeLock) {
+                        savePersistedPairs(wdb, "vod_cats_$t", list)
+                    }
+                }
+            } catch (err: Throwable) {
+                Log.w(TAG, "refreshStatsAndVodCachesAsync error: ${err.message}")
+            } finally {
+                statsRefreshing.set(false)
+            }
+        }
+    }
+
+    private fun savePersistedPairs(db: SQLiteDatabase, key: String, pairs: List<Pair<String, Int>>) {
+        val arr = JSONArray()
+        for ((k, v) in pairs) {
+            arr.put(JSONArray().put(k).put(v))
+        }
+        setMeta(db, key, arr.toString())
+    }
+
+    private fun loadPersistedPairs(db: SQLiteDatabase, key: String): List<Pair<String, Int>>? {
+        val raw = getMeta(db, key, "")
+        if (raw.isBlank()) return null
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val pair = arr.getJSONArray(i)
+                    add(pair.getString(0) to pair.getInt(1))
+                }
+            }
+        }.getOrNull()
+    }
+
+    private fun savePersistedStats(db: SQLiteDatabase, s: CatalogStatsSummary) {
+        fun pairsToJson(list: List<Pair<String, Int>>): JSONArray = JSONArray().apply {
+            for ((k, v) in list) put(JSONArray().put(k).put(v))
+        }
+        val obj = JSONObject().apply {
+            put("liveChannels", s.liveChannels)
+            put("liveStreams", s.liveStreams)
+            put("movies", s.movies)
+            put("series", s.series)
+            put("totalItems", s.totalItems)
+            put("countries", s.countries)
+            put("byCountry", pairsToJson(s.byCountry))
+            put("byLanguage", pairsToJson(s.byLanguage))
+            put("byCategory", pairsToJson(s.byCategory))
+        }
+        setMeta(db, "cached_stats_json", obj.toString())
+    }
+
+    private fun loadPersistedStats(db: SQLiteDatabase): CatalogStatsSummary? {
+        val raw = getMeta(db, "cached_stats_json", "")
+        if (raw.isBlank()) return null
+        return runCatching {
+            val o = JSONObject(raw)
+            fun jsonToPairs(arr: JSONArray): List<Pair<String, Int>> = buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val p = arr.getJSONArray(i)
+                    add(p.getString(0) to p.getInt(1))
+                }
+            }
+            CatalogStatsSummary(
+                liveChannels = o.getInt("liveChannels"),
+                liveStreams = o.getInt("liveStreams"),
+                movies = o.getInt("movies"),
+                series = o.getInt("series"),
+                totalItems = o.getInt("totalItems"),
+                countries = o.getInt("countries"),
+                byCountry = jsonToPairs(o.getJSONArray("byCountry")),
+                byLanguage = jsonToPairs(o.getJSONArray("byLanguage")),
+                byCategory = jsonToPairs(o.getJSONArray("byCategory")),
+            )
+        }.getOrNull()
+    }
+
     fun fastCatalogStatsSummary(): CatalogStatsSummary {
         cachedStats?.let { return it }
         val db = bookHelper.readableDatabase
-        val liveCount = queryLong(db, "SELECT COUNT(*) FROM entities WHERE content_type = 'live'").toInt()
-        val movieCount = queryLong(db, "SELECT COUNT(*) FROM entities WHERE content_type = 'movie'").toInt()
-        val seriesCount = queryLong(db, "SELECT COUNT(*) FROM entities WHERE content_type = 'series'").toInt()
-        val totalSources = (queryLong(db, "SELECT COUNT(*) FROM xtream_sources") + queryLong(db, "SELECT COUNT(*) FROM raw_sources")).toInt()
-
-        val byCountry = ArrayList<Pair<String, Int>>()
-        db.rawQuery(
-            "SELECT country, COUNT(*) FROM entities WHERE content_type = 'live' AND country != '' GROUP BY country ORDER BY COUNT(*) DESC",
-            null,
-        ).use { c ->
-            while (c.moveToNext()) byCountry.add(c.getString(0) to c.getInt(1))
+        loadPersistedStats(db)?.let { persisted ->
+            cachedStats = persisted
+            ensureFastReadIndexesAsync()
+            refreshStatsAndVodCachesAsync()
+            return persisted
         }
-
-        val byLang = ArrayList<Pair<String, Int>>()
-        db.rawQuery(
-            "SELECT language, COUNT(*) FROM entities WHERE content_type = 'live' AND language != '' GROUP BY language ORDER BY COUNT(*) DESC LIMIT 40",
-            null,
-        ).use { c ->
-            while (c.moveToNext()) byLang.add(c.getString(0) to c.getInt(1))
-        }
-
-        val byCat = ArrayList<Pair<String, Int>>()
-        db.rawQuery(
-            "SELECT category, COUNT(*) FROM entities WHERE content_type = 'live' AND category != '' GROUP BY category ORDER BY COUNT(*) DESC LIMIT 120",
-            null,
-        ).use { c ->
-            while (c.moveToNext()) byCat.add(c.getString(0) to c.getInt(1))
-        }
-
-        val summary = CatalogStatsSummary(
-            liveChannels = liveCount,
-            liveStreams = totalSources,
-            movies = movieCount,
-            series = seriesCount,
-            totalItems = totalSources + movieCount + seriesCount,
-            countries = byCountry.size,
-            byCountry = byCountry,
-            byLanguage = byLang,
-            byCategory = byCat,
+        ensureFastReadIndexesAsync()
+        refreshStatsAndVodCachesAsync()
+        // Instant O(1) cold-boot fallback until background refresh populates cached_stats_json
+        val approxEntities = queryLong(db, "SELECT COALESCE(MAX(id), 0) FROM entities").toInt()
+        val approxSources = (queryLong(db, "SELECT COALESCE(MAX(rowid), 0) FROM xtream_sources") +
+            queryLong(db, "SELECT COALESCE(MAX(id), 0) FROM raw_sources")).toInt()
+        return CatalogStatsSummary(
+            liveChannels = approxEntities,
+            liveStreams = approxSources,
+            movies = 0,
+            series = 0,
+            totalItems = approxSources,
+            countries = 0,
+            byCountry = emptyList(),
+            byLanguage = emptyList(),
+            byCategory = emptyList(),
         )
-        cachedStats = summary
-        return summary
     }
 
     fun getChannel(id: String): IptvChannel? {
@@ -1057,47 +1197,53 @@ class UnifiedBookStore private constructor(context: Context) {
             args.addAll(favIds.take(400))
         }
 
-        val ftsTokens = query?.trim()?.lowercase(Locale.ROOT)?.let { q ->
+        val rawLowerQuery = query?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val ftsTokens = rawLowerQuery.let { q ->
             TOKEN_RE.findAll(q).map { it.value }.filter { it.isNotEmpty() }.toList()
-        }.orEmpty()
-
-        val fromJoin = if (ftsTokens.isNotEmpty()) {
-            "entities_fts f INNER JOIN entities e ON e.rowid = f.docid"
-        } else {
-            "entities e"
         }
-        val finalArgs = ArrayList<String>(args.size + 4)
-        if (ftsTokens.isNotEmpty()) {
-            clauses.add(0, "entities_fts MATCH ?")
-            finalArgs += ftsTokens.joinToString(" ") { "$it*" }
-        }
-        finalArgs.addAll(args)
-
-        val whereSql = if (clauses.isEmpty()) "1 = 1" else clauses.joinToString(" AND ")
-        val orderSql = if (sortByName) "ORDER BY e.name COLLATE NOCASE ASC, e.number ASC" else "ORDER BY e.number ASC"
 
         val rows = ArrayList<EntityRow>(limit + 1)
-        val queryArgs = (finalArgs + (limit + 1).toString() + offset.toString()).toTypedArray()
-        val sql = "SELECT e.id, e.canonical_id, e.content_type, e.name, e.country, e.language, e.category, e.logo, e.tvg_id, e.quality, e.number, e.source_count, e.added_at FROM $fromJoin WHERE $whereSql $orderSql LIMIT ? OFFSET ?"
+        val orderSql = if (sortByName) "ORDER BY e.name COLLATE NOCASE ASC, e.number ASC" else "ORDER BY e.number ASC"
+        val nonMatchWhere = if (clauses.isEmpty()) "1 = 1" else clauses.joinToString(" AND ")
 
-        val execRows = runCatching {
+        if (ftsTokens.isNotEmpty()) {
+            val ftsMatch = ftsTokens.joinToString(" ") { "$it*" }
+            val ftsCap = maxOf((offset + limit) * 8, 300).coerceAtMost(800)
+            val ftsArgs = (listOf(ftsMatch, ftsCap.toString()) + args).toTypedArray()
+            val ftsSql = "SELECT e.id, e.canonical_id, e.content_type, e.name, e.country, e.language, e.category, e.logo, e.tvg_id, e.quality, e.number, e.source_count, e.added_at FROM (SELECT docid FROM entities_fts WHERE entities_fts MATCH ? LIMIT ?) f INNER JOIN entities e ON e.rowid = f.docid WHERE $nonMatchWhere"
+            val candidates = ArrayList<EntityRow>(ftsCap)
+            val execRows = runCatching {
+                db.rawQuery(ftsSql, ftsArgs).use { c ->
+                    while (c.moveToNext()) candidates.add(readEntityRow(c))
+                }
+            }
+            if (execRows.isFailure) {
+                val fallbackArgs = (listOf("%${query?.trim().orEmpty()}%") + args + listOf((offset + limit + 1).toString())).toTypedArray()
+                db.rawQuery(
+                    "SELECT e.id, e.canonical_id, e.content_type, e.name, e.country, e.language, e.category, e.logo, e.tvg_id, e.quality, e.number, e.source_count, e.added_at FROM entities e WHERE e.name LIKE ? COLLATE NOCASE AND $nonMatchWhere $orderSql LIMIT ?",
+                    fallbackArgs,
+                ).use { c -> while (c.moveToNext()) candidates.add(readEntityRow(c)) }
+            }
+            val ranked = candidates.sortedWith(
+                compareBy<EntityRow>(
+                    {
+                        val low = it.name.lowercase(Locale.ROOT)
+                        when {
+                            low == rawLowerQuery -> 0
+                            low.startsWith(rawLowerQuery) -> 1
+                            ftsTokens.all { tok -> low.contains(" $tok") || low.startsWith(tok) } -> 2
+                            else -> 3
+                        }
+                    },
+                    { it.number },
+                ),
+            )
+            val sliced = ranked.drop(offset).take(limit + 1)
+            rows.addAll(sliced)
+        } else {
+            val queryArgs = (args + (limit + 1).toString() + offset.toString()).toTypedArray()
+            val sql = "SELECT e.id, e.canonical_id, e.content_type, e.name, e.country, e.language, e.category, e.logo, e.tvg_id, e.quality, e.number, e.source_count, e.added_at FROM entities e WHERE $nonMatchWhere $orderSql LIMIT ? OFFSET ?"
             db.rawQuery(sql, queryArgs).use { c ->
-                while (c.moveToNext()) rows.add(readEntityRow(c))
-            }
-        }
-        if (execRows.isFailure && ftsTokens.isNotEmpty()) {
-            // Fallback LIKE scan on 350K canonical rows
-            val fallbackArgs = ArrayList<String>(args.size + 4).apply {
-                add("%${query?.trim().orEmpty()}%")
-                addAll(args)
-                add((limit + 1).toString())
-                add(offset.toString())
-            }
-            val nonMatchWhere = clauses.drop(1).let { if (it.isEmpty()) "1=1" else it.joinToString(" AND ") }
-            db.rawQuery(
-                "SELECT e.id, e.canonical_id, e.content_type, e.name, e.country, e.language, e.category, e.logo, e.tvg_id, e.quality, e.number, e.source_count, e.added_at FROM entities e WHERE e.name LIKE ? COLLATE NOCASE AND $nonMatchWhere $orderSql LIMIT ? OFFSET ?",
-                fallbackArgs.toTypedArray(),
-            ).use { c ->
                 while (c.moveToNext()) rows.add(readEntityRow(c))
             }
         }
@@ -1145,6 +1291,13 @@ class UnifiedBookStore private constructor(context: Context) {
         val now = System.currentTimeMillis()
         vodCatCache[key]?.let { (ts, cached) -> if (now - ts < 600_000L) return cached.take(limit) }
         val db = bookHelper.readableDatabase
+        if (normCountry.isEmpty()) {
+            loadPersistedPairs(db, "vod_cats_$normType")?.let { persisted ->
+                vodCatCache[key] = now to persisted
+                refreshStatsAndVodCachesAsync()
+                return persisted.take(limit)
+            }
+        }
         val typeClause = when (normType) {
             "movie" -> "content_type = 'movie'"
             "series" -> "content_type = 'series'"
