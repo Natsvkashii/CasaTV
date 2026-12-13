@@ -6788,6 +6788,57 @@ class ServerDatabase private constructor(context: Context) :
     }
 
     private fun stagedDbFile(): File = File(appContext.getDatabasePath(DB_NAME).parentFile, "$DB_NAME.staged")
+    private fun oldBackupDbFile(): File = File(appContext.getDatabasePath(DB_NAME).parentFile, "$DB_NAME.old")
+    private fun swapArmedFile(): File = File(appContext.getDatabasePath(DB_NAME).parentFile, "$DB_NAME.swap-armed")
+
+    fun stagedBytes(): Long = stagedDbFile().takeIf { it.exists() }?.length() ?: 0L
+    fun oldBackupBytes(): Long = oldBackupDbFile().takeIf { it.exists() }?.length() ?: 0L
+
+    fun armStagedSwap(expectedBytes: Long = 0L): Pair<Long, Long> {
+        check(isCatalogFrozen()) { "Attiva prima il freeze del catalogo" }
+        check(!catalogBusy && !directImport.get()) { "Manutenzione o importazione ancora in corso" }
+        val staged = stagedDbFile()
+        check(staged.exists() && staged.length() > 0L) { "File database staged non trovato o vuoto" }
+        val stagedLen = staged.length()
+        if (expectedBytes > 0L) {
+            check(stagedLen == expectedBytes) { "Dimensione file staged diversa dall'attesa ($stagedLen != $expectedBytes)" }
+        }
+        synchronized(writeLock) {
+            val wdb = writableDatabase
+            var busy = 1
+            for (attempt in 0 until 3) {
+                busy = wdb.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { c ->
+                    if (c.moveToFirst()) c.getInt(0) else 1
+                }
+                if (busy == 0) break
+                Thread.sleep(300L)
+            }
+            if (busy != 0) {
+                Log.w("CasaSync", "wal_checkpoint(TRUNCATE) pre-swap ha restituito busy=$busy")
+            }
+        }
+        val armed = swapArmedFile()
+        armed.parentFile?.mkdirs()
+        armed.writeText(stagedLen.toString(), Charsets.UTF_8)
+        ActivityLog.event("MacSync", "Swap armato per riavvio ($stagedLen byte)")
+        val curLen = appContext.getDatabasePath(DB_NAME).takeIf { it.exists() }?.length() ?: 0L
+        return stagedLen to curLen
+    }
+
+    fun cleanupSwappedBackup(): Long {
+        val mainDb = appContext.getDatabasePath(DB_NAME)
+        check(mainDb.exists() && mainDb.length() > 0L) { "Database principale non valido" }
+        val oldBak = oldBackupDbFile()
+        var freed = 0L
+        for (f in listOf(oldBak, File("${oldBak.path}-wal"), File("${oldBak.path}-shm"))) {
+            if (f.exists()) {
+                val len = f.length()
+                if (f.delete()) freed += len
+            }
+        }
+        ActivityLog.event("MacSync", "Backup DB precedente rimosso (${freed / (1024L * 1024L * 1024L)} GiB liberati)")
+        return freed
+    }
 
     fun stageRestoreChunk(stageId: String, offset: Long, bytes: ByteArray, expectedSha256: String?): Boolean {
         if (stageId.isBlank() || offset < 0L) return false
@@ -8518,9 +8569,71 @@ class ServerDatabase private constructor(context: Context) :
         @Volatile
         private var instance: ServerDatabase? = null
 
+        private fun applyArmedDatabaseSwapIfPending(appCtx: Context) {
+            val dbFile = appCtx.getDatabasePath(DB_NAME)
+            val parent = dbFile.parentFile ?: return
+            val staged = File(parent, "$DB_NAME.staged")
+            val armed = File(parent, "$DB_NAME.swap-armed")
+            val oldBak = File(parent, "$DB_NAME.old")
+            if (!armed.exists()) return
+            val expectedBytes = runCatching { armed.readText(Charsets.UTF_8).trim().toLongOrNull() ?: 0L }.getOrDefault(0L)
+            if (!staged.exists() || staged.length() <= 0L || (expectedBytes > 0L && staged.length() != expectedBytes)) {
+                Log.e("CasaSync", "Swap annullato: file staged non valido (${staged.length()} vs attesi $expectedBytes)")
+                runCatching { armed.delete() }
+                return
+            }
+            val sanityOk = runCatching {
+                SQLiteDatabase.openDatabase(staged.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { sdb ->
+                    val uv = sdb.rawQuery("PRAGMA user_version", null).use { if (it.moveToFirst()) it.getInt(0) else -1 }
+                    val profilesCnt = sdb.rawQuery("SELECT COUNT(*) FROM profiles", null).use { if (it.moveToFirst()) it.getLong(0) else 0L }
+                    val hasChannel = sdb.rawQuery("SELECT 1 FROM channels LIMIT 1", null).use { it.moveToFirst() }
+                    uv == DB_VERSION && profilesCnt >= 1L && hasChannel
+                }
+            }.getOrElse { err ->
+                Log.e("CasaSync", "Controllo pre-swap fallito su staged: ${err.message}", err)
+                false
+            }
+            if (!sanityOk) {
+                Log.e("CasaSync", "Swap annullato: controllo rapido su staged fallito (rollback su DB originale)")
+                runCatching { armed.delete() }
+                return
+            }
+            for (f in listOf(oldBak, File("${oldBak.path}-wal"), File("${oldBak.path}-shm"))) {
+                if (f.exists()) runCatching { f.delete() }
+            }
+            if (dbFile.exists() && !dbFile.renameTo(oldBak)) {
+                Log.e("CasaSync", "Swap annullato: impossibile spostare il DB originale in ${oldBak.name}")
+                runCatching { armed.delete() }
+                return
+            }
+            for (sidecar in listOf(File("${dbFile.path}-wal"), File("${dbFile.path}-shm"))) {
+                if (sidecar.exists()) runCatching { sidecar.delete() }
+            }
+            if (!staged.renameTo(dbFile)) {
+                Log.e("CasaSync", "Errore critico rename staged -> DB; ripristino backup originale")
+                if (oldBak.exists()) oldBak.renameTo(dbFile)
+                runCatching { armed.delete() }
+                return
+            }
+            for (extra in listOf(File("${staged.path}-wal"), File("${staged.path}-shm"), armed)) {
+                if (extra.exists()) runCatching { extra.delete() }
+            }
+            runCatching {
+                val mirrorFile = File(appCtx.noBackupFilesDir, "mirror-index-v1.db")
+                if (mirrorFile.exists()) mirrorFile.delete()
+                File("${mirrorFile.path}-wal").takeIf { it.exists() }?.delete()
+                File("${mirrorFile.path}-shm").takeIf { it.exists() }?.delete()
+            }
+            Log.i("CasaSync", "Swap database completato: nuovo DB=${dbFile.length()} byte, backup=${oldBak.length()} byte")
+        }
+
         fun get(context: Context): ServerDatabase =
             instance ?: synchronized(this) {
-                instance ?: ServerDatabase(context).also { instance = it }
+                instance ?: run {
+                    val appCtx = context.applicationContext
+                    applyArmedDatabaseSwapIfPending(appCtx)
+                    ServerDatabase(appCtx).also { instance = it }
+                }
             }
     }
 }

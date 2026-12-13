@@ -112,6 +112,13 @@ class MacSyncClient:
     def verify_staged(self) -> dict:
         return self._json("POST", "/api/system/mac-sync/restore/verify", timeout=180)
 
+    def arm_swap(self, expected_bytes: int = 0) -> dict:
+        payload = {"expectedBytes": expected_bytes} if expected_bytes > 0 else {}
+        return self._json("POST", "/api/system/mac-sync/restore/arm-swap", payload, timeout=60)
+
+    def cleanup_backup(self) -> dict:
+        return self._json("POST", "/api/system/mac-sync/restore/cleanup-backup", timeout=120)
+
     def pull_snapshot(
         self,
         out_path: Path,
@@ -274,6 +281,11 @@ def main() -> int:
 
     sub.add_parser("verify-staged")
 
+    p_arm = sub.add_parser("arm-swap")
+    p_arm.add_argument("--expected-bytes", type=int, default=0)
+
+    sub.add_parser("cleanup-backup")
+
     args = parser.parse_args()
     pin = _resolve_pin(args.pin)
     chunk_bytes = max(1, min(16, args.chunk_mb)) * 1024 * 1024
@@ -297,6 +309,10 @@ def main() -> int:
             print(json.dumps(client.push_staged(args.file, chunk_bytes=chunk_bytes, verify=not args.no_verify), indent=2))
         elif args.cmd == "verify-staged":
             print(json.dumps(client.verify_staged(), indent=2))
+        elif args.cmd == "arm-swap":
+            print(json.dumps(client.arm_swap(expected_bytes=args.expected_bytes), indent=2))
+        elif args.cmd == "cleanup-backup":
+            print(json.dumps(client.cleanup_backup(), indent=2))
     return 0
 
 

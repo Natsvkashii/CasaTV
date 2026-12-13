@@ -2124,6 +2124,8 @@ class CasaHttpServer(
                     put("autoVacuum", info.autoVacuum)
                     put("xtreamAccounts", xtAccounts)
                     put("xtreamHosts", xtHosts)
+                    put("stagedBytes", db.stagedBytes())
+                    put("oldBackupBytes", db.oldBackupBytes())
                     if (snapId != null) put("activeSnapshotId", snapId) else put("activeSnapshotId", JsonNull)
                     put("activeSnapshotStartedAtMs", snapAt)
                     put("activeSnapshotBytes", snapBytes)
@@ -2250,6 +2252,41 @@ class CasaHttpServer(
                     put("xtreamAccountsCount", v.xtreamAccountsCount)
                 },
             )
+        }
+
+        if (action == "restore" && parts.getOrNull(3) == "arm-swap" && session.method == Method.POST) {
+            val body = runCatching { session.jsonBody() }.getOrNull()
+            val expectedBytes = body?.long("expectedBytes") ?: 0L
+            return try {
+                val (stagedBytes, currentBytes) = db.armStagedSwap(expectedBytes)
+                jsonResponse(
+                    buildJsonObject {
+                        put("ok", true)
+                        put("armed", true)
+                        put("stagedBytes", stagedBytes)
+                        put("currentBytes", currentBytes)
+                    },
+                )
+            } catch (e: Exception) {
+                errorResponse(Response.Status.CONFLICT, e.message ?: "Impossibile armare lo swap")
+            }
+        }
+
+        if (action == "restore" && parts.getOrNull(3) == "cleanup-backup" && session.method == Method.POST) {
+            session.drainBodyIfPresent()
+            return try {
+                val deletedBytes = db.cleanupSwappedBackup()
+                val info = db.getDatabaseStorageInfo(context)
+                jsonResponse(
+                    buildJsonObject {
+                        put("ok", true)
+                        put("deletedBytes", deletedBytes)
+                        put("diskFreeBytes", info.diskFreeBytes)
+                    },
+                )
+            } catch (e: Exception) {
+                errorResponse(Response.Status.CONFLICT, e.message ?: "Impossibile eliminare il backup")
+            }
         }
 
         return errorResponse(Response.Status.NOT_FOUND, "Endpoint mac-sync non trovato")
