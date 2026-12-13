@@ -90,6 +90,20 @@ class PlaylistManager(context: Context) {
             db.savePlaylistRecord(failed)
             return@withContext failed
         }
+        if (existingByUrl == null) {
+            db.tryAbsorbDuplicateXtreamSource(url)?.let { coveredHost ->
+                ActivityLog.event("Import", "Account Xtream aggiunto al pool per $coveredHost · download evitato", "OK")
+                return@withContext PlaylistEntry(
+                    id = playlistId,
+                    name = cleanName,
+                    url = url,
+                    channelCount = 0,
+                    enabled = true,
+                    status = "ok",
+                    lastError = "Credenziale Xtream aggiunta al pool per $coveredHost (catalogo già presente)",
+                )
+            }
+        }
         val dlFile = try {
             downloadToTempFile(url)
         } catch (error: Exception) {
@@ -240,6 +254,20 @@ class PlaylistManager(context: Context) {
             contentHash = fingerprint,
         )
         val old = db.getPlaylist(playlistId)
+        if (old == null) {
+            db.tryAbsorbDuplicateXtreamSource(url, readHeadSample(file, 32_768), playlistId)?.let { coveredHost ->
+                ActivityLog.event("Import", "Account Xtream aggiunto al pool per $coveredHost · importazione duplicata evitata", "OK")
+                return PlaylistEntry(
+                    id = playlistId,
+                    name = name,
+                    url = url,
+                    channelCount = 0,
+                    enabled = true,
+                    status = "ok",
+                    lastError = "Credenziale Xtream aggiunta al pool per $coveredHost (catalogo già presente)",
+                )
+            }
+        }
         val fullHash = if (url.isNotBlank()) {
             val digest = java.security.MessageDigest.getInstance("SHA-256")
             file.inputStream().buffered().use { input ->

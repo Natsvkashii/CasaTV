@@ -555,6 +555,7 @@ class PlaylistImportEngine private constructor(context: Context) {
         val tStartMs = System.currentTimeMillis()
 
         try {
+            val isNewPlaylist = db.getPlaylist(playlistId)?.let { it.channelCount > 0 } != true
             workingFile = when (item) {
                 is QueuedImport.FileJob -> {
                     sourceUrl = item.sourceUrl
@@ -564,6 +565,22 @@ class PlaylistImportEngine private constructor(context: Context) {
                     sourceUrl = item.url
                     if (!sourceUrl.startsWith("http://", true) && !sourceUrl.startsWith("https://", true)) {
                         throw IllegalArgumentException("Indirizzo non valido (deve iniziare con http:// o https://)")
+                    }
+                    if (isNewPlaylist) {
+                        db.tryAbsorbDuplicateXtreamSource(sourceUrl, "", playlistId)?.let { coveredHost ->
+                            db.deletePlaylistIfEmpty(playlistId)
+                            val msg = "Credenziale Xtream aggiunta al pool per $coveredHost (catalogo già presente)"
+                            ActivityLog.event("Import", "Account Xtream salvato per $coveredHost · download evitato", "OK")
+                            updateJob(jobId) {
+                                it.copy(
+                                    phase = "done",
+                                    percent = 100,
+                                    statusMessage = msg,
+                                    finishedAt = System.currentTimeMillis() / 1000,
+                                )
+                            }
+                            return
+                        }
                     }
                     updateJob(jobId) {
                         it.copy(phase = "downloading", statusMessage = "Download playlist in corso…")
@@ -626,6 +643,24 @@ class PlaylistImportEngine private constructor(context: Context) {
                 val n = r.read(buf)
                 if (n <= 0) "" else String(buf, 0, n)
             }.removePrefix("\uFEFF")
+
+            if (isNewPlaylist) {
+                db.tryAbsorbDuplicateXtreamSource(sourceUrl, firstSample, playlistId)?.let { coveredHost ->
+                    db.deletePlaylistIfEmpty(playlistId)
+                    val msg = "Credenziale Xtream aggiunta al pool per $coveredHost (catalogo già presente)"
+                    ActivityLog.event("Import", "Account Xtream salvato per $coveredHost · importazione evitata", "OK")
+                    updateJob(jobId) {
+                        it.copy(
+                            phase = "done",
+                            bytesProcessed = totalBytes,
+                            percent = 100,
+                            statusMessage = msg,
+                            finishedAt = System.currentTimeMillis() / 1000,
+                        )
+                    }
+                    return
+                }
+            }
 
             val partsDoneCounter = AtomicInteger(0)
             val bytesReadCounter = AtomicLong(0L)

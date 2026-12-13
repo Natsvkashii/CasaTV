@@ -2289,6 +2289,25 @@ class CasaHttpServer(
             }
         }
 
+        if (action == "optimize-catalog" && session.method == Method.POST) {
+            session.drainBodyIfPresent()
+            val fixedImporting = db.finalizeStaleImportingPlaylists()
+            val droppedIdx = db.dropRedundantIndexes()
+            db.invalidateCatalogStatsCache()
+            bgScope.launch { runCatching { db.warmCatalogStats() } }
+            val sweepStarted = it.casatv.server.core.StreamHealthManager.get(context).triggerXtreamSweepAsync(250)
+            val consolidationStarted = it.casatv.server.core.AutonomousSourceManager.get(context).triggerHostConsolidationAsync()
+            return jsonResponse(
+                buildJsonObject {
+                    put("ok", true)
+                    put("fixedImporting", fixedImporting)
+                    put("droppedIdx", droppedIdx)
+                    put("sweepStarted", sweepStarted)
+                    put("consolidationStarted", consolidationStarted)
+                },
+            )
+        }
+
         return errorResponse(Response.Status.NOT_FOUND, "Endpoint mac-sync non trovato")
     }
 

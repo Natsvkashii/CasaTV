@@ -7154,6 +7154,272 @@ class ServerDatabase private constructor(context: Context) :
         if (xtreamAccountsLoaded) reloadXtreamHostCache(normHost)
     }
 
+    data class ConsolidationStepResult(
+        val merged: Boolean,
+        val remainingDuplicates: Int,
+        val movedRows: Int,
+        val message: String,
+    )
+
+    fun invalidateCatalogStatsCache() {
+        invalidateCatalogCache()
+    }
+
+    fun finalizeStaleImportingPlaylists(): Int {
+        var fixed = 0
+        timedWriteLock("finalizeStaleImportingPlaylists") {
+            val wdb = writableDatabase
+            wdb.compileStatement(
+                "UPDATE playlists SET status = 'ok', last_error = '' WHERE status = 'importing' AND channel_count > 0",
+            ).use { st -> fixed += st.executeUpdateDelete() }
+            wdb.compileStatement(
+                "UPDATE playlists SET status = 'error', last_error = 'Importazione interrotta' WHERE status = 'importing' AND channel_count = 0",
+            ).use { st -> fixed += st.executeUpdateDelete() }
+        }
+        if (fixed > 0) {
+            disabledPlaylistsCache = null
+            ActivityLog.event("Catalogo", "Finalizzate $fixed importazioni sospese", "OK")
+        }
+        return fixed
+    }
+
+    fun dropRedundantIndexes(): Boolean {
+        return runCatching {
+            timedWriteLock("dropRedundantIndexes") {
+                writableDatabase.execSQL("DROP INDEX IF EXISTS idx_channels_category")
+            }
+            ActivityLog.event("Catalogo", "Rimosso indice ridondante idx_channels_category", "OK")
+            true
+        }.getOrDefault(false)
+    }
+
+    fun deletePlaylistIfEmpty(playlistId: String) {
+        if (playlistId.isBlank()) return
+        timedWriteLock("deletePlaylistIfEmpty") {
+            writableDatabase.compileStatement(
+                """
+                DELETE FROM playlists
+                WHERE id = ? AND channel_count = 0
+                  AND NOT EXISTS (SELECT 1 FROM playlist_channels WHERE playlist_id = ?)
+                """.trimIndent(),
+            ).use { st ->
+                st.bindString(1, playlistId)
+                st.bindString(2, playlistId)
+                st.executeUpdateDelete()
+            }
+        }
+        disabledPlaylistsCache = null
+    }
+
+    fun tryAbsorbDuplicateXtreamSource(
+        sourceUrl: String,
+        sampleText: String = "",
+        excludePlaylistId: String = "",
+    ): String? {
+        val harvested = LinkedHashMap<String, XtreamAccountRow>(16)
+        val hostCounts = LinkedHashMap<String, Int>(4)
+
+        if (sourceUrl.isNotBlank()) {
+            parseXtreamPlaylistUrl(sourceUrl, excludePlaylistId)?.let { acc ->
+                harvested["${acc.host}|${acc.username}|${acc.password}"] = acc
+                hostCounts[acc.host] = (hostCounts[acc.host] ?: 0) + 10
+            }
+        }
+        if (sampleText.isNotBlank()) {
+            var inspected = 0
+            for (rawLine in sampleText.lineSequence()) {
+                val trimmed = rawLine.trim()
+                if (!trimmed.startsWith("http://", true) && !trimmed.startsWith("https://", true)) continue
+                parseXtreamUrlParts(trimmed)?.let { parts ->
+                    harvested.putIfAbsent(
+                        "${parts.host}|${parts.username}|${parts.password}",
+                        XtreamAccountRow(
+                            host = parts.host,
+                            scheme = parts.scheme,
+                            username = parts.username,
+                            password = parts.password,
+                            playlistId = excludePlaylistId,
+                            addedAt = System.currentTimeMillis() / 1000L,
+                        ),
+                    )
+                    hostCounts[parts.host] = (hostCounts[parts.host] ?: 0) + 1
+                }
+                inspected++
+                if (inspected >= 40) break
+            }
+        }
+        if (harvested.isNotEmpty()) {
+            runCatching { upsertXtreamAccountsBatch(harvested.values) }
+        }
+        val dominantHost = hostCounts.maxByOrNull { it.value }?.key ?: return null
+        return if (countActiveOrImportingPlaylistsForHost(dominantHost, excludePlaylistId) >= 1) {
+            dominantHost
+        } else {
+            null
+        }
+    }
+
+    private fun dominantXtreamHostForPlaylist(pl: PlaylistEntry, rdb: SQLiteDatabase): String? {
+        if (pl.url.isNotBlank()) {
+            parseXtreamPlaylistUrl(pl.url, pl.id)?.let { return it.host }
+        }
+        if (pl.channelCount <= 0) return null
+        val counts = LinkedHashMap<String, Int>(2)
+        val foundAccounts = LinkedHashMap<String, XtreamAccountRow>(4)
+        runCatching {
+            rdb.rawQuery(
+                """
+                SELECT c.url FROM playlist_channels pc
+                JOIN channels c ON c.id = pc.channel_id
+                WHERE pc.playlist_id = ?
+                LIMIT 5
+                """.trimIndent(),
+                arrayOf(pl.id),
+            ).use { cur ->
+                while (cur.moveToNext()) {
+                    val u = cur.getString(0).orEmpty()
+                    parseXtreamUrlParts(u)?.let { parts ->
+                        counts[parts.host] = (counts[parts.host] ?: 0) + 1
+                        foundAccounts.putIfAbsent(
+                            "${parts.host}|${parts.username}|${parts.password}",
+                            XtreamAccountRow(
+                                host = parts.host,
+                                scheme = parts.scheme,
+                                username = parts.username,
+                                password = parts.password,
+                                playlistId = pl.id,
+                                addedAt = System.currentTimeMillis() / 1000L,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        if (foundAccounts.isNotEmpty()) {
+            runCatching { upsertXtreamAccountsBatch(foundAccounts.values) }
+        }
+        return counts.maxByOrNull { it.value }?.key
+    }
+
+    fun consolidateOneDuplicateHostPlaylist(shouldPause: () -> Boolean): ConsolidationStepResult {
+        if (isCatalogFrozen() || catalogBusy || directImport.get()) {
+            return ConsolidationStepResult(false, 0, 0, "busy")
+        }
+        val rdb = readableDatabase
+        val pls = listPlaylists()
+        val byHost = LinkedHashMap<String, MutableList<PlaylistEntry>>()
+        for (pl in pls) {
+            if (shouldPause()) return ConsolidationStepResult(false, 0, 0, "paused")
+            val host = dominantXtreamHostForPlaylist(pl, rdb) ?: continue
+            byHost.getOrPut(host) { ArrayList() }.add(pl)
+        }
+        val duplicateGroups = byHost.entries.filter { it.value.size > 1 }
+        if (duplicateGroups.isEmpty()) {
+            return ConsolidationStepResult(false, 0, 0, "done")
+        }
+        val totalDuplicatePlaylists = duplicateGroups.sumOf { it.value.size - 1 }
+        val targetGroup = duplicateGroups.first()
+        val host = targetGroup.key
+        val sorted = targetGroup.value.sortedWith(
+            compareByDescending<PlaylistEntry> { it.enabled }
+                .thenByDescending { it.status == "ok" }
+                .thenByDescending { it.channelCount }
+                .thenBy { it.id },
+        )
+        val canonical = sorted.first()
+        val dup = sorted[1]
+        var moved = 0
+        val chunk = ArrayList<Pair<String, Int>>(5_000)
+
+        while (true) {
+            if (shouldPause()) {
+                return ConsolidationStepResult(false, totalDuplicatePlaylists, moved, "paused")
+            }
+            chunk.clear()
+            rdb.rawQuery(
+                "SELECT channel_id, position FROM playlist_channels WHERE playlist_id = ? LIMIT 5000",
+                arrayOf(dup.id),
+            ).use { cur ->
+                while (cur.moveToNext()) {
+                    chunk.add(cur.getString(0) to cur.getInt(1))
+                }
+            }
+            if (chunk.isEmpty()) break
+
+            timedWriteLock("consolidateHostPlaylist") {
+                val wdb = writableDatabase
+                wdb.beginTransaction()
+                try {
+                    wdb.compileStatement(
+                        "INSERT OR IGNORE INTO playlist_channels(playlist_id, channel_id, position) VALUES (?, ?, ?)",
+                    ).use { ins ->
+                        wdb.compileStatement(
+                            "DELETE FROM playlist_channels WHERE playlist_id = ? AND channel_id = ?",
+                        ).use { del ->
+                            for ((chId, pos) in chunk) {
+                                ins.clearBindings()
+                                ins.bindString(1, canonical.id)
+                                ins.bindString(2, chId)
+                                ins.bindLong(3, pos.toLong())
+                                ins.execute()
+
+                                del.clearBindings()
+                                del.bindString(1, dup.id)
+                                del.bindString(2, chId)
+                                del.execute()
+                            }
+                        }
+                    }
+                    wdb.setTransactionSuccessful()
+                } finally {
+                    wdb.endTransaction()
+                }
+            }
+            moved += chunk.size
+            if (moved % 50_000 == 0) {
+                runCatching { checkpointWal(truncate = false) }
+            }
+            runCatching { Thread.sleep(80L) }
+        }
+
+        timedWriteLock("consolidateHostPlaylistFinish") {
+            val wdb = writableDatabase
+            wdb.beginTransaction()
+            try {
+                wdb.execSQL("UPDATE channels SET playlist_id = ? WHERE playlist_id = ?", arrayOf(canonical.id, dup.id))
+                wdb.execSQL("DELETE FROM playlists WHERE id = ?", arrayOf(dup.id))
+                val newCount = wdb.rawQuery(
+                    "SELECT COUNT(*) FROM playlist_channels WHERE playlist_id = ?",
+                    arrayOf(canonical.id),
+                ).use { if (it.moveToFirst()) it.getInt(0) else canonical.channelCount }
+                wdb.execSQL("UPDATE playlists SET channel_count = ? WHERE id = ?", arrayOf(newCount, canonical.id))
+                wdb.setTransactionSuccessful()
+            } finally {
+                wdb.endTransaction()
+            }
+        }
+        disabledPlaylistsCache = null
+        runCatching { checkpointWal(truncate = false) }
+        ActivityLog.event("Catalogo", "Accorpata playlist '${dup.name}' in '${canonical.name}' ($host, $moved collegamenti)", "OK")
+        return ConsolidationStepResult(true, totalDuplicatePlaylists - 1, moved, "merged:${dup.id}->${canonical.id}")
+    }
+
+    fun deleteXtreamAccount(host: String, username: String, password: String): Int {
+        val normHost = host.trim().lowercase(Locale.US)
+        val deleted = timedWriteLock("deleteXtreamAccount") {
+            writableDatabase.compileStatement(
+                "DELETE FROM xtream_accounts WHERE host = ? AND username = ? AND password = ?",
+            ).use { st ->
+                st.bindString(1, normHost)
+                st.bindString(2, username)
+                st.bindString(3, password)
+                st.executeUpdateDelete()
+            }
+        }
+        if (xtreamAccountsLoaded) reloadXtreamHostCache(normHost)
+        return deleted
+    }
+
     fun markXtreamAccountCooldown(
         host: String,
         username: String,
@@ -7367,21 +7633,23 @@ class ServerDatabase private constructor(context: Context) :
         )
     }
 
-    fun countActiveOrImportingPlaylistsForHost(host: String): Int {
+    fun countActiveOrImportingPlaylistsForHost(host: String, excludePlaylistId: String = ""): Int {
         val cleanHost = host.trim().lowercase(Locale.US)
         if (cleanHost.isEmpty()) return 0
         val hostNoPort = cleanHost.substringBefore(':')
         var count = 0
         readableDatabase.rawQuery(
             """
-            SELECT url, name FROM playlists
+            SELECT id, url, name FROM playlists
             WHERE enabled = 1 AND ((status = 'ok' AND channel_count > 0) OR status = 'importing')
             """.trimIndent(),
             null,
         ).use { c ->
             while (c.moveToNext()) {
-                val rawUrl = c.getString(0).orEmpty()
-                val rawName = c.getString(1).orEmpty().lowercase(Locale.US)
+                val pid = c.getString(0).orEmpty()
+                if (excludePlaylistId.isNotBlank() && pid == excludePlaylistId) continue
+                val rawUrl = c.getString(1).orEmpty()
+                val rawName = c.getString(2).orEmpty().lowercase(Locale.US)
                 val uriHost = if (rawUrl.isNotBlank()) {
                     runCatching {
                         val u = URI(rawUrl)
@@ -8617,6 +8885,13 @@ class ServerDatabase private constructor(context: Context) :
             }
             for (extra in listOf(File("${staged.path}-wal"), File("${staged.path}-shm"), armed)) {
                 if (extra.exists()) runCatching { extra.delete() }
+            }
+            runCatching {
+                SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READWRITE).use { wdb ->
+                    wdb.execSQL(
+                        "DELETE FROM search_meta WHERE key IN ('catalog_stats_v1', 'catalog_stats_v2', 'live_canon_version', 'live_canon_max_rowid')",
+                    )
+                }
             }
             runCatching {
                 val mirrorFile = File(appCtx.noBackupFilesDir, "mirror-index-v1.db")

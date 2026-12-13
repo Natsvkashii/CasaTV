@@ -516,11 +516,10 @@ class StreamHealthManager private constructor(context: Context) {
                 )
             when {
                 isHardDead -> {
-                    db.markXtreamAccountCooldown(
+                    db.deleteXtreamAccount(
                         host = acc.host,
                         username = acc.username,
                         password = acc.password,
-                        cooldownSec = 86400L,
                     )
                     revokedCount++
                 }
@@ -545,7 +544,7 @@ class StreamHealthManager private constructor(context: Context) {
             }
             delay(250L)
         }
-        val msg = "Sweep credenziali Xtream: $okCount attive, $revokedCount scadute/revocate sospese, $cooldownCount in cooldown"
+        val msg = "Sweep credenziali Xtream: $okCount attive, $revokedCount scadute/revocate eliminate, $cooldownCount in cooldown"
         Log.i("CasaHealth", msg)
         ActivityLog.event("Analisi",msg,"OK")
         return msg

@@ -79,6 +79,10 @@ class AutonomousSourceManager private constructor(context: Context) {
     private val activeDownloadUrls = ConcurrentHashMap<String, String>()
     private val hostBackoffUntilMs = ConcurrentHashMap<String, Long>()
     private val dedupeState = AtomicReference(DedupeRunSnapshot())
+    private val hostConsolidationRunning = AtomicBoolean(false)
+    @Volatile
+    private var hostConsolidationDone = false
+    private var lastHostConsolidationAttemptMs = 0L
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val dedupeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -111,6 +115,7 @@ class AutonomousSourceManager private constructor(context: Context) {
                     Log.w(TAG, "Worker tick error: ${err.message}")
                 }
                 maybeScheduleAutoDedupe()
+                maybeScheduleHostConsolidation()
                 val sleepMs = if (wakeSignal.getAndSet(false)) 800L else 12_000L
                 var waited = 0L
                 while (waited < sleepMs && isActive) {
@@ -815,11 +820,57 @@ class AutonomousSourceManager private constructor(context: Context) {
         return h
     }
 
+    private fun maybeScheduleHostConsolidation() {
+        if (hostConsolidationDone || hostConsolidationRunning.get()) return
+        if (isPlaybackBusy() || db.isCatalogFrozen() || db.catalogBusy || db.directImport.get()) return
+        if (PlaylistImportEngine.get(app).hasActiveImport()) return
+        val now = System.currentTimeMillis()
+        if (now - lastHostConsolidationAttemptMs < 60_000L) return
+        lastHostConsolidationAttemptMs = now
+        triggerHostConsolidationAsync()
+    }
+
+    fun triggerHostConsolidationAsync(): Boolean {
+        if (db.isCatalogFrozen() || db.catalogBusy || db.directImport.get()) return false
+        if (!hostConsolidationRunning.compareAndSet(false, true)) return false
+        dedupeScope.launch {
+            try {
+                while (true) {
+                    if (isPlaybackBusy() || db.isCatalogFrozen() || db.catalogBusy || db.directImport.get() ||
+                        PlaylistImportEngine.get(app).hasActiveImport()
+                    ) {
+                        delay(30_000L)
+                        continue
+                    }
+                    val step = db.consolidateOneDuplicateHostPlaylist(
+                        shouldPause = {
+                            isPlaybackBusy() || db.isCatalogFrozen() || db.catalogBusy ||
+                                db.directImport.get() || PlaylistImportEngine.get(app).hasActiveImport()
+                        },
+                    )
+                    if (step.message == "done" || step.remainingDuplicates <= 0 && step.merged) {
+                        if (step.remainingDuplicates <= 0) {
+                            hostConsolidationDone = true
+                            db.invalidateCatalogStatsCache()
+                            break
+                        }
+                    }
+                    delay(if (step.merged) 500L else 15_000L)
+                }
+            } catch (err: Throwable) {
+                Log.w(TAG, "Host consolidation error: ${err.message}")
+            } finally {
+                hostConsolidationRunning.set(false)
+            }
+        }
+        return true
+    }
+
     companion object {
         private const val TAG = "CasaAutoSource"
         private const val MAX_CONCURRENT_DOWNLOADS = 3
         private const val MAX_IMPORT_BACKPRESSURE = 3
-        private const val MAX_HEALTHY_PLAYLISTS_PER_XTREAM_HOST = 4
+        private const val MAX_HEALTHY_PLAYLISTS_PER_XTREAM_HOST = 1
         private const val HOST_BACKOFF_MS = 25_000L
         private const val AUTO_DEDUPE_INTERVAL_SEC = 86_400L
 
