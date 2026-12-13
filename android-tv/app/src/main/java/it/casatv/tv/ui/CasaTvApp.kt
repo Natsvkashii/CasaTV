@@ -30,8 +30,10 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import it.casatv.tv.BuildConfig
 import it.casatv.tv.data.UpdateInfo
 import it.casatv.tv.ui.components.TvButton
+import it.casatv.tv.ui.screens.DeckPreviewShellScreen
 import it.casatv.tv.ui.theme.CasaBorder
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -193,13 +195,23 @@ fun CasaTvApp(vm: MainViewModel) {
                                 .fillMaxSize()
                                 .padding(top = 10.dp, bottom = 10.dp),
                         ) {
-                            TvModeScreen(
-                                vm = vm,
-                                onOpenSettings = { inSettings = true },
-                                onOpenRecordings = { inRecordings = true },
-                                onOpenHistory = { inHistory = true },
-                                onOpenUpdate = { vm.checkForUpdates(silent = false) },
-                            )
+                            if (BuildConfig.IS_PREVIEW_DECK) {
+                                DeckPreviewShellScreen(
+                                    vm = vm,
+                                    onOpenSettings = { inSettings = true },
+                                    onOpenRecordings = { inRecordings = true },
+                                    onOpenHistory = { inHistory = true },
+                                    onOpenUpdate = { vm.checkForUpdates(silent = false) },
+                                )
+                            } else {
+                                TvModeScreen(
+                                    vm = vm,
+                                    onOpenSettings = { inSettings = true },
+                                    onOpenRecordings = { inRecordings = true },
+                                    onOpenHistory = { inHistory = true },
+                                    onOpenUpdate = { vm.checkForUpdates(silent = false) },
+                                )
+                            }
                         }
                     }
                 }

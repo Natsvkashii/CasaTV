@@ -5,8 +5,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
@@ -1062,6 +1064,35 @@ class CasaApi {
         }.toString().toRequestBody(JSON_MEDIA_TYPE)
         request(baseUrl, "/api/settings/change-pin", "POST", body)
         Unit
+    }
+
+    suspend fun epgCountries(): EpgCountriesResponse =
+        getJson(baseUrl, "/api/epg/countries")
+
+    suspend fun setEpgCountries(countries: List<String>): EpgCountriesResponse {
+        val body = buildJsonObject {
+            putJsonArray("countries") {
+                countries.forEach { add(it.trim().uppercase()) }
+            }
+        }.toString().toRequestBody(JSON_MEDIA_TYPE)
+        return sendJson(baseUrl, "/api/epg/countries", "POST", body)
+    }
+
+    suspend fun triggerEpgRefresh(): EpgRefreshResponse =
+        sendJson(baseUrl, "/api/epg/refresh", "POST", EMPTY_BODY)
+
+    suspend fun epgDeckGuide(
+        countries: List<String>? = null,
+        hours: Int = 6,
+        limit: Int = 60,
+    ): EpgDeckGuideResponse {
+        val query = HashMap<String, String>()
+        query["hours"] = hours.coerceIn(1, 24).toString()
+        query["limit"] = limit.coerceIn(10, 120).toString()
+        if (!countries.isNullOrEmpty()) {
+            query["countries"] = countries.joinToString(",") { it.trim().uppercase() }
+        }
+        return getJson(baseUrl, "/api/epg/guide", query)
     }
 
     companion object {

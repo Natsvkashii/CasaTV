@@ -12,6 +12,7 @@ import it.casatv.server.core.ActivityLog
 import it.casatv.server.core.ClientRow
 import it.casatv.server.core.DiagnosticCodes
 import it.casatv.server.core.DiagnosticLogInput
+import it.casatv.server.core.EpgManager
 import it.casatv.server.core.IptvChannel
 import it.casatv.server.core.LogoCache
 import it.casatv.server.core.M3uParser
@@ -62,6 +63,8 @@ import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
@@ -84,6 +87,7 @@ class CasaHttpServer(
     private val logoCache = LogoCache.getInstance(context)
     private val liveRelay = LiveRelayManager(context)
     private val timeshift = TimeshiftManager(context, liveRelay)
+    private val epg = EpgManager.get(context)
     private val diag = ServerDiagnosticLogger.get(context)
     private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val vodHttpClient = okhttp3.OkHttpClient.Builder()
@@ -494,7 +498,7 @@ class CasaHttpServer(
                 put("series", summary.series)
                 put("vodTotal", summary.movies + summary.series)
                 put("totalItems", summary.totalItems)
-                put("epg", false)
+                put("epg", epg.summary().active)
             },
         )
     }
@@ -578,6 +582,7 @@ class CasaHttpServer(
                         )
                     }
                 }
+                val epgSummary = epg.summary()
                 putJsonObject("stats") {
                     put("channels", summary.liveChannels)
                     put("allChannels", summary.liveChannels)
@@ -589,17 +594,22 @@ class CasaHttpServer(
                     put("totalItems", summary.totalItems)
                     put("favorites", favorites)
                     put("hidden", 0)
-                    put("epgPrograms", 0)
+                    put("epgPrograms", epgSummary.programs)
                     put("countries", summary.countries)
                 }
                 put("facets", facetsJson(lang))
                 put("defaultCountry", profile.country)
                 put("activeProfile", profileJson(profile, lang))
                 putJsonObject("epg") {
-                    put("sources", 0)
-                    put("programs", 0)
-                    put("matchedChannels", 0)
-                    put("active", false)
+                    put("sources", epgSummary.sources)
+                    put("programs", epgSummary.programs)
+                    put("matchedChannels", epgSummary.matchedChannels)
+                    put("active", epgSummary.active)
+                    put("refreshing", epgSummary.refreshing)
+                    putOrNull("lastUpdate", epgSummary.lastUpdateSec)
+                    putJsonArray("selectedCountries") {
+                        epgSummary.selectedCountries.forEach { add(it) }
+                    }
                 }
                 put("adminDefaultPin", Prefs.isAdminPinDefault(context))
                 putJsonObject("catalog") {
@@ -839,7 +849,7 @@ class CasaHttpServer(
                         putOrNull("preferredUrl", db.getPreferredSource(groupKey))
                     })
                 }
-                parts.getOrNull(2) == "epg" -> jsonResponse(emptyEpgJson(iptvChannel.id))
+                parts.getOrNull(2) == "epg" -> jsonResponse(channelEpgJson(iptvChannel))
                 parts.getOrNull(2) == "played" && session.method == Method.POST -> {
                     session.drainBodyIfPresent()
                     bgScope.launch { runCatching { db.markPlayed(profile.id, iptvChannel.id) } }
@@ -2460,9 +2470,11 @@ class CasaHttpServer(
                         "catalog",
                         Prefs.playlistLastImport(context).takeIf { it > 0 }?.let { JsonPrimitive(it) } ?: JsonNull,
                     )
-                    put("epg", JsonNull)
+                    val epgSnap = epg.summary()
+                    putOrNull("epg", epgSnap.lastUpdateSec)
                     put("ingest", JsonNull)
                 }
+                val epgSummaryForSystem = epg.summary()
                 putJsonObject("stats") {
                     put("channels", summary.liveChannels)
                     put("allChannels", summary.liveChannels)
@@ -2474,7 +2486,7 @@ class CasaHttpServer(
                     put("totalItems", summary.totalItems)
                     put("favorites", favorites)
                     put("hidden", 0)
-                    put("epgPrograms", 0)
+                    put("epgPrograms", epgSummaryForSystem.programs)
                     put("countries", summary.countries)
                 }
                 putJsonArray("devices") {
@@ -2848,18 +2860,196 @@ class CasaHttpServer(
     }
 
     private fun epgRoutes(session: IHTTPSession, parts: List<String>): Response {
-        if (parts.getOrNull(1) == "guide") {
-            val nowSec = System.currentTimeMillis() / 1000
-            return jsonResponse(
-                buildJsonObject {
-                    put("from", nowSec)
-                    put("to", nowSec)
-                    putJsonArray("channels") {}
-                    putJsonArray("programs") {}
-                },
-            )
+        return when (parts.getOrNull(1)) {
+            "countries" -> when (session.method) {
+                Method.GET -> jsonResponse(epgCountriesJson())
+                Method.POST -> {
+                    val body = session.jsonBody()
+                    val parsed = body["countries"]?.jsonArray
+                        ?.mapNotNull { runCatching { it.jsonPrimitive.contentOrNull }.getOrNull() }
+                        ?: session.parm("countries").split(",").filter { it.isNotBlank() }
+                    epg.setSelectedCountries(parsed, triggerRefresh = true)
+                    jsonResponse(epgCountriesJson())
+                }
+                else -> errorResponse(Response.Status.METHOD_NOT_ALLOWED, "Metodo non consentito")
+            }
+            "refresh" -> {
+                session.drainBodyIfPresent()
+                val started = epg.refreshSelectedCountriesAsync(force = true)
+                val snap = epg.summary()
+                jsonResponse(
+                    buildJsonObject {
+                        put("ok", true)
+                        put("started", started)
+                        put("refreshing", snap.refreshing)
+                        putJsonArray("selectedCountries") {
+                            snap.selectedCountries.forEach { add(it) }
+                        }
+                    },
+                )
+            }
+            "status" -> jsonResponse(epgStatusJson())
+            "guide" -> {
+                val nowSec = System.currentTimeMillis() / 1000
+                val hours = (session.parm("hours").toIntOrNull() ?: 6).coerceIn(1, 24)
+                val limit = (session.parm("limit").toIntOrNull() ?: 60).coerceIn(10, 120)
+                val reqCountries = session.parm("countries")
+                    .split(",")
+                    .map { it.trim().uppercase(Locale.ROOT) }
+                    .filter { it.length == 2 }
+                    .takeIf { it.isNotEmpty() }
+                val fromSec = nowSec - 1800L
+                val toSec = nowSec + hours * 3600L
+                val result = epg.buildGuide(
+                    requestedCountries = reqCountries,
+                    fromSec = fromSec,
+                    toSec = toSec,
+                    perCountryLimit = limit,
+                )
+                val snap = epg.summary()
+                val base = baseUrl(session)
+                jsonResponse(
+                    buildJsonObject {
+                        put("from", result.fromSec)
+                        put("to", result.toSec)
+                        put("serverNow", nowSec)
+                        put("refreshing", snap.refreshing)
+                        putJsonArray("selectedCountries") {
+                            result.selectedCountries.forEach { add(it) }
+                        }
+                        putJsonArray("supportedCountries") {
+                            epg.supportedCountries().forEach { feed ->
+                                add(
+                                    buildJsonObject {
+                                        put("code", feed.code)
+                                        put("name", feed.name)
+                                        put("timezone", feed.timezone)
+                                    },
+                                )
+                            }
+                        }
+                        putJsonArray("channels") {
+                            for (entry in result.channels) {
+                                val nowProg = entry.programs.firstOrNull { it.startSec <= nowSec && it.stopSec > nowSec }
+                                val nextProg = entry.programs.firstOrNull { it.startSec > nowSec }
+                                val encodedId = URLEncoder.encode(entry.channel.id, "UTF-8").replace("+", "%20")
+                                val logoUrl = entry.channel.logo?.takeIf { it.isNotBlank() }?.let { "$base/logo/$encodedId" }
+                                add(
+                                    buildJsonObject {
+                                        put("id", entry.channel.id)
+                                        put("name", entry.channel.name)
+                                        putOrNull("logo", logoUrl)
+                                        put("country", entry.country)
+                                        put("originTimezone", entry.originTimezone)
+                                        put("category", entry.channel.category)
+                                        putOrNull("tvgId", entry.channel.tvgId.takeIf { it.isNotBlank() })
+                                        put("url", entry.channel.url)
+                                        put("sourceCount", entry.channel.sourceCount)
+                                        putJsonArray("availableLanguageFlags") {
+                                            entry.channel.availableLanguageFlags.forEach { add(it) }
+                                        }
+                                        put("now", nowProg?.let { epgProgramJson(entry.channel.id, it) } ?: JsonNull)
+                                        put("next", nextProg?.let { epgProgramJson(entry.channel.id, it) } ?: JsonNull)
+                                        putJsonArray("programs") {
+                                            entry.programs.forEach { add(epgProgramJson(entry.channel.id, it)) }
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                        putJsonArray("programs") {
+                            for (entry in result.channels) {
+                                for (prog in entry.programs) {
+                                    add(epgProgramJson(entry.channel.id, prog))
+                                }
+                            }
+                        }
+                    },
+                )
+            }
+            else -> maintenance(session, parts)
         }
-        return maintenance(session, parts)
+    }
+
+    private fun epgCountriesJson(): JsonObject {
+        val snap = epg.summary()
+        val feeds = epg.feedStatuses()
+        return buildJsonObject {
+            putJsonArray("selected") {
+                snap.selectedCountries.forEach { add(it) }
+            }
+            putJsonArray("supported") {
+                epg.supportedCountries().forEach { feed ->
+                    add(
+                        buildJsonObject {
+                            put("code", feed.code)
+                            put("name", feed.name)
+                            put("timezone", feed.timezone)
+                        },
+                    )
+                }
+            }
+            putJsonArray("feeds") {
+                feeds.forEach { feed ->
+                    add(
+                        buildJsonObject {
+                            put("country", feed.country)
+                            put("name", feed.name)
+                            put("timezone", feed.timezone)
+                            put("fetchedAt", feed.fetchedAt)
+                            put("channelCount", feed.channelCount)
+                            put("programCount", feed.programCount)
+                            put("status", feed.status)
+                            put("error", feed.error)
+                        },
+                    )
+                }
+            }
+            put("refreshing", snap.refreshing)
+            put("programs", snap.programs)
+        }
+    }
+
+    private fun epgStatusJson(): JsonObject {
+        val snap = epg.summary()
+        return buildJsonObject {
+            put("active", snap.active)
+            put("refreshing", snap.refreshing)
+            put("sources", snap.sources)
+            put("programs", snap.programs)
+            put("matchedChannels", snap.matchedChannels)
+            putOrNull("lastUpdate", snap.lastUpdateSec)
+            putJsonArray("selectedCountries") {
+                snap.selectedCountries.forEach { add(it) }
+            }
+        }
+    }
+
+    private fun epgProgramJson(channelId: String, prog: EpgManager.EpgProgram): JsonObject = buildJsonObject {
+        put("channelId", channelId)
+        put("title", prog.title)
+        put("description", prog.description)
+        put("category", prog.category)
+        put("start", prog.startSec)
+        put("stop", prog.stopSec)
+        putOrNull("icon", prog.iconUrl.takeIf { it.isNotBlank() })
+    }
+
+    private fun channelEpgJson(channel: IptvChannel): JsonObject {
+        val nowSec = System.currentTimeMillis() / 1000
+        val matched = epg.channelEpg(channel, nowSec) ?: return emptyEpgJson(channel.id)
+        val (originTz, list) = matched
+        val nowProg = list.firstOrNull { it.startSec <= nowSec && it.stopSec > nowSec }
+        val nextProg = list.firstOrNull { it.startSec > nowSec }
+        return buildJsonObject {
+            put("channelId", channel.id)
+            put("originTimezone", originTz)
+            put("now", nowProg?.let { epgProgramJson(channel.id, it) } ?: JsonNull)
+            put("next", nextProg?.let { epgProgramJson(channel.id, it) } ?: JsonNull)
+            putJsonArray("upcoming") {
+                list.forEach { add(epgProgramJson(channel.id, it)) }
+            }
+        }
     }
 
     private fun maintenance(session: IHTTPSession, parts: List<String>): Response {

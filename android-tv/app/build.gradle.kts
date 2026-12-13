@@ -16,6 +16,7 @@ android {
         versionCode = 2612016
         versionName = "26.12.016"
         buildConfigField("String", "GITHUB_REPO", "\"Natsvkashii/CasaTV\"")
+        buildConfigField("Boolean", "IS_PREVIEW_DECK", "false")
 
         vectorDrawables {
             useSupportLibrary = true
@@ -39,6 +40,13 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
+        }
+        create("preview") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".preview"
+            versionNameSuffix = "-preview"
+            buildConfigField("Boolean", "IS_PREVIEW_DECK", "true")
+            matchingFallbacks += listOf("release")
         }
     }
 

@@ -1,0 +1,1464 @@
+package it.casatv.tv.ui.screens
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import it.casatv.tv.data.Channel
+import it.casatv.tv.data.GlobalSearchResult
+import it.casatv.tv.ui.MainViewModel
+import it.casatv.tv.ui.TvMixRegionPickerHost
+import it.casatv.tv.ui.components.CasaIcons
+import it.casatv.tv.ui.components.ChannelLivePreviewBox
+import it.casatv.tv.ui.components.ChannelLogo
+import it.casatv.tv.ui.components.CountryFlagIcon
+import it.casatv.tv.ui.components.ProfileAvatarBadge
+import it.casatv.tv.ui.components.TvUniversalSearchBar
+import kotlinx.coroutines.delay
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+private val DeckCanvas = Color(0xFF0C1217)
+private val DeckRailBg = Color(0xFF10171D)
+private val DeckCardBg = Color(0xFF131C23)
+private val DeckCardElevated = Color(0xFF19252E)
+private val DeckAccent = Color(0xFF38D4F5)
+private val DeckStroke = Color(0xFF23323D)
+private val DeckTextDim = Color(0xFF8CA0B0)
+
+private enum class DeckSection(val label: String) {
+    HOME("Home"),
+    SEARCH("Cerca"),
+    TV_GUIDE("Guida TV"),
+    CHANNELS("Canali TV"),
+    MOVIES("Film"),
+    SERIES("Serie TV"),
+    FAVORITES("Preferiti"),
+}
+
+/**
+ * Experimental side-by-side "CasaTV Preview" TV interface modeled on the
+ * unified slate + cyan IPTVDeck design language. Shares the live ViewModel,
+ * database, player, EPG, and detail overlays cleanly with standard CasaTV.
+ */
+@Composable
+fun DeckPreviewShellScreen(
+    vm: MainViewModel,
+    onOpenSettings: () -> Unit,
+    onOpenRecordings: () -> Unit,
+    onOpenHistory: () -> Unit,
+    onOpenUpdate: () -> Unit,
+) {
+    var section by rememberSaveable { mutableStateOf(DeckSection.HOME) }
+    var railExpanded by remember { mutableStateOf(false) }
+
+    val profile by vm.activeProfile.collectAsStateWithLifecycle()
+    val tvCountry by vm.tvCountry.collectAsStateWithLifecycle()
+    val zapQueue by vm.zapQueue.collectAsStateWithLifecycle()
+    val tvLoading by vm.tvLoading.collectAsStateWithLifecycle()
+    val vodItems by vm.vodItems.collectAsStateWithLifecycle()
+    val vodContinue by vm.vodContinue.collectAsStateWithLifecycle()
+    val vodLoading by vm.vodLoading.collectAsStateWithLifecycle()
+    val vodGenres by vm.vodGenres.collectAsStateWithLifecycle()
+    val vodSelectedGenre by vm.vodSelectedGenre.collectAsStateWithLifecycle()
+    val favorites by vm.favorites.collectAsStateWithLifecycle()
+    val searchQuery by vm.searchQuery.collectAsStateWithLifecycle()
+    val searchResults by vm.searchResults.collectAsStateWithLifecycle()
+    val searchLoading by vm.searchLoading.collectAsStateWithLifecycle()
+    val epgGuide by vm.epgGuide.collectAsStateWithLifecycle()
+    val mixPickerOpen by vm.showMixRegionPicker.collectAsStateWithLifecycle()
+
+    LaunchedEffect(Unit) {
+        vm.ensureTvLoaded()
+        vm.loadFavorites(showLoading = false)
+        vm.loadEpgCountries()
+        vm.loadEpgGuide()
+        if (vodItems.isEmpty()) {
+            vm.loadVodCatalog(reset = true)
+        }
+    }
+
+    LaunchedEffect(section) {
+        when (section) {
+            DeckSection.MOVIES -> if (vm.vodFilterType.value != "movie") vm.setVodFilterType("movie")
+            DeckSection.SERIES -> if (vm.vodFilterType.value != "series") vm.setVodFilterType("series")
+            DeckSection.HOME -> if (vm.vodFilterType.value != "vod") vm.setVodFilterType("vod")
+            DeckSection.TV_GUIDE -> vm.loadEpgGuide()
+            DeckSection.FAVORITES -> vm.loadFavorites(showLoading = false)
+            else -> Unit
+        }
+    }
+
+    BackHandler(enabled = section != DeckSection.HOME) {
+        section = DeckSection.HOME
+    }
+
+    var clockText by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        val fmt = DateTimeFormatter.ofPattern("HH:mm", Locale.getDefault())
+        while (true) {
+            clockText = LocalTime.now().format(fmt)
+            delay(15_000L)
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(DeckCanvas),
+    ) {
+        Row(modifier = Modifier.fillMaxSize()) {
+            // Left Persistent Navigation Rail
+            Column(
+                modifier = Modifier
+                    .width(if (railExpanded) 216.dp else 74.dp)
+                    .fillMaxHeight()
+                    .background(DeckRailBg)
+                    .border(1.dp, DeckStroke.copy(alpha = 0.55f))
+                    .onFocusChanged { railExpanded = it.hasFocus }
+                    .padding(horizontal = 10.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    // Brand Mark + Active Country Badge
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(DeckAccent.copy(alpha = 0.18f))
+                                .border(1.dp, DeckAccent.copy(alpha = 0.5f), RoundedCornerShape(10.dp)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.PlayArrow,
+                                contentDescription = "CasaTV Preview",
+                                tint = DeckAccent,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        if (railExpanded) {
+                            Column {
+                                Text(
+                                    text = "CasaTV",
+                                    color = Color.White,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                Text(
+                                    text = "Preview Deck",
+                                    color = DeckAccent,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(6.dp))
+
+                    val navIcons: List<Pair<DeckSection, ImageVector>> = listOf(
+                        DeckSection.HOME to Icons.Filled.Home,
+                        DeckSection.SEARCH to Icons.Filled.Search,
+                        DeckSection.TV_GUIDE to Icons.Filled.List,
+                        DeckSection.CHANNELS to CasaIcons.Tv,
+                        DeckSection.MOVIES to Icons.Filled.PlayArrow,
+                        DeckSection.SERIES to CasaIcons.Layers,
+                        DeckSection.FAVORITES to Icons.Filled.Favorite,
+                    )
+                    navIcons.forEach { (item, icon) ->
+                        DeckRailItem(
+                            icon = icon,
+                            label = item.label,
+                            expanded = railExpanded,
+                            selected = section == item,
+                            onClick = { section = item },
+                        )
+                    }
+
+                    DeckRailItem(
+                        icon = CasaIcons.Radio,
+                        label = "Mix TV",
+                        expanded = railExpanded,
+                        selected = false,
+                        onClick = { vm.openMixSection() },
+                    )
+                }
+
+                // Bottom Utility Rail Actions
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    DeckRailItem(
+                        icon = CasaIcons.History,
+                        label = "Cronologia",
+                        expanded = railExpanded,
+                        selected = false,
+                        onClick = onOpenHistory,
+                    )
+                    DeckRailItem(
+                        icon = Icons.Filled.Settings,
+                        label = "Impostazioni",
+                        expanded = railExpanded,
+                        selected = false,
+                        onClick = onOpenSettings,
+                    )
+                }
+            }
+
+            // Main Content Canvas
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight(),
+            ) {
+                when (section) {
+                    DeckSection.HOME -> DeckHomeScreen(
+                        vm = vm,
+                        vodContinue = vodContinue,
+                        vodItems = vodItems,
+                        zapQueue = zapQueue,
+                        epgGuide = epgGuide,
+                        onOpenGuide = { section = DeckSection.TV_GUIDE },
+                        onOpenChannels = { section = DeckSection.CHANNELS },
+                        onOpenRecordings = onOpenRecordings,
+                        onOpenUpdate = onOpenUpdate,
+                    )
+                    DeckSection.TV_GUIDE -> TvGuideScreen(vm = vm)
+                    DeckSection.CHANNELS -> DeckChannelsSplitScreen(
+                        vm = vm,
+                        tvCountry = tvCountry,
+                        channels = zapQueue,
+                        loading = tvLoading,
+                        epgGuide = epgGuide,
+                        favorites = favorites,
+                    )
+                    DeckSection.MOVIES -> DeckVodCatalogScreen(
+                        title = "Film",
+                        items = vodItems,
+                        genres = vodGenres,
+                        selectedGenre = vodSelectedGenre,
+                        loading = vodLoading,
+                        onSelectGenre = { vm.setVodGenre(it) },
+                        onOpenItem = { item -> vm.openVodItem(item, vodItems) },
+                        onLoadMore = { vm.loadVodCatalog(reset = false) },
+                    )
+                    DeckSection.SERIES -> DeckVodCatalogScreen(
+                        title = "Serie TV",
+                        items = vodItems,
+                        genres = vodGenres,
+                        selectedGenre = vodSelectedGenre,
+                        loading = vodLoading,
+                        onSelectGenre = { vm.setVodGenre(it) },
+                        onOpenItem = { item -> vm.openVodItem(item, vodItems) },
+                        onLoadMore = { vm.loadVodCatalog(reset = false) },
+                    )
+                    DeckSection.SEARCH -> DeckSearchScreen(
+                        vm = vm,
+                        query = searchQuery,
+                        results = searchResults,
+                        loading = searchLoading,
+                    )
+                    DeckSection.FAVORITES -> DeckFavoritesScreen(
+                        vm = vm,
+                        favorites = favorites,
+                    )
+                }
+
+                // Top-Right Persistent Clock + Profile Avatar Pill (Screenshots #1, #2, #6, #7)
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 14.dp, end = 22.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color(0xCC0D141A))
+                        .border(1.dp, DeckStroke, RoundedCornerShape(999.dp))
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = "PREVIEW",
+                        color = DeckAccent,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 0.8.sp,
+                    )
+                    if (clockText.isNotBlank()) {
+                        Text(
+                            text = clockText,
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    val activeProf = profile
+                    if (activeProf != null) {
+                        val pInteraction = remember { MutableInteractionSource() }
+                        val pFocused by pInteraction.collectIsFocusedAsState()
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .border(
+                                    width = if (pFocused) 2.dp else 0.dp,
+                                    color = if (pFocused) DeckAccent else Color.Transparent,
+                                    shape = CircleShape,
+                                )
+                                .clickable(interactionSource = pInteraction, indication = null) {
+                                    vm.switchProfile()
+                                },
+                        ) {
+                            ProfileAvatarBadge(
+                                avatar = activeProf.avatar,
+                                name = activeProf.name,
+                                size = 28.dp,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (mixPickerOpen) {
+            TvMixRegionPickerHost(vm = vm)
+        }
+    }
+}
+
+@Composable
+private fun DeckRailItem(
+    icon: ImageVector,
+    label: String,
+    expanded: Boolean,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val bg by animateColorAsState(
+        targetValue = when {
+            focused -> DeckCardElevated
+            selected -> Color(0xFF172834)
+            else -> Color.Transparent
+        },
+        label = "railBg",
+    )
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(44.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(bg)
+            .border(
+                width = if (focused) 1.5.dp else 1.dp,
+                color = when {
+                    focused -> DeckAccent
+                    selected -> DeckAccent.copy(alpha = 0.45f)
+                    else -> Color.Transparent
+                },
+                shape = RoundedCornerShape(12.dp),
+            )
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = if (expanded) 12.dp else 0.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = if (expanded) Arrangement.Start else Arrangement.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = if (selected || focused) DeckAccent else Color(0xFFB5C4D0),
+            modifier = Modifier.size(20.dp),
+        )
+        if (expanded) {
+            Spacer(Modifier.width(12.dp))
+            Text(
+                text = label,
+                color = if (selected || focused) Color.White else Color(0xFFB5C4D0),
+                fontSize = 14.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun DeckHomeScreen(
+    vm: MainViewModel,
+    vodContinue: List<Channel>,
+    vodItems: List<Channel>,
+    zapQueue: List<Channel>,
+    epgGuide: it.casatv.tv.data.EpgDeckGuideResponse?,
+    onOpenGuide: () -> Unit,
+    onOpenChannels: () -> Unit,
+    onOpenRecordings: () -> Unit,
+    onOpenUpdate: () -> Unit,
+) {
+    val hero = remember(vodContinue, vodItems, zapQueue) {
+        vodContinue.firstOrNull() ?: vodItems.firstOrNull() ?: zapQueue.firstOrNull()
+    }
+    val epgNowChannels = remember(epgGuide) {
+        epgGuide?.channels.orEmpty().filter { it.now != null }.take(18)
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(22.dp),
+    ) {
+        // Hero Spotlight Banner (Screenshots #1 & #2)
+        item(key = "hero") {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(310.dp),
+            ) {
+                val heroImg = hero?.logo?.let { vm.resolveServerMediaUrl(it) }
+                if (!heroImg.isNullOrBlank()) {
+                    AsyncImage(
+                        model = ImageRequest.Builder(LocalContext.current).data(heroImg).build(),
+                        contentDescription = hero?.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.horizontalGradient(
+                                listOf(
+                                    DeckCanvas.copy(alpha = 0.96f),
+                                    DeckCanvas.copy(alpha = 0.72f),
+                                    Color.Transparent,
+                                ),
+                            ),
+                        ),
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color.Transparent, DeckCanvas),
+                            ),
+                        ),
+                )
+
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(horizontal = 28.dp, vertical = 22.dp)
+                        .fillMaxWidth(0.7f),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(DeckAccent.copy(alpha = 0.22f))
+                                .border(1.dp, DeckAccent.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                        ) {
+                            Text(
+                                text = "IN EVIDENZA",
+                                color = DeckAccent,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                        if (hero != null && !hero.country.isNullOrBlank()) {
+                            CountryFlagIcon(countryCode = hero.country, width = 18.dp, height = 12.dp)
+                        }
+                    }
+
+                    Text(
+                        text = hero?.name ?: "CasaTV Preview",
+                        color = Color.White,
+                        fontSize = 32.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+
+                    if (hero != null) {
+                        Text(
+                            text = hero.subtitle,
+                            color = DeckTextDim,
+                            fontSize = 14.sp,
+                            maxLines = 1,
+                        )
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        DeckHeroButton(
+                            label = "Guarda",
+                            primary = true,
+                            onClick = {
+                                if (hero != null) {
+                                    if (hero.isVodContent) vm.openVodItem(hero, vodItems)
+                                    else vm.startPlayback(hero, zapQueue)
+                                } else {
+                                    onOpenChannels()
+                                }
+                            },
+                        )
+                        DeckHeroButton(
+                            label = "Guida TV",
+                            primary = false,
+                            onClick = onOpenGuide,
+                        )
+                        DeckHeroButton(
+                            label = "Registrazioni",
+                            primary = false,
+                            onClick = onOpenRecordings,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Continue Watching 16:9 Row
+        if (vodContinue.isNotEmpty()) {
+            item(key = "continue") {
+                DeckSectionHeader(
+                    title = "Continua a guardare",
+                    subtitle = "${vodContinue.size} in corso",
+                )
+                Spacer(Modifier.height(10.dp))
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 28.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    items(vodContinue, key = { "cont_${it.id}" }) { ch ->
+                        DeckWideCard(
+                            channel = ch,
+                            resolvedLogo = ch.logo?.let { vm.resolveServerMediaUrl(it) },
+                            subtitle = if (ch.durationMs > 0 && ch.positionMs > 0) {
+                                val rem = ((ch.durationMs - ch.positionMs) / 60_000L).coerceAtLeast(1L)
+                                "$rem min rimanenti"
+                            } else {
+                                ch.subtitle
+                            },
+                            progress = if (ch.durationMs > 0) (ch.positionMs.toFloat() / ch.durationMs.toFloat()).coerceIn(0.05f, 1f) else 0f,
+                            onClick = { vm.openVodItem(ch, vodContinue) },
+                        )
+                    }
+                }
+            }
+        }
+
+        // On Now with Dual Timezones
+        if (epgNowChannels.isNotEmpty()) {
+            item(key = "epg_now") {
+                DeckSectionHeader(
+                    title = "In onda adesso · Guida TV",
+                    subtitle = "${epgNowChannels.size} canali con programmazione EPG",
+                )
+                Spacer(Modifier.height(10.dp))
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 28.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    items(epgNowChannels, key = { "epg_home_${it.id}" }) { ch ->
+                        val nowProg = ch.now
+                        val timeText = if (nowProg != null) {
+                            val (localStr, originStr) = formatDualProgramTimes(
+                                nowProg.start, nowProg.stop, ch.originTimezone, ch.country,
+                            )
+                            if (originStr != null) "$localStr · $originStr" else localStr
+                        } else ch.country
+                        DeckEpgHighlightCard(
+                            channel = ch,
+                            title = nowProg?.title ?: ch.name,
+                            timeLabel = timeText,
+                            onClick = { vm.playEpgChannel(ch, epgNowChannels) },
+                        )
+                    }
+                }
+            }
+        }
+
+        // Quick Live Channels Row
+        if (zapQueue.isNotEmpty()) {
+            item(key = "live_row") {
+                DeckSectionHeader(
+                    title = "Canali Live",
+                    subtitle = "${zapQueue.size} disponibili",
+                )
+                Spacer(Modifier.height(10.dp))
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 28.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    items(zapQueue.take(20), key = { "live_home_${it.id}" }) { ch ->
+                        DeckWideCard(
+                            channel = ch,
+                            resolvedLogo = ch.logo?.let { vm.resolveServerMediaUrl(it) },
+                            subtitle = ch.now?.title ?: ch.subtitle,
+                            progress = 0f,
+                            onClick = { vm.startPlayback(ch, zapQueue) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeckChannelsSplitScreen(
+    vm: MainViewModel,
+    tvCountry: String?,
+    channels: List<Channel>,
+    loading: Boolean,
+    epgGuide: it.casatv.tv.data.EpgDeckGuideResponse?,
+    favorites: List<Channel>,
+) {
+    val epgMap = remember(epgGuide) {
+        epgGuide?.channels.orEmpty().associateBy { it.id }
+    }
+    var selectedChannel by remember(channels) { mutableStateOf(channels.firstOrNull()) }
+
+    LaunchedEffect(channels) {
+        if (selectedChannel == null || channels.none { it.id == selectedChannel?.id }) {
+            selectedChannel = channels.firstOrNull()
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 22.dp, vertical = 16.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = "Canali",
+                color = Color.White,
+                fontSize = 26.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            if (!tvCountry.isNullOrBlank()) {
+                CountryFlagIcon(countryCode = tvCountry, width = 22.dp, height = 15.dp)
+                Text(
+                    text = tvCountry.uppercase(Locale.ROOT),
+                    color = DeckAccent,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+
+        Spacer(Modifier.height(14.dp))
+
+        if (loading && channels.isEmpty()) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = DeckAccent)
+            }
+            return
+        }
+
+        Row(
+            modifier = Modifier.fillMaxSize(),
+            horizontalArrangement = Arrangement.spacedBy(18.dp),
+        ) {
+            // Left Channel List (Screenshot #7)
+            LazyColumn(
+                modifier = Modifier
+                    .weight(0.56f)
+                    .fillMaxHeight(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                itemsIndexed(channels, key = { _, ch -> ch.id }) { idx, ch ->
+                    val isFav = ch.favorite || favorites.any { it.id == ch.id }
+                    val epgEntry = epgMap[ch.id]
+                    val nowProg = epgEntry?.now
+                    val nextProg = epgEntry?.next
+                    val interaction = remember { MutableInteractionSource() }
+                    val focused by interaction.collectIsFocusedAsState()
+                    val isSelected = selectedChannel?.id == ch.id
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(
+                                when {
+                                    focused -> DeckCardElevated
+                                    isSelected -> Color(0xFF162530)
+                                    else -> DeckCardBg
+                                },
+                            )
+                            .border(
+                                width = if (focused) 2.dp else 1.dp,
+                                color = when {
+                                    focused -> DeckAccent
+                                    isSelected -> DeckAccent.copy(alpha = 0.5f)
+                                    else -> DeckStroke.copy(alpha = 0.55f)
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                            )
+                            .onFocusChanged { if (it.isFocused) selectedChannel = ch }
+                            .clickable(interactionSource = interaction, indication = null) {
+                                vm.startPlayback(ch, channels)
+                            }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text(
+                            text = "${ch.number ?: (idx + 1)}",
+                            color = DeckTextDim,
+                            fontSize = 13.sp,
+                            modifier = Modifier.width(34.dp),
+                        )
+                        ChannelLogo(
+                            channel = ch,
+                            modifier = Modifier.size(38.dp),
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = ch.name,
+                                    color = Color.White,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                if (!ch.country.isNullOrBlank()) {
+                                    CountryFlagIcon(countryCode = ch.country, width = 16.dp, height = 11.dp)
+                                }
+                                if (ch.quality.isNotBlank()) {
+                                    Text(
+                                        text = ch.quality,
+                                        color = DeckTextDim,
+                                        fontSize = 10.sp,
+                                        modifier = Modifier
+                                            .border(1.dp, DeckStroke, RoundedCornerShape(4.dp))
+                                            .padding(horizontal = 4.dp, vertical = 1.dp),
+                                    )
+                                }
+                                if (isFav) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Favorite,
+                                        contentDescription = "Preferito",
+                                        tint = Color(0xFFFF5A6E),
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                }
+                            }
+
+                            if (nowProg != null) {
+                                val (localStr, _) = formatDualProgramTimes(
+                                    nowProg.start, nowProg.stop, epgEntry.originTimezone, epgEntry.country,
+                                )
+                                Text(
+                                    text = "$localStr  ${nowProg.title}",
+                                    color = DeckAccent,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            } else {
+                                Text(
+                                    text = ch.subtitle,
+                                    color = DeckTextDim,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                )
+                            }
+
+                            if (nextProg != null) {
+                                Text(
+                                    text = "Successivo · ${nextProg.title}",
+                                    color = DeckTextDim,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Right Live Preview + Upcoming Dual-Timezone Schedule (Screenshot #7)
+            val focusedCh = selectedChannel
+            val focusedEpg = focusedCh?.let { epgMap[it.id] }
+            Column(
+                modifier = Modifier
+                    .weight(0.44f)
+                    .fillMaxHeight(),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(210.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0xFF0A0F14))
+                        .border(1.dp, DeckStroke, RoundedCornerShape(16.dp)),
+                ) {
+                    if (focusedCh != null && focusedCh.streamUrl.isNotBlank()) {
+                        ChannelLivePreviewBox(
+                            streamUrl = vm.resolveServerMediaUrl(focusedCh.streamUrl),
+                            active = true,
+                            modifier = Modifier.fillMaxSize(),
+                            dwellMs = 600L,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f)))),
+                    )
+                    if (focusedCh != null) {
+                        Text(
+                            text = focusedCh.name,
+                            color = Color.White,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(14.dp),
+                        )
+                    }
+                }
+
+                // Action Row: Play & Favorite
+                if (focusedCh != null) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        DeckHeroButton(
+                            label = "Guarda ora",
+                            primary = true,
+                            onClick = { vm.startPlayback(focusedCh, channels) },
+                        )
+                        DeckHeroButton(
+                            label = if (focusedCh.favorite) "Nei preferiti" else "+ Preferiti",
+                            primary = false,
+                            onClick = { vm.toggleFavorite(focusedCh) },
+                        )
+                    }
+                }
+
+                // Upcoming Schedule List with BOTH Local & Origin Timezones
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(DeckCardBg)
+                        .border(1.dp, DeckStroke, RoundedCornerShape(16.dp))
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val tzLabel = focusedEpg?.originTimezone?.substringAfterLast('/')
+                    Text(
+                        text = if (tzLabel != null) "Programmazione (Ora TV / $tzLabel)" else "Programmazione canale",
+                        color = DeckAccent,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    val schedule = focusedEpg?.programs.orEmpty()
+                    if (schedule.isEmpty()) {
+                        Text(
+                            text = "Nessuna guida EPG associata a questo canale. Puoi scegliere i paesi EPG nella sezione Guida TV.",
+                            color = DeckTextDim,
+                            fontSize = 13.sp,
+                        )
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            items(schedule.take(10), key = { "${it.start}_${it.title}" }) { prog ->
+                                val (localStr, originStr) = formatDualProgramTimes(
+                                    prog.start,
+                                    prog.stop,
+                                    focusedEpg?.originTimezone ?: "UTC",
+                                    focusedEpg?.country ?: focusedCh?.country.orEmpty(),
+                                )
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(Color(0xFF101820))
+                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                ) {
+                                    Text(
+                                        text = prog.title,
+                                        color = Color.White,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = if (originStr != null) "TV: $localStr  •  Origine: $originStr" else localStr,
+                                        color = DeckTextDim,
+                                        fontSize = 11.sp,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeckVodCatalogScreen(
+    title: String,
+    items: List<Channel>,
+    genres: List<it.casatv.tv.data.Facet>,
+    selectedGenre: String?,
+    loading: Boolean,
+    onSelectGenre: (String?) -> Unit,
+    onOpenItem: (Channel) -> Unit,
+    onLoadMore: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 24.dp, vertical = 16.dp),
+    ) {
+        Text(
+            text = title,
+            color = Color.White,
+            fontSize = 26.sp,
+            fontWeight = FontWeight.Bold,
+        )
+        Spacer(Modifier.height(10.dp))
+
+        if (genres.isNotEmpty()) {
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                item(key = "all_genres") {
+                    DeckGenreChip(
+                        label = "Tutti",
+                        selected = selectedGenre == null,
+                        onClick = { onSelectGenre(null) },
+                    )
+                }
+                items(genres.take(18), key = { it.name }) { facet ->
+                    DeckGenreChip(
+                        label = "${facet.name} (${facet.count})",
+                        selected = selectedGenre == facet.name,
+                        onClick = { onSelectGenre(facet.name) },
+                    )
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+        }
+
+        if (loading && items.isEmpty()) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = DeckAccent)
+            }
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(minSize = 160.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                items(items, key = { it.id }) { item ->
+                    val interaction = remember { MutableInteractionSource() }
+                    val focused by interaction.collectIsFocusedAsState()
+                    val scale = if (focused) 1.03f else 1f
+                    Column(
+                        modifier = Modifier
+                            .graphicsLayer { scaleX = scale; scaleY = scale }
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(DeckCardBg)
+                            .border(
+                                width = if (focused) 2.dp else 1.dp,
+                                color = if (focused) DeckAccent else DeckStroke.copy(alpha = 0.6f),
+                                shape = RoundedCornerShape(12.dp),
+                            )
+                            .clickable(interactionSource = interaction, indication = null) {
+                                onOpenItem(item)
+                            }
+                            .padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(190.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(0xFF0A1015)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            ChannelLogo(
+                                channel = item,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                        Text(
+                            text = item.name,
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                item(key = "load_more") {
+                    DeckGenreChip(
+                        label = "Carica altri",
+                        selected = false,
+                        onClick = onLoadMore,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeckSearchScreen(
+    vm: MainViewModel,
+    query: String,
+    results: List<GlobalSearchResult>,
+    loading: Boolean,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 24.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Text(
+            text = "Cerca in CasaTV",
+            color = Color.White,
+            fontSize = 26.sp,
+            fontWeight = FontWeight.Bold,
+        )
+        TvUniversalSearchBar(
+            query = query,
+            onQueryChange = { vm.searchGlobalChannels(it) },
+            onClear = { vm.clearSearch() },
+            placeholderText = "Cerca canali, film o serie...",
+            modifier = Modifier.fillMaxWidth(0.72f),
+        )
+        if (loading && results.isEmpty()) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = DeckAccent)
+            }
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(minSize = 210.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                items(results, key = { r ->
+                    when (r) {
+                        is GlobalSearchResult.ChannelResult -> r.channel.id
+                        else -> r.hashCode().toString()
+                    }
+                }) { res ->
+                    if (res is GlobalSearchResult.ChannelResult) {
+                        val ch = res.channel
+                        DeckWideCard(
+                            channel = ch,
+                            resolvedLogo = ch.logo?.let { vm.resolveServerMediaUrl(it) },
+                            subtitle = ch.subtitle,
+                            progress = 0f,
+                            onClick = {
+                                if (ch.isVodContent) vm.openVodItem(ch, emptyList())
+                                else vm.startPlayback(ch, listOf(ch))
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeckFavoritesScreen(
+    vm: MainViewModel,
+    favorites: List<Channel>,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 24.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Text(
+            text = "Preferiti (${favorites.size})",
+            color = Color.White,
+            fontSize = 26.sp,
+            fontWeight = FontWeight.Bold,
+        )
+        if (favorites.isEmpty()) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text(
+                    text = "Nessun preferito salvato per questo profilo.",
+                    color = DeckTextDim,
+                    fontSize = 15.sp,
+                )
+            }
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(minSize = 220.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                items(favorites, key = { "fav_${it.id}" }) { ch ->
+                    DeckWideCard(
+                        channel = ch,
+                        resolvedLogo = ch.logo?.let { vm.resolveServerMediaUrl(it) },
+                        subtitle = ch.subtitle,
+                        progress = 0f,
+                        onClick = {
+                            if (ch.isVodContent) vm.openVodItem(ch, favorites)
+                            else vm.startPlayback(ch, favorites)
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeckSectionHeader(
+    title: String,
+    subtitle: String,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 28.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.Bottom,
+    ) {
+        Text(
+            text = title,
+            color = Color.White,
+            fontSize = 19.sp,
+            fontWeight = FontWeight.Bold,
+        )
+        Text(
+            text = subtitle,
+            color = DeckTextDim,
+            fontSize = 12.sp,
+        )
+    }
+}
+
+@Composable
+private fun DeckHeroButton(
+    label: String,
+    primary: Boolean,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val scale = if (focused) 1.04f else 1f
+    Box(
+        modifier = Modifier
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .clip(RoundedCornerShape(999.dp))
+            .background(
+                when {
+                    primary -> DeckAccent
+                    focused -> Color(0xFF283A47)
+                    else -> Color(0xCC1B2730)
+                },
+            )
+            .border(
+                width = if (focused) 2.dp else 1.dp,
+                color = if (focused || primary) DeckAccent else DeckStroke,
+                shape = RoundedCornerShape(999.dp),
+            )
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 20.dp, vertical = 10.dp),
+    ) {
+        Text(
+            text = label,
+            color = if (primary) Color(0xFF041016) else Color.White,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Bold,
+        )
+    }
+}
+
+@Composable
+private fun DeckWideCard(
+    channel: Channel,
+    resolvedLogo: String?,
+    subtitle: String,
+    progress: Float,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val scale = if (focused) 1.03f else 1f
+    Column(
+        modifier = Modifier
+            .width(226.dp)
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (focused) DeckCardElevated else DeckCardBg)
+            .border(
+                width = if (focused) 2.dp else 1.dp,
+                color = if (focused) DeckAccent else DeckStroke.copy(alpha = 0.6f),
+                shape = RoundedCornerShape(14.dp),
+            )
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(122.dp)
+                .background(Color(0xFF0A1015)),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (!resolvedLogo.isNullOrBlank()) {
+                AsyncImage(
+                    model = ImageRequest.Builder(LocalContext.current).data(resolvedLogo).build(),
+                    contentDescription = channel.name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                ChannelLogo(channel = channel, modifier = Modifier.size(64.dp))
+            }
+            if (!channel.country.isNullOrBlank()) {
+                CountryFlagIcon(
+                    countryCode = channel.country,
+                    width = 18.dp,
+                    height = 12.dp,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp),
+                )
+            }
+            if (progress > 0f) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .background(Color.White.copy(alpha = 0.2f)),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(progress)
+                            .fillMaxHeight()
+                            .background(DeckAccent),
+                    )
+                }
+            }
+        }
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = channel.name,
+                color = Color.White,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = subtitle,
+                color = DeckTextDim,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun DeckEpgHighlightCard(
+    channel: it.casatv.tv.data.EpgGuideChannelDto,
+    title: String,
+    timeLabel: String,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val scale = if (focused) 1.03f else 1f
+    val logoChannel = remember(channel.id, channel.logo) { channel.toChannel() }
+    Column(
+        modifier = Modifier
+            .width(248.dp)
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (focused) DeckCardElevated else DeckCardBg)
+            .border(
+                width = if (focused) 2.dp else 1.dp,
+                color = if (focused) DeckAccent else DeckStroke.copy(alpha = 0.65f),
+                shape = RoundedCornerShape(14.dp),
+            )
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            ChannelLogo(channel = logoChannel, modifier = Modifier.size(34.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = channel.name,
+                    color = DeckTextDim,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = title,
+                    color = Color.White,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            CountryFlagIcon(countryCode = channel.country, width = 16.dp, height = 11.dp)
+        }
+        Text(
+            text = timeLabel,
+            color = DeckAccent,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun DeckGenreChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(
+                when {
+                    selected -> DeckAccent
+                    focused -> DeckCardElevated
+                    else -> DeckCardBg
+                },
+            )
+            .border(
+                width = if (focused) 1.5.dp else 1.dp,
+                color = if (focused || selected) DeckAccent else DeckStroke,
+                shape = RoundedCornerShape(999.dp),
+            )
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 7.dp),
+    ) {
+        Text(
+            text = label,
+            color = if (selected) Color(0xFF041016) else Color.White,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+    }
+}

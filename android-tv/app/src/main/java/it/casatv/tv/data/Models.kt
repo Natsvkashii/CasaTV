@@ -642,3 +642,98 @@ data class SimilarChannelsResponse(
     val total: Int = 0,
     val items: List<Channel> = emptyList(),
 )
+
+@Serializable
+data class EpgSupportedCountryDto(
+    val code: String = "",
+    val name: String = "",
+    val timezone: String = "UTC",
+)
+
+@Serializable
+data class EpgFeedStatusDto(
+    val country: String = "",
+    val name: String = "",
+    val timezone: String = "UTC",
+    val fetchedAt: Long = 0L,
+    val channelCount: Int = 0,
+    val programCount: Int = 0,
+    val status: String = "pending",
+    val error: String = "",
+)
+
+@Serializable
+data class EpgCountriesResponse(
+    val selected: List<String> = emptyList(),
+    val supported: List<EpgSupportedCountryDto> = emptyList(),
+    val feeds: List<EpgFeedStatusDto> = emptyList(),
+    val refreshing: Boolean = false,
+    val programs: Int = 0,
+)
+
+@androidx.compose.runtime.Immutable
+@Serializable
+data class EpgProgramDto(
+    val channelId: String = "",
+    val title: String = "",
+    val description: String = "",
+    val category: String = "",
+    val start: Long = 0L,
+    val stop: Long = 0L,
+    val icon: String? = null,
+)
+
+@androidx.compose.runtime.Immutable
+@Serializable
+data class EpgGuideChannelDto(
+    val id: String = "",
+    val name: String = "",
+    val logo: String? = null,
+    val country: String = "",
+    val originTimezone: String = "UTC",
+    val category: String = "",
+    val tvgId: String? = null,
+    val url: String = "",
+    val sourceCount: Int = 1,
+    val availableLanguageFlags: List<String> = emptyList(),
+    val now: EpgProgramDto? = null,
+    val next: EpgProgramDto? = null,
+    val programs: List<EpgProgramDto> = emptyList(),
+) {
+    fun toChannel(): Channel = Channel(
+        id = id,
+        name = name,
+        country = country.takeIf { it.isNotBlank() },
+        categories = if (category.isNotBlank()) listOf(category) else emptyList(),
+        categoryNames = if (category.isNotBlank()) listOf(category) else emptyList(),
+        languageFlags = availableLanguageFlags,
+        logo = logo,
+        streamsCount = sourceCount,
+        onlineStreams = sourceCount,
+        streamUrl = url,
+        contentType = "live",
+        epgId = tvgId,
+        now = now?.let { p -> p.title.takeIf { it.isNotBlank() }?.let { NowProgram(it, p.start, p.stop) } },
+        next = next?.let { p -> p.title.takeIf { it.isNotBlank() }?.let { NextProgram(it, p.start) } },
+    )
+}
+
+@Serializable
+data class EpgDeckGuideResponse(
+    val from: Long = 0L,
+    val to: Long = 0L,
+    val serverNow: Long = 0L,
+    val refreshing: Boolean = false,
+    val selectedCountries: List<String> = emptyList(),
+    val supportedCountries: List<EpgSupportedCountryDto> = emptyList(),
+    val channels: List<EpgGuideChannelDto> = emptyList(),
+    val programs: List<EpgProgramDto> = emptyList(),
+)
+
+@Serializable
+data class EpgRefreshResponse(
+    val ok: Boolean = false,
+    val started: Boolean = false,
+    val refreshing: Boolean = false,
+    val selectedCountries: List<String> = emptyList(),
+)

@@ -25,6 +25,9 @@ import it.casatv.tv.data.DiagnosticReporter
 import it.casatv.tv.data.OfflineCache
 import kotlinx.coroutines.Dispatchers
 import it.casatv.tv.data.Channel
+import it.casatv.tv.data.EpgCountriesResponse
+import it.casatv.tv.data.EpgDeckGuideResponse
+import it.casatv.tv.data.EpgGuideChannelDto
 import it.casatv.tv.data.GlobalSearchResult
 import it.casatv.tv.data.Presence
 import it.casatv.tv.data.Profile
@@ -319,6 +322,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _recordingsLoading = MutableStateFlow(false)
     val recordingsLoading: StateFlow<Boolean> = _recordingsLoading.asStateFlow()
+
+    private val _epgCountries = MutableStateFlow<EpgCountriesResponse?>(null)
+    val epgCountries: StateFlow<EpgCountriesResponse?> = _epgCountries.asStateFlow()
+
+    private val _epgGuide = MutableStateFlow<EpgDeckGuideResponse?>(null)
+    val epgGuide: StateFlow<EpgDeckGuideResponse?> = _epgGuide.asStateFlow()
+
+    private val _epgLoading = MutableStateFlow(false)
+    val epgLoading: StateFlow<Boolean> = _epgLoading.asStateFlow()
+
+    private val _epgRefreshing = MutableStateFlow(false)
+    val epgRefreshing: StateFlow<Boolean> = _epgRefreshing.asStateFlow()
+
+    private val _epgError = MutableStateFlow<String?>(null)
+    val epgError: StateFlow<String?> = _epgError.asStateFlow()
+
+    private var epgLoadJob: Job? = null
 
     private val vodLoadSeq = java.util.concurrent.atomic.AtomicLong(0L)
     private val _vodError = MutableStateFlow<String?>(null)
@@ -3830,6 +3850,98 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         { it.number ?: Int.MAX_VALUE },
         { it.name.lowercase() },
     )
+
+    fun loadEpgCountries() {
+        val srv = _serverUrl.value ?: return
+        api.use(srv)
+        viewModelScope.launch {
+            runCatching { api.epgCountries() }
+                .onSuccess { res ->
+                    _epgCountries.value = res
+                    _epgRefreshing.value = res.refreshing
+                }
+        }
+    }
+
+    fun loadEpgGuide(countries: List<String>? = null, hours: Int = 6) {
+        val srv = _serverUrl.value ?: return
+        api.use(srv)
+        epgLoadJob?.cancel()
+        epgLoadJob = viewModelScope.launch {
+            _epgLoading.value = true
+            _epgError.value = null
+            try {
+                val res = api.epgDeckGuide(countries = countries, hours = hours, limit = 60)
+                _epgGuide.value = res
+                _epgRefreshing.value = res.refreshing
+                if (_epgCountries.value == null) {
+                    runCatching { api.epgCountries() }.onSuccess { _epgCountries.value = it }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _epgError.value = humanError(e)
+            } finally {
+                _epgLoading.value = false
+            }
+        }
+    }
+
+    fun toggleEpgCountry(code: String) {
+        val norm = code.trim().uppercase()
+        val current = _epgCountries.value?.selected
+            ?: _epgGuide.value?.selectedCountries
+            ?: listOf("IT", "US")
+        val next = if (norm in current) {
+            if (current.size <= 1) {
+                showMessage("Seleziona almeno un paese per la Guida TV")
+                return
+            }
+            current.filterNot { it == norm }
+        } else {
+            current + norm
+        }
+        val srv = _serverUrl.value ?: return
+        api.use(srv)
+        viewModelScope.launch {
+            _epgRefreshing.value = true
+            runCatching { api.setEpgCountries(next) }
+                .onSuccess { updated ->
+                    _epgCountries.value = updated
+                    _epgRefreshing.value = updated.refreshing
+                    loadEpgGuide()
+                }
+                .onFailure { err ->
+                    _epgRefreshing.value = false
+                    showMessage(err.message ?: "Errore aggiornamento paesi EPG")
+                }
+        }
+    }
+
+    fun refreshEpgNow() {
+        val srv = _serverUrl.value ?: return
+        api.use(srv)
+        viewModelScope.launch {
+            _epgRefreshing.value = true
+            runCatching { api.triggerEpgRefresh() }
+                .onSuccess {
+                    showMessage("Aggiornamento Guida TV avviato sul server")
+                    kotlinx.coroutines.delay(2500L)
+                    loadEpgCountries()
+                    loadEpgGuide()
+                }
+                .onFailure { err ->
+                    _epgRefreshing.value = false
+                    showMessage(err.message ?: "Errore aggiornamento Guida TV")
+                }
+        }
+    }
+
+    fun playEpgChannel(entry: EpgGuideChannelDto, queueEntries: List<EpgGuideChannelDto>) {
+        val queue = queueEntries.map { it.toChannel() }
+        val target = queue.firstOrNull { it.id == entry.id } ?: entry.toChannel()
+        startPlayback(target, queue.ifEmpty { listOf(target) })
+    }
 
     private fun tvCountryKey(profileId: String) = "tv_country_$profileId"
 

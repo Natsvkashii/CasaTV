@@ -20,6 +20,7 @@ object Prefs {
     const val KEY_COUNTRY_RECLASS_VERSION = "country_reclass_version"
     const val KEY_CATALOG_FROZEN = "catalog_frozen"
     const val KEY_UNIFIED_BOOK_ACTIVE = "unified_book_active"
+    const val KEY_EPG_COUNTRIES = "epg_countries"
 
     const val DEFAULT_PORT = 8787
     const val DEFAULT_ADMIN_PIN = "0000"
@@ -131,5 +132,23 @@ object Prefs {
 
     fun setUnifiedBookActive(context: Context, active: Boolean) {
         get(context).edit().putBoolean(KEY_UNIFIED_BOOK_ACTIVE, active).commit()
+    }
+
+    /** Countries selected for selective EPG downloads and TV Guide filtering. */
+    fun epgCountries(context: Context): List<String> {
+        val raw = get(context).getString(KEY_EPG_COUNTRIES, null)?.trim()
+        if (raw.isNullOrEmpty()) return listOf("IT", "US")
+        return raw.split(",")
+            .map { it.trim().uppercase() }
+            .filter { it.length == 2 }
+            .distinct()
+            .ifEmpty { listOf("IT", "US") }
+    }
+
+    fun setEpgCountries(context: Context, countries: List<String>) {
+        val clean = countries.map { it.trim().uppercase() }
+            .filter { it.length == 2 }
+            .distinct()
+        get(context).edit().putString(KEY_EPG_COUNTRIES, clean.joinToString(",")).apply()
     }
 }

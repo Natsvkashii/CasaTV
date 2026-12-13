@@ -23,6 +23,7 @@ import androidx.core.app.ServiceCompat
 import it.casatv.server.MainActivity
 import it.casatv.server.R
 import it.casatv.server.core.AutonomousSourceManager
+import it.casatv.server.core.EpgManager
 import it.casatv.server.core.LogoCache
 import it.casatv.server.core.NetworkUtils
 import it.casatv.server.core.PlaylistManager
@@ -188,6 +189,7 @@ class ServerService : Service() {
             registerMdns(port)
             startPlaylistAutoRefresh()
             AutonomousSourceManager.get(this).start()
+            EpgManager.get(this).startAutoSync()
             it.casatv.server.core.UnifiedBookStore.get(this).playbackActiveCheck = {
                 AutonomousSourceManager.get(this).isPlaybackBusy()
             }
@@ -340,6 +342,7 @@ class ServerService : Service() {
                     lastDiagPruneAtMs = nowMs
                     val pruned = runCatching { ServerDatabase.get(this@ServerService).pruneOldDiagnosticLogs() }.getOrDefault(0)
                     if (pruned > 0) Log.i("CasaTV", "Diagnostica: eliminati $pruned log piu vecchi di 14 giorni")
+                    EpgManager.get(this@ServerService).refreshSelectedCountriesAsync(force = false)
                 }
             }
         }
