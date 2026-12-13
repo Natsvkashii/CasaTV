@@ -203,6 +203,7 @@ class MacSyncClient:
         sid = stage_id or f"stage_{int(time.time())}"
         t0 = time.time()
         offset = 0
+        next_log_bytes = 1024 * 1024 * 1024
         with file_path.open("rb") as fh:
             while offset < total_bytes:
                 chunk = fh.read(chunk_bytes)
@@ -218,6 +219,16 @@ class MacSyncClient:
                     timeout=120,
                 )
                 offset += len(chunk)
+                if offset >= next_log_bytes or offset >= total_bytes:
+                    elapsed_now = max(0.001, time.time() - t0)
+                    pct = (offset * 100.0 / total_bytes) if total_bytes else 100.0
+                    mib_s = (offset / (1024 * 1024)) / elapsed_now
+                    print(
+                        f"[push-staged] {offset / (1024**3):.2f}/{total_bytes / (1024**3):.2f} GiB ({pct:.1f}%) @ {mib_s:.2f} MiB/s",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    next_log_bytes += 1024 * 1024 * 1024
         elapsed = max(0.001, time.time() - t0)
         res = {
             "stageId": sid,
