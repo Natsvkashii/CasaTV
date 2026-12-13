@@ -51,6 +51,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -73,8 +75,10 @@ import it.casatv.tv.ui.components.CasaIcons
 import it.casatv.tv.ui.components.ChannelLivePreviewBox
 import it.casatv.tv.ui.components.ChannelLogo
 import it.casatv.tv.ui.components.CountryFlagIcon
+import it.casatv.tv.ui.components.LogoContrastCache
 import it.casatv.tv.ui.components.ProfileAvatarBadge
 import it.casatv.tv.ui.components.TvUniversalSearchBar
+import it.casatv.tv.ui.initials
 import kotlinx.coroutines.delay
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
@@ -97,6 +101,20 @@ private enum class DeckSection(val label: String) {
     MOVIES("Film"),
     SERIES("Serie TV"),
     FAVORITES("Preferiti"),
+}
+
+private val VOD_DEDUP_PREFIX_RE = Regex("""^(?:[a-z]{2}\s*[\|\-:]\s*)+""", RegexOption.IGNORE_CASE)
+private val VOD_DEDUP_QUALITY_RE = Regex("""\s*(?:\[[^\]]*\]|\([^\)]*\)|\b(?:4K|UHD|FHD|HD|SD|HEVC|H\.?265|SUB\s*ITA|MULTI|VOSE|DUAL|DUB|SUBS|ITA|ENG|ESP|SPA|FRE|FRA|GER|DEU|TUR|POR|RUS|ARA|JAP|JPN|LAT)\b)\s*""", RegexOption.IGNORE_CASE)
+private val VOD_DEDUP_NON_ALNUM_RE = Regex("""[^a-z0-9 ]+""")
+
+private fun normalizedVodDedupKey(channel: Channel): String {
+    val raw = vodDisplayTitle(channel).lowercase(Locale.ROOT)
+        .replace(VOD_DEDUP_PREFIX_RE, "")
+        .replace(VOD_DEDUP_QUALITY_RE, " ")
+        .replace(VOD_DEDUP_NON_ALNUM_RE, " ")
+        .replace(Regex("\\s+"), " ")
+        .trim()
+    return "${channel.contentType}|${raw.ifEmpty { channel.id }}"
 }
 
 private fun vodDisplayTitle(channel: Channel): String =
@@ -594,9 +612,15 @@ private fun DeckHomeScreen(
                         }
 
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            val heroFocus = remember { FocusRequester() }
+                            LaunchedEffect(Unit) {
+                                delay(120L)
+                                runCatching { heroFocus.requestFocus() }
+                            }
                             DeckHeroButton(
                                 label = "Guarda",
                                 primary = true,
+                                modifier = Modifier.focusRequester(heroFocus),
                                 onClick = {
                                     if (hero != null) {
                                         if (hero.isVodContent) vm.openVodItem(hero, vodItems)
@@ -733,14 +757,25 @@ private fun DeckChannelsSplitScreen(
                 fontSize = 20.sp,
                 fontWeight = FontWeight.Bold,
             )
-            if (!tvCountry.isNullOrBlank()) {
-                CountryFlagIcon(countryCode = tvCountry, width = 18.dp, height = 12.dp)
-                Text(
-                    text = tvCountry.uppercase(Locale.ROOT),
-                    color = DeckAccent,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
+            val quickCountries = remember(tvCountry) {
+                val base = listOf("IT", "US", "GB", "ES", "DE", "FR")
+                val cur = tvCountry?.trim()?.uppercase(Locale.ROOT)?.takeIf { it.length == 2 }
+                if (cur != null && cur !in base) listOf(cur) + base else base
+            }
+            LazyRow(
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(end = 135.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                items(quickCountries, key = { "ch_cc_$it" }) { cc ->
+                    val selected = tvCountry.equals(cc, ignoreCase = true)
+                    DeckGenreChip(
+                        label = cc,
+                        selected = selected,
+                        onClick = { vm.setTvCountry(cc) },
+                    )
+                }
             }
         }
 
@@ -938,6 +973,7 @@ private fun DeckChannelsSplitScreen(
                 }
 
                 if (focusedCh != null) {
+                    val focusedIsFav = focusedCh.favorite || favorites.any { it.id == focusedCh.id }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         DeckHeroButton(
                             label = "Guarda ora",
@@ -945,7 +981,7 @@ private fun DeckChannelsSplitScreen(
                             onClick = { vm.startPlayback(focusedCh, channels) },
                         )
                         DeckHeroButton(
-                            label = if (focusedCh.favorite) "Nei preferiti" else "+ Preferiti",
+                            label = if (focusedIsFav) "Nei preferiti" else "+ Preferiti",
                             primary = false,
                             onClick = { vm.toggleFavorite(focusedCh) },
                         )
@@ -1032,8 +1068,7 @@ private fun DeckVodCatalogScreen(
     val dedupItems = remember(items) {
         val seen = HashSet<String>(items.size)
         items.filter { ch ->
-            val key = "${ch.contentType}|${vodDisplayTitle(ch).lowercase(Locale.ROOT)}"
-            seen.add(key)
+            seen.add(normalizedVodDedupKey(ch))
         }
     }
 
@@ -1282,13 +1317,14 @@ private fun DeckSectionHeader(
 private fun DeckHeroButton(
     label: String,
     primary: Boolean,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val scale = if (focused) 1.02f else 1f
     Box(
-        modifier = Modifier
+        modifier = modifier
             .graphicsLayer { scaleX = scale; scaleY = scale }
             .clip(RoundedCornerShape(999.dp))
             .background(
@@ -1315,7 +1351,7 @@ private fun DeckHeroButton(
     }
 }
 
-/** Uncropped padded channel logo card for Live TV sections. */
+/** Uncropped padded channel logo card with automatic contrast backdrop. */
 @Composable
 private fun DeckLiveChannelCard(
     channel: Channel,
@@ -1325,6 +1361,15 @@ private fun DeckLiveChannelCard(
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val scale = if (focused) 1.015f else 1f
+    var contrast by remember(channel.logo) { mutableStateOf(LogoContrastCache.peek(channel.logo)) }
+    val logoBackdrop by animateColorAsState(
+        targetValue = when {
+            contrast?.isDark == true -> Color(0xFFE6EDF3)
+            contrast?.isVeryLight == true -> Color(0xFF0A1117)
+            else -> DeckLogoBoxBg
+        },
+        label = "logoBackdrop",
+    )
     Column(
         modifier = Modifier
             .width(176.dp)
@@ -1342,11 +1387,15 @@ private fun DeckLiveChannelCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(90.dp)
-                .background(DeckLogoBoxBg)
+                .background(logoBackdrop)
                 .padding(10.dp),
             contentAlignment = Alignment.Center,
         ) {
-            ChannelLogo(channel = channel, modifier = Modifier.fillMaxSize())
+            ChannelLogo(
+                channel = channel,
+                modifier = Modifier.fillMaxSize(),
+                onContrastDetected = { contrast = it },
+            )
             if (!channel.country.isNullOrBlank()) {
                 CountryFlagIcon(
                     countryCode = channel.country,
@@ -1423,11 +1472,31 @@ private fun DeckContinueCard(
                 .background(DeckLogoBoxBg),
             contentAlignment = Alignment.Center,
         ) {
-            ChannelLogo(
-                channel = channel,
-                displayTitle = vodDisplayTitle(channel),
-                modifier = Modifier.fillMaxSize(),
-            )
+            if (!channel.logo.isNullOrBlank()) {
+                ChannelLogo(
+                    channel = channel,
+                    displayTitle = vodDisplayTitle(channel),
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = initials(vodDisplayTitle(channel)),
+                        color = Color.White,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                    )
+                    Text(
+                        text = if (channel.contentType == "series") "SERIE" else "FILM",
+                        color = DeckAccent,
+                        fontSize = 8.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
         }
         Column(
             modifier = Modifier

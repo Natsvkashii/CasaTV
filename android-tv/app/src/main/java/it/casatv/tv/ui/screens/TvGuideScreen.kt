@@ -477,11 +477,11 @@ private fun EpgTimelineGrid(
     val nowMarkerX = (nowOffsetMinutes * dpPerMinute).dp
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Timeline time header + NOW pill
+        // Timeline time header + non-overlapping ORA pill lane
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(34.dp)
+                .height(42.dp)
                 .background(Color(0xFF0E161C))
                 .padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -497,14 +497,36 @@ private fun EpgTimelineGrid(
                     fontWeight = FontWeight.Bold,
                 )
             }
-            Box(
+            Column(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight()
                     .horizontalScroll(horizontalScroll),
+                verticalArrangement = Arrangement.Center,
             ) {
+                Box(
+                    modifier = Modifier
+                        .height(18.dp)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .offset(x = (nowMarkerX - 28.dp).coerceAtLeast(0.dp))
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(DeckCyan)
+                            .padding(horizontal = 7.dp, vertical = 1.dp),
+                    ) {
+                        Text(
+                            text = "ORA $nowTimeText",
+                            color = Color(0xFF041016),
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                        )
+                    }
+                }
                 Row(
-                    modifier = Modifier.fillMaxHeight(),
+                    modifier = Modifier.height(20.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     repeat(slotCount) { idx ->
@@ -519,26 +541,11 @@ private fun EpgTimelineGrid(
                             Text(
                                 text = label,
                                 color = Color(0xFFB5C4D0),
-                                fontSize = 12.sp,
+                                fontSize = 11.sp,
                                 fontWeight = FontWeight.Medium,
                             )
                         }
                     }
-                }
-                Box(
-                    modifier = Modifier
-                        .offset(x = (nowMarkerX - 30.dp).coerceAtLeast(0.dp))
-                        .align(Alignment.CenterStart)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(DeckCyan)
-                        .padding(horizontal = 8.dp, vertical = 2.dp),
-                ) {
-                    Text(
-                        text = "ORA $nowTimeText",
-                        color = Color(0xFF041016),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                    )
                 }
             }
         }

@@ -14,6 +14,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
+import it.casatv.tv.BuildConfig
 
 data class CasaPalette(
     val isLight: Boolean,
@@ -63,6 +64,23 @@ val DarkCasaPalette = CasaPalette(
     green = Color(0xFF22C55E),
     greenDark = Color(0xFF16A34A),
     red = Color(0xFFE50914),
+    amber = Color(0xFFF59E0B),
+)
+
+val PreviewDeckCasaPalette = CasaPalette(
+    isLight = false,
+    background = Color(0xFF0C1217),
+    backgroundDeep = Color(0xFF090E12),
+    surface = Color(0xFF131C23),
+    surfaceHigh = Color(0xFF19252E),
+    border = Color(0xFF23323D),
+    text = Color(0xFFFFFFFF),
+    muted = Color(0xFF8CA0B0),
+    dim = Color(0xFF6B8092),
+    blue = Color(0xFF38D4F5),
+    green = Color(0xFF38D4F5),
+    greenDark = Color(0xFF16A0C2),
+    red = Color(0xFFFF5A6E),
     amber = Color(0xFFF59E0B),
 )
 
@@ -154,6 +172,25 @@ private val DarkMaterialColorScheme = darkColorScheme(
     onSurfaceVariant = Color(0xFFA3A3A3),
     outline = Color(0xFF2B2B2B),
     error = Color(0xFFE50914),
+    onError = Color(0xFFFFFFFF),
+)
+
+private val PreviewDeckMaterialColorScheme = darkColorScheme(
+    primary = Color(0xFF38D4F5),
+    onPrimary = Color(0xFF041016),
+    primaryContainer = Color(0xFF172834),
+    onPrimaryContainer = Color(0xFFFFFFFF),
+    secondary = Color(0xFF8CA0B0),
+    onSecondary = Color(0xFF041016),
+    tertiary = Color(0xFF6B8092),
+    background = Color(0xFF0C1217),
+    onBackground = Color(0xFFFFFFFF),
+    surface = Color(0xFF131C23),
+    onSurface = Color(0xFFFFFFFF),
+    surfaceVariant = Color(0xFF19252E),
+    onSurfaceVariant = Color(0xFF8CA0B0),
+    outline = Color(0xFF23323D),
+    error = Color(0xFFFF5A6E),
     onError = Color(0xFFFFFFFF),
 )
 
@@ -249,8 +286,17 @@ fun CasaTvTheme(
     darkTheme: Boolean = false,
     content: @Composable () -> Unit,
 ) {
-    val palette = if (darkTheme) DarkCasaPalette else LightCasaPalette
-    val materialScheme = if (darkTheme) DarkMaterialColorScheme else LightMaterialColorScheme
+    val usePreview = BuildConfig.IS_PREVIEW_DECK
+    val palette = when {
+        usePreview -> PreviewDeckCasaPalette
+        darkTheme -> DarkCasaPalette
+        else -> LightCasaPalette
+    }
+    val materialScheme = when {
+        usePreview -> PreviewDeckMaterialColorScheme
+        darkTheme -> DarkMaterialColorScheme
+        else -> LightMaterialColorScheme
+    }
 
     CompositionLocalProvider(LocalCasaPalette provides palette) {
         MaterialTheme(

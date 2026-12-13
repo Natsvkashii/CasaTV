@@ -440,7 +440,7 @@ class CasaHttpServer(
             return
         }
         clientTouchCache[deviceId] = signature to now
-        val deviceName = session.header("x-device-name").ifBlank { "Android TV" }
+        val deviceName = sanitizeDeviceName(session.header("x-device-name")).ifBlank { "Android TV" }
         val platform = session.header("x-device-platform").ifBlank { "Android TV" }
         val appVersion = session.header("x-app-version")
         val ip = session.remoteIpAddress ?: ""
@@ -3289,7 +3289,7 @@ class CasaHttpServer(
                                     put("startedAt", row.startedAt)
                                     put("endedAt", row.endedAt)
                                     put("durationSec", row.durationSec)
-                                    put("deviceName", row.deviceName)
+                                    put("deviceName", sanitizeDeviceName(row.deviceName))
                                 },
                             )
                         }
@@ -3309,7 +3309,7 @@ class CasaHttpServer(
             val body = session.jsonBody()
             val channelId = body.string("channelId").ifBlank { body.string("itemId") }.trim()
             if (channelId.isBlank()) return errorResponse(Response.Status.BAD_REQUEST, "channelId mancante")
-            val devName = body.string("deviceName").ifBlank { session.header("x-device-name") }
+            val devName = sanitizeDeviceName(body.string("deviceName").ifBlank { session.header("x-device-name") })
             val hid = db.startOrUpdateWatchHistory(profile.id, channelId, null, devName)
             return jsonResponse(buildJsonObject {
                 put("ok", true)
@@ -3323,7 +3323,7 @@ class CasaHttpServer(
             if (channelId.isBlank() && (historyId == null || historyId <= 0L)) {
                 return errorResponse(Response.Status.BAD_REQUEST, "channelId o historyId mancante")
             }
-            val devName = body.string("deviceName").ifBlank { session.header("x-device-name") }
+            val devName = sanitizeDeviceName(body.string("deviceName").ifBlank { session.header("x-device-name") })
             if (historyId != null && historyId > 0L) {
                 historyWriteExecutor.execute {
                     runCatching { db.startOrUpdateWatchHistory(profile.id, channelId, historyId, devName) }
@@ -3343,7 +3343,7 @@ class CasaHttpServer(
             val body = session.jsonBody()
             val historyId = body.long("historyId")
             val channelId = body.string("channelId").ifBlank { body.string("itemId") }.trim()
-            val devName = body.string("deviceName").ifBlank { session.header("x-device-name") }
+            val devName = sanitizeDeviceName(body.string("deviceName").ifBlank { session.header("x-device-name") })
             historyWriteExecutor.execute {
                 runCatching { db.finishWatchHistory(profile.id, historyId, channelId, devName) }
             }
@@ -5019,6 +5019,18 @@ class CasaHttpServer(
         putJsonArray("upcoming") {}
     }
 
+    private fun sanitizeDeviceName(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        val hadMarkup = trimmed.contains('<')
+        val stripped = HTML_TAG_RE.replace(trimmed, " ").replace(MULTI_SPACE_RE, " ").trim()
+        return when {
+            stripped.isNotEmpty() -> stripped.take(48)
+            hadMarkup -> "Browser Web"
+            else -> "Dispositivo"
+        }
+    }
+
     private fun categoryName(category: String, language: String): String {
         if (category.equals(M3uParser.GENERAL_CATEGORY, ignoreCase = true) || category.isBlank()) {
             return textOf(language).t("Generali", "General", "General")
@@ -5228,6 +5240,8 @@ class CasaHttpServer(
     companion object {
         /** TV app version this server is built for; shown by the update check. */
         const val TV_LATEST_VERSION = BuildConfig.VERSION_NAME
+        private val HTML_TAG_RE = Regex("<[^>]*(?:>|$)")
+        private val MULTI_SPACE_RE = Regex("\\s+")
     }
 }
 

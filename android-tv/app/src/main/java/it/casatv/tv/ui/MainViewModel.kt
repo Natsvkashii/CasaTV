@@ -3439,6 +3439,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun checkGitHubUpdates(force: Boolean = false) {
+        if (BuildConfig.IS_PREVIEW_DECK) {
+            if (force) showMessage("Versione Preview: aggiornamenti automatici disattivati")
+            return
+        }
         viewModelScope.launch {
             val ghUpdate = githubUpdater.checkForUpdate(force = force)
             if (ghUpdate != null) {
@@ -3544,6 +3548,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun checkForUpdates(silent: Boolean = true) {
+        if (BuildConfig.IS_PREVIEW_DECK) {
+            if (!silent) showMessage("Versione Preview: aggiornamenti automatici disattivati")
+            return
+        }
         viewModelScope.launch {
             val currentVersion = it.casatv.tv.BuildConfig.VERSION_NAME
             val ghInfo = githubUpdater.checkForUpdate(force = !silent)

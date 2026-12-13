@@ -1043,6 +1043,19 @@ fun TvUniversalSearchBar(
                     modifier = Modifier
                         .fillMaxWidth()
                         .focusRequester(fieldFocus)
+                        .onPreviewKeyEvent { keyEvent ->
+                            val code = keyEvent.nativeKeyEvent.keyCode
+                            if (code == AndroidKeyEvent.KEYCODE_ENTER || code == AndroidKeyEvent.KEYCODE_NUMPAD_ENTER) {
+                                if (keyEvent.type == KeyEventType.KeyUp) {
+                                    isEditing = false
+                                    keyboard?.hide()
+                                    onSearch()
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        }
                         .onFocusChanged { state ->
                             if (state.isFocused) {
                                 fieldHadFocus = true

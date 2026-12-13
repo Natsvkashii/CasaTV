@@ -1953,7 +1953,9 @@ class UnifiedBookStore private constructor(context: Context) {
         private const val EXT_MARKER = "\u0001"
         private val STREAM_TAIL_ID_RE = Regex("""^(\d+)(\.[A-Za-z0-9]+)?(?:\?(.*))?$""", RegexOption.IGNORE_CASE)
         private val TOKEN_RE = Regex("[\\p{L}\\p{N}]+")
-        private val VOD_QUALITY_RE = Regex("""\s*(?:\[[^\]]*\]|\([^\)]*\)|\b(?:4K|UHD|FHD|HD|SD|HEVC|H\.?265|SUB\s*ITA|MULTI)\b)\s*""", RegexOption.IGNORE_CASE)
+        private val VOD_PREFIX_RE = Regex("""^(?:[a-z]{2}\s*[\|\-:]\s*)+""", RegexOption.IGNORE_CASE)
+        private val VOD_QUALITY_RE = Regex("""\s*(?:\[[^\]]*\]|\([^\)]*\)|\b(?:4K|UHD|FHD|HD|SD|HEVC|H\.?265|SUB\s*ITA|MULTI|VOSE|DUAL|DUB|SUBS|ITA|ENG|ESP|SPA|FRE|FRA|GER|DEU|TUR|POR|RUS|ARA|JAP|JPN|LAT)\b)\s*""", RegexOption.IGNORE_CASE)
+        private val VOD_NON_ALNUM_RE = Regex("""[^a-z0-9 ]+""")
 
         private fun canonicalVodListKey(row: EntityRow): String {
             val base = if (row.contentType == "series") {
@@ -1962,7 +1964,9 @@ class UnifiedBookStore private constructor(context: Context) {
                 row.name
             }
             val norm = base.lowercase(Locale.ROOT)
+                .replace(VOD_PREFIX_RE, "")
                 .replace(VOD_QUALITY_RE, " ")
+                .replace(VOD_NON_ALNUM_RE, " ")
                 .replace(Regex("\\s+"), " ")
                 .trim()
             return "${row.contentType}|${norm.ifEmpty { row.id }}"
