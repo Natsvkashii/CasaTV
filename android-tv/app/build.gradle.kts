@@ -13,8 +13,8 @@ android {
         applicationId = "it.casatv.tv"
         minSdk = 24
         targetSdk = 35
-        versionCode = 2612016
-        versionName = "26.12.016"
+        versionCode = 2612031
+        versionName = "26.12.031"
         buildConfigField("String", "GITHUB_REPO", "\"Natsvkashii/CasaTV\"")
         buildConfigField("Boolean", "IS_PREVIEW_DECK", "false")
 
