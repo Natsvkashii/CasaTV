@@ -2,31 +2,31 @@
 
 :root,
 [data-theme="dark"] {
-  --bg: #000000;
-  --bg-deep: #000000;
-  --surface: #0D0D0D;
-  --surface-solid: #0D0D0D;
-  --surface-high: #171717;
-  --border: #2B2B2B;
-  --border-soft: #222222;
+  --bg: #0C1217;
+  --bg-deep: #090E12;
+  --surface: #131C23;
+  --surface-solid: #131C23;
+  --surface-high: #1A2630;
+  --border: #23323D;
+  --border-soft: #1C2933;
   --text: #FFFFFF;
-  --muted: #B3B3B3;
-  --dim: #737373;
-  --blue: #FFFFFF;
-  --accent: #FFFFFF;
-  --accent-mid: #E5E5E5;
-  --accent-deep: #FFFFFF;
-  --accent-light: #E5E5E5;
-  --accent-soft: rgba(255, 255, 255, 0.14);
-  --on-accent: #000000;
+  --muted: #8CA0B0;
+  --dim: #647989;
+  --blue: #38D4F5;
+  --accent: #38D4F5;
+  --accent-mid: #22C4E8;
+  --accent-deep: #0EA5E9;
+  --accent-light: #67E8F9;
+  --accent-soft: rgba(56, 212, 245, 0.16);
+  --on-accent: #071117;
   --red: #EF4444;
   --amber: #F59E0B;
-  --card-stage: #111111;
-  --card-badge-bg: rgba(0, 0, 0, 0.85);
-  --focus-bg: #FFFFFF;
-  --focus-text: #000000;
+  --card-stage: #111A21;
+  --card-badge-bg: rgba(12, 18, 23, 0.88);
+  --focus-bg: #38D4F5;
+  --focus-text: #071117;
   --focus-sub: #D4D4D4;
-  --pill-bg: #111111;
+  --pill-bg: #131C23;
   --ghost-bg: rgba(255, 255, 255, 0.08);
   --shadow: 0 20px 52px rgba(0, 0, 0, 0.75);
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
@@ -4627,3 +4627,162 @@ html.is-ios .player-bottom-strip {
 .activity-OK { color:#75e5b4; }
 .activity-WARN { color:#ffd38b; }
 .activity-ERROR { color:#ff9592; }
+
+/* Deck UI Channels Bar, EPG Guide & Scoperte Discovery */
+.deck-channels-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+}
+.deck-chip-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.deck-chip-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  margin-right: 2px;
+}
+.deck-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-high);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+.deck-chip:hover {
+  border-color: var(--accent);
+}
+.deck-chip.is-active {
+  background: var(--accent);
+  color: var(--on-accent);
+  border-color: var(--accent);
+  font-weight: 700;
+}
+.deck-guide-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+  gap: 12px;
+}
+.deck-guide-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  transition: border-color 0.15s, transform 0.15s;
+}
+.deck-guide-card:hover {
+  border-color: var(--accent);
+  transform: translateY(-1px);
+}
+.deck-guide-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.deck-guide-logo {
+  width: 44px;
+  height: 30px;
+  object-fit: contain;
+  border-radius: 6px;
+  background: var(--card-stage);
+  padding: 2px;
+}
+.deck-guide-title {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--text);
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.deck-guide-prog {
+  background: var(--surface-high);
+  border-radius: 10px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.deck-guide-prog-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.deck-guide-prog-time {
+  font-size: 11.5px;
+  color: var(--accent);
+  font-family: var(--mono);
+}
+.deck-disc-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.deck-disc-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 14px;
+}
+.deck-disc-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.deck-disc-media {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+}
+.deck-disc-thumb {
+  width: 76px;
+  height: 52px;
+  border-radius: 8px;
+  object-fit: cover;
+  background: var(--card-stage);
+  flex-shrink: 0;
+}
+.deck-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.deck-badge.is-approved {
+  background: rgba(52, 211, 153, 0.16);
+  color: #34D399;
+}
