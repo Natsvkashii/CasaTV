@@ -112,6 +112,7 @@ data class ServerConfig(
     val facets: Facets = Facets(),
     val defaultCountry: String = "IT",
     val activeProfile: Profile? = null,
+    val topCountries: List<String> = emptyList(),
     val epg: EpgSummary = EpgSummary(),
     val catalog: CatalogSummary = CatalogSummary(),
 )

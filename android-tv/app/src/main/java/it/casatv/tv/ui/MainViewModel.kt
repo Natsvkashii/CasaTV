@@ -212,6 +212,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _tvCountry = MutableStateFlow<String?>(null)
     val tvCountry: StateFlow<String?> = _tvCountry.asStateFlow()
 
+    private val _topTvCountries = MutableStateFlow(listOf("IT", "US", "ES", "GB"))
+    val topTvCountries: StateFlow<List<String>> = _topTvCountries.asStateFlow()
+
+    private val _tvSortMode = MutableStateFlow(
+        prefs.getString(KEY_TV_SORT_MODE, "famous")?.takeIf { it in setOf("famous", "most_watched", "name") } ?: "famous",
+    )
+    val tvSortMode: StateFlow<String> = _tvSortMode.asStateFlow()
+
     private val _zapQueue = MutableStateFlow(offlineCache.cachedData.channels)
     val zapQueue: StateFlow<List<Channel>> = _zapQueue.asStateFlow()
 
@@ -687,6 +695,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         _serverRelayEnabled.value = serverConfig.serverRelayEnabled
         prefs.edit().putBoolean(KEY_SERVER_RELAY_ENABLED, serverConfig.serverRelayEnabled).apply()
+        val dynamicTop = serverConfig.topCountries
+            .mapNotNull { normalizeCountryCode(it) }
+            .ifEmpty {
+                listOfNotNull(
+                    normalizeCountryCode(serverConfig.defaultCountry),
+                    "IT",
+                    "US",
+                    "ES",
+                    "GB",
+                )
+            }
+            .distinct()
+            .take(4)
+        _topTvCountries.value = dynamicTop
     }
 
     fun setServerRelayEnabled(enabled: Boolean) {
@@ -1354,12 +1376,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ?: "IT"
     }
 
+    fun setTvSortMode(mode: String) {
+        val norm = if (mode in setOf("famous", "most_watched", "name")) mode else "famous"
+        if (_tvSortMode.value == norm && _zapQueue.value.isNotEmpty()) return
+        _tvSortMode.value = norm
+        prefs.edit().putString(KEY_TV_SORT_MODE, norm).apply()
+        channelsScrollIndex = 0
+        channelsScrollOffset = 0
+        _zapQueue.value = emptyList()
+        _tvTotal.value = 0
+        _tvHasMore.value = false
+        _tvLoading.value = true
+        loadZapQueue()
+    }
+
     fun setTvCountry(country: String) {
         val profile = _activeProfile.value ?: return
         val code = normalizeCountryCode(country) ?: return
         _tvCountry.value = code
         channelsScrollIndex = 0
         channelsScrollOffset = 0
+        _zapQueue.value = emptyList()
+        _tvTotal.value = 0
+        _tvHasMore.value = false
+        _tvLoading.value = true
         prefs.edit().putString(tvCountryKey(profile.id), code).apply()
         loadZapQueue(code)
         if (_vodItems.value.isNotEmpty()) {
@@ -1386,6 +1426,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         zapMoreJob = null
         zapOffset = 0
         _tvLoadingMore.value = false
+        val sortParam = _tvSortMode.value
+        val reqCode = normalizeCountryCode(country)
+        if (zapCountryCode != reqCode) {
+            _zapQueue.value = emptyList()
+            _tvTotal.value = 0
+            _tvHasMore.value = false
+        }
         zapJob = viewModelScope.launch {
             _tvLoading.value = true
             _tvError.value = null
@@ -1396,15 +1443,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 var fallback = false
                 var effectiveCode: String? = code
                 var page = if (code != null) {
-                    api.channels(country = code, type = "live", limit = pageSize, offset = 0, sort = "number", paginated = true)
+                    api.channels(country = code, type = "live", limit = pageSize, offset = 0, sort = sortParam, paginated = true)
                 } else {
-                    api.channels(type = "live", limit = pageSize, offset = 0, sort = "number", paginated = true)
+                    api.channels(type = "live", limit = pageSize, offset = 0, sort = sortParam, paginated = true)
                 }
 
                 // A playlist without country metadata must not leave the TV
                 // screen empty: show the whole catalog, clearly marked.
                 if (code != null && page.items.isEmpty()) {
-                    page = api.channels(type = "live", limit = pageSize, offset = 0, sort = "number", paginated = true)
+                    page = api.channels(type = "live", limit = pageSize, offset = 0, sort = sortParam, paginated = true)
                     fallback = page.items.isNotEmpty()
                     effectiveCode = null
                 }
@@ -1416,7 +1463,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val lastHasMore = page.hasMore
                 val totalCount = page.total
 
-                val items = collected.sortedWith(channelOrder)
+                val items = if (sortParam == "number") collected.sortedWith(channelOrder) else collected
                 zapCountryCode = effectiveCode
                 zapOffset = nextOffset
                 _tvTotal.value = totalCount.coerceAtLeast(items.size)
@@ -1477,7 +1524,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     type = "live",
                     limit = pageSize,
                     offset = zapOffset,
-                    sort = "number",
+                    sort = _tvSortMode.value,
                     paginated = true,
                 )
                 val existing = _zapQueue.value
@@ -3983,6 +4030,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val KEY_SUB_COLOR = "sub_color"
         private const val KEY_SUB_BG_ALPHA = "sub_bg_alpha"
         private const val KEY_SUB_SIZE_SCALE = "sub_size_scale"
+        private const val KEY_TV_SORT_MODE = "tv_sort_mode"
 
         private val DEFAULT_AVATARS = (1..30).map { "avatar_%02d".format(it) }
         private val DEFAULT_LANGUAGES = listOf(

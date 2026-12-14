@@ -9,6 +9,7 @@ import fi.iki.elonen.NanoHTTPD.Method
 import fi.iki.elonen.NanoHTTPD.Response
 import it.casatv.server.BuildConfig
 import it.casatv.server.core.ActivityLog
+import it.casatv.server.core.ChannelPopularityManager
 import it.casatv.server.core.ClientRow
 import it.casatv.server.core.DiagnosticCodes
 import it.casatv.server.core.DiagnosticLogInput
@@ -88,6 +89,7 @@ class CasaHttpServer(
     private val liveRelay = LiveRelayManager(context)
     private val timeshift = TimeshiftManager(context, liveRelay)
     private val epg = EpgManager.get(context)
+    private val popularity = ChannelPopularityManager.get(context)
     private val diag = ServerDiagnosticLogger.get(context)
     private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val vodHttpClient = okhttp3.OkHttpClient.Builder()
@@ -600,6 +602,9 @@ class CasaHttpServer(
                 put("facets", facetsJson(lang))
                 put("defaultCountry", profile.country)
                 put("activeProfile", profileJson(profile, lang))
+                putJsonArray("topCountries") {
+                    popularity.topCountriesForProfile(profile.id, profile.country, db).forEach { add(it) }
+                }
                 putJsonObject("epg") {
                     put("sources", epgSummary.sources)
                     put("programs", epgSummary.programs)
@@ -904,7 +909,12 @@ class CasaHttpServer(
             emptySet()
         }
         val query = session.parm("q").takeIf { it.isNotBlank() }
-        val sortByName = session.parm("sort") == "name"
+        val sortParam = session.parm("sort").lowercase(Locale.ROOT)
+        val sortByName = sortParam == "name"
+        val usePopularitySort = (sortParam == "famous" || sortParam == "most_watched") &&
+            !isVodRequest &&
+            !favoriteOnly &&
+            query == null
         val limit = session.parm("limit").toIntOrNull()?.coerceIn(1, 15000) ?: 100
         val offset = session.parm("offset").toIntOrNull()?.coerceAtLeast(0) ?: 0
         val paginated = session.parm("paginated") == "1"
@@ -963,22 +973,51 @@ class CasaHttpServer(
                 },
             )
         }
-        val (slice, total) = db.queryChannels(
-            country = country,
-            category = category,
-            categories = resolvedCategories,
-            languageCodes = languageCodes,
-            vodLangCountries = vodLangCountries,
-            vodLangCategories = vodLangCategories,
-            query = query,
-            favoriteOnlyProfileId = if (favoriteOnly) profile.id else null,
-            contentType = contentType,
-            sortByName = sortByName,
-            dedupVod = dedupVod,
-            dedupLive = dedupLive,
-            limit = limit,
-            offset = offset,
-        )
+        val (slice, total) = if (usePopularitySort) {
+            val (pool, poolTotal) = db.queryChannels(
+                country = country,
+                category = category,
+                categories = resolvedCategories,
+                languageCodes = languageCodes,
+                vodLangCountries = vodLangCountries,
+                vodLangCategories = vodLangCategories,
+                query = null,
+                favoriteOnlyProfileId = null,
+                contentType = contentType,
+                sortByName = false,
+                dedupVod = false,
+                dedupLive = dedupLive,
+                limit = maxOf(offset + limit, 1200).coerceAtMost(2500),
+                offset = 0,
+            )
+            val ranked = popularity.rankChannels(
+                country = country,
+                sortMode = sortParam,
+                profileId = profile.id,
+                channels = pool,
+                serverDb = db,
+            )
+            val end = (offset + limit).coerceAtMost(ranked.size)
+            val pageSlice = if (offset < ranked.size) ranked.subList(offset, end) else emptyList()
+            pageSlice to maxOf(poolTotal, ranked.size)
+        } else {
+            db.queryChannels(
+                country = country,
+                category = category,
+                categories = resolvedCategories,
+                languageCodes = languageCodes,
+                vodLangCountries = vodLangCountries,
+                vodLangCategories = vodLangCategories,
+                query = query,
+                favoriteOnlyProfileId = if (favoriteOnly) profile.id else null,
+                contentType = contentType,
+                sortByName = sortByName,
+                dedupVod = dedupVod,
+                dedupLive = dedupLive,
+                limit = limit,
+                offset = offset,
+            )
+        }
         val progressMap = if (contentType in setOf("vod", "movie", "series") || slice.any { it.isVod }) {
             db.getVodProgressMap(profile.id, slice.map { it.id })
         } else {

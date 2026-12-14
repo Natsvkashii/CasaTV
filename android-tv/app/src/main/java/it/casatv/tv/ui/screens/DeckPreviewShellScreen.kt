@@ -71,6 +71,7 @@ import it.casatv.tv.data.Channel
 import it.casatv.tv.data.GlobalSearchResult
 import it.casatv.tv.ui.MainViewModel
 import it.casatv.tv.ui.TvMixRegionPickerHost
+import it.casatv.tv.ui.buildCountryCatalog
 import it.casatv.tv.ui.components.CasaIcons
 import it.casatv.tv.ui.components.ChannelLivePreviewBox
 import it.casatv.tv.ui.components.ChannelLogo
@@ -78,7 +79,9 @@ import it.casatv.tv.ui.components.CountryFlagIcon
 import it.casatv.tv.ui.components.LogoContrastCache
 import it.casatv.tv.ui.components.ProfileAvatarBadge
 import it.casatv.tv.ui.components.TvUniversalSearchBar
+import it.casatv.tv.ui.countryName
 import it.casatv.tv.ui.initials
+import androidx.compose.ui.window.Dialog
 import kotlinx.coroutines.delay
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
@@ -141,7 +144,10 @@ fun DeckPreviewShellScreen(
     var railExpanded by remember { mutableStateOf(false) }
 
     val profile by vm.activeProfile.collectAsStateWithLifecycle()
+    val config by vm.config.collectAsStateWithLifecycle()
     val tvCountry by vm.tvCountry.collectAsStateWithLifecycle()
+    val topTvCountries by vm.topTvCountries.collectAsStateWithLifecycle()
+    val tvSortMode by vm.tvSortMode.collectAsStateWithLifecycle()
     val zapQueue by vm.zapQueue.collectAsStateWithLifecycle()
     val tvLoading by vm.tvLoading.collectAsStateWithLifecycle()
     val vodItems by vm.vodItems.collectAsStateWithLifecycle()
@@ -334,6 +340,10 @@ fun DeckPreviewShellScreen(
                     DeckSection.CHANNELS -> DeckChannelsSplitScreen(
                         vm = vm,
                         tvCountry = tvCountry,
+                        topCountries = topTvCountries,
+                        sortMode = tvSortMode,
+                        countryFacets = config?.facets?.countries.orEmpty(),
+                        language = profile?.language ?: "it",
                         channels = zapQueue,
                         loading = tvLoading,
                         epgGuide = epgGuide,
@@ -725,6 +735,10 @@ private fun DeckHomeScreen(
 private fun DeckChannelsSplitScreen(
     vm: MainViewModel,
     tvCountry: String?,
+    topCountries: List<String>,
+    sortMode: String,
+    countryFacets: List<it.casatv.tv.data.Facet>,
+    language: String,
     channels: List<Channel>,
     loading: Boolean,
     epgGuide: it.casatv.tv.data.EpgDeckGuideResponse?,
@@ -734,22 +748,31 @@ private fun DeckChannelsSplitScreen(
         epgGuide?.channels.orEmpty().associateBy { it.id }
     }
     var selectedChannel by remember(channels) { mutableStateOf(channels.firstOrNull()) }
+    var showAllCountriesDialog by remember { mutableStateOf(false) }
 
-    LaunchedEffect(channels) {
-        if (selectedChannel == null || channels.none { it.id == selectedChannel?.id }) {
+    LaunchedEffect(channels, loading) {
+        if (channels.isEmpty()) {
+            selectedChannel = null
+        } else if (selectedChannel == null || channels.none { it.id == selectedChannel?.id }) {
             selectedChannel = channels.firstOrNull()
         }
+    }
+
+    val allCountriesAlpha = remember(countryFacets, language) {
+        buildCountryCatalog(countryFacets, language)
+            .sortedBy { it.name.lowercase(Locale.ROOT) }
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 18.dp, vertical = 12.dp),
+            .padding(horizontal = 18.dp, vertical = 10.dp),
     ) {
+        // Header Row: Dynamic Top 4 countries (ordered by watch time) + active + "Tutti i paesi" button
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
                 text = "Canali",
@@ -757,8 +780,8 @@ private fun DeckChannelsSplitScreen(
                 fontSize = 20.sp,
                 fontWeight = FontWeight.Bold,
             )
-            val quickCountries = remember(tvCountry) {
-                val base = listOf("IT", "US", "GB", "ES", "DE", "FR")
+            val quickCountries = remember(topCountries, tvCountry) {
+                val base = topCountries.take(4).ifEmpty { listOf("IT", "US", "ES", "GB") }
                 val cur = tvCountry?.trim()?.uppercase(Locale.ROOT)?.takeIf { it.length == 2 }
                 if (cur != null && cur !in base) listOf(cur) + base else base
             }
@@ -770,20 +793,67 @@ private fun DeckChannelsSplitScreen(
             ) {
                 items(quickCountries, key = { "ch_cc_$it" }) { cc ->
                     val selected = tvCountry.equals(cc, ignoreCase = true)
-                    DeckGenreChip(
-                        label = cc,
+                    DeckCountryChip(
+                        code = cc,
                         selected = selected,
                         onClick = { vm.setTvCountry(cc) },
                     )
                 }
+                item(key = "all_countries_btn") {
+                    DeckGenreChip(
+                        label = "Tutti i paesi ▾",
+                        selected = showAllCountriesDialog,
+                        onClick = { showAllCountriesDialog = true },
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
+
+        // Sort Selector Row: Più famosi | Più visti | A–Z
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "Ordina:",
+                color = DeckTextDim,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            listOf(
+                "famous" to "Più famosi",
+                "most_watched" to "Più visti",
+                "name" to "A–Z",
+            ).forEach { (mode, label) ->
+                DeckGenreChip(
+                    label = label,
+                    selected = sortMode == mode,
+                    onClick = { vm.setTvSortMode(mode) },
+                )
             }
         }
 
         Spacer(Modifier.height(8.dp))
 
         if (loading && channels.isEmpty()) {
+            val activeCountryLabel = remember(tvCountry, language) {
+                tvCountry?.let { countryName(it, language) } ?: "paese selezionato"
+            }
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = DeckAccent)
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    CircularProgressIndicator(color = DeckAccent, strokeWidth = 3.dp)
+                    Text(
+                        text = "Caricamento canali di $activeCountryLabel...",
+                        color = DeckTextDim,
+                        fontSize = 13.sp,
+                    )
+                }
             }
             return
         }
@@ -1051,6 +1121,134 @@ private fun DeckChannelsSplitScreen(
                 }
             }
         }
+    }
+
+    if (showAllCountriesDialog) {
+        Dialog(onDismissRequest = { showAllCountriesDialog = false }) {
+            Column(
+                modifier = Modifier
+                    .width(460.dp)
+                    .height(420.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(DeckCardBg)
+                    .border(1.dp, DeckStroke, RoundedCornerShape(16.dp))
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Tutti i paesi (A–Z)",
+                        color = Color.White,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    DeckGenreChip(
+                        label = "Chiudi",
+                        selected = false,
+                        onClick = { showAllCountriesDialog = false },
+                    )
+                }
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    items(allCountriesAlpha, key = { "all_cc_${it.code}" }) { facet ->
+                        val active = tvCountry.equals(facet.code, ignoreCase = true)
+                        val interaction = remember { MutableInteractionSource() }
+                        val focused by interaction.collectIsFocusedAsState()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    when {
+                                        active -> Color(0xFF17313E)
+                                        focused -> DeckCardElevated
+                                        else -> Color(0xFF0E161D)
+                                    },
+                                )
+                                .border(
+                                    width = if (focused || active) 1.5.dp else 1.dp,
+                                    color = if (focused || active) DeckAccent else DeckStroke.copy(alpha = 0.5f),
+                                    shape = RoundedCornerShape(10.dp),
+                                )
+                                .clickable(interactionSource = interaction, indication = null) {
+                                    showAllCountriesDialog = false
+                                    vm.setTvCountry(facet.code)
+                                }
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                CountryFlagIcon(countryCode = facet.code, width = 20.dp, height = 14.dp)
+                                Text(
+                                    text = facet.name,
+                                    color = if (active) DeckAccent else Color.White,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (facet.count > 0) {
+                                Text(
+                                    text = "${facet.count}",
+                                    color = if (active) DeckAccent else DeckTextDim,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeckCountryChip(
+    code: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(
+                when {
+                    selected -> DeckAccent
+                    focused -> DeckCardElevated
+                    else -> DeckCardBg
+                },
+            )
+            .border(
+                width = if (focused) 1.5.dp else 1.dp,
+                color = if (focused || selected) DeckAccent else DeckStroke,
+                shape = RoundedCornerShape(999.dp),
+            )
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        CountryFlagIcon(countryCode = code, width = 16.dp, height = 11.dp)
+        Text(
+            text = code,
+            color = if (selected) Color(0xFF041016) else Color.White,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+        )
     }
 }
 

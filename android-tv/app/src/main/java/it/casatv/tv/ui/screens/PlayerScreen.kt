@@ -106,6 +106,7 @@ import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import it.casatv.tv.BuildConfig
 import it.casatv.tv.CasaTvApplication
 import it.casatv.tv.R
 import it.casatv.tv.data.Channel
@@ -127,6 +128,12 @@ import it.casatv.tv.ui.components.CountryFlagIcon
 import it.casatv.tv.ui.components.OsdAudioTrack
 import it.casatv.tv.ui.components.OsdSubtitleTrack
 import it.casatv.tv.ui.components.PlayerOsdMenu
+import it.casatv.tv.ui.components.VLC_SLEEP_MINUTES
+import it.casatv.tv.ui.components.VLC_SPEED_OPTIONS
+import it.casatv.tv.ui.components.VlcBarAction
+import it.casatv.tv.ui.components.VlcDrawerAction
+import it.casatv.tv.ui.components.VlcPlayerSettingsDrawer
+import it.casatv.tv.ui.components.VlcPreviewBottomBar
 import it.casatv.tv.ui.components.applyAudioTrack
 import it.casatv.tv.ui.components.applySubtitleTrack
 import it.casatv.tv.ui.components.disableSubtitles
@@ -134,6 +141,8 @@ import it.casatv.tv.ui.components.extractOsdAudioTracks
 import it.casatv.tv.ui.components.extractOsdSubtitleTracks
 import it.casatv.tv.ui.components.formatStreamInfo
 import it.casatv.tv.ui.components.resolveFlagAssetCode
+import it.casatv.tv.ui.components.vlcBarActions
+import it.casatv.tv.ui.components.vlcDrawerActions
 import it.casatv.tv.ui.countryFacet
 import it.casatv.tv.ui.countryName
 import it.casatv.tv.ui.countryTimeTextOrNull
@@ -281,6 +290,13 @@ fun PlayerScreen(vm: MainViewModel) {
     var osdMenuOpen by remember { mutableStateOf(false) }
     var osdRow by remember { mutableIntStateOf(0) }
     var osdCol by remember { mutableIntStateOf(0) }
+    var vlcSpeed by remember { mutableStateOf(1.0f) }
+    val vlcSpeedState by rememberUpdatedState(vlcSpeed)
+    var sleepTimerMinutes by remember { mutableIntStateOf(0) }
+    var vlcBarFocused by remember { mutableStateOf(false) }
+    var vlcBarIndex by remember { mutableIntStateOf(1) }
+    var vlcDrawerOpen by remember { mutableStateOf(false) }
+    var vlcDrawerIndex by remember { mutableIntStateOf(0) }
     var tracksState by remember { mutableStateOf(Tracks.EMPTY) }
     var activeSubtitleLines by remember { mutableStateOf<List<String>>(emptyList()) }
     val subColorHex by vm.subColorHex.collectAsStateWithLifecycle()
@@ -954,6 +970,105 @@ fun PlayerScreen(vm: MainViewModel) {
         buffering = true
         startCurrentLivePlayback()
         wakeControls()
+    }
+
+    fun openVlcDrawerAt(target: VlcDrawerAction? = null) {
+        val hasSrc = if (isVod) vodRelatedItems.isNotEmpty() else session.sources.size > 1
+        val rows = vlcDrawerActions(isVod, hasSrc)
+        val idx = target?.let { rows.indexOf(it) }?.takeIf { it >= 0 } ?: 0
+        vlcDrawerIndex = idx
+        vlcDrawerOpen = true
+        vlcBarFocused = false
+        controlsVisible = false
+    }
+
+    fun executeVlcBarAction(action: VlcBarAction) {
+        when (action) {
+            VlcBarAction.PREV_CHANNEL -> handleZapKey(-1, false)
+            VlcBarAction.NEXT_CHANNEL -> handleZapKey(1, false)
+            VlcBarAction.SEEK_BACK -> seekVodBy(-10_000L)
+            VlcBarAction.SEEK_FWD -> seekVodBy(10_000L)
+            VlcBarAction.PLAY_PAUSE -> pauseChannel()
+            VlcBarAction.SPEED -> {
+                if (isVod) {
+                    val curIdx = VLC_SPEED_OPTIONS.indexOfFirst { kotlin.math.abs(it - vlcSpeed) < 0.05f }
+                    val nextSpeed = VLC_SPEED_OPTIONS[((if (curIdx >= 0) curIdx else 2) + 1) % VLC_SPEED_OPTIONS.size]
+                    vlcSpeed = nextSpeed
+                    vm.showMessage(strings.t("Velocità: ${nextSpeed}x", "Speed: ${nextSpeed}x"))
+                }
+            }
+            VlcBarAction.AUDIO_SUB -> openVlcDrawerAt(VlcDrawerAction.AUDIO)
+            VlcBarAction.FAVORITE -> vm.toggleFavorite(channel)
+            VlcBarAction.SETTINGS -> openVlcDrawerAt(null)
+        }
+    }
+
+    fun handleVlcDrawerAction(action: VlcDrawerAction, delta: Int) {
+        when (action) {
+            VlcDrawerAction.SPEED -> if (isVod) {
+                val curIdx = VLC_SPEED_OPTIONS.indexOfFirst { kotlin.math.abs(it - vlcSpeed) < 0.05f }.let { if (it >= 0) it else 2 }
+                val nextIdx = (curIdx + delta + VLC_SPEED_OPTIONS.size) % VLC_SPEED_OPTIONS.size
+                vlcSpeed = VLC_SPEED_OPTIONS[nextIdx]
+            }
+            VlcDrawerAction.AUDIO -> if (audioTracks.isNotEmpty()) {
+                val cur = audioTracks.indexOfFirst { it.isSelected }.coerceAtLeast(0)
+                val next = (cur + delta + audioTracks.size) % audioTracks.size
+                applyAudioTrack(player, audioTracks[next])
+            }
+            VlcDrawerAction.SUBTITLES -> {
+                val total = 1 + subtitleTracks.size
+                val cur = if (subtitlesDisabled) 0 else (subtitleTracks.indexOfFirst { it.isSelected }.let { if (it >= 0) it + 1 else 0 })
+                val next = (cur + delta + total) % total
+                if (next == 0) disableSubtitles(player) else applySubtitleTrack(player, subtitleTracks[next - 1])
+            }
+            VlcDrawerAction.ASPECT -> {
+                val modes = listOf(
+                    AspectRatioFrameLayout.RESIZE_MODE_FIT,
+                    AspectRatioFrameLayout.RESIZE_MODE_FILL,
+                    AspectRatioFrameLayout.RESIZE_MODE_ZOOM,
+                )
+                val cur = modes.indexOf(aspectMode).coerceAtLeast(0)
+                val next = (cur + delta + modes.size) % modes.size
+                vm.setAspectRatioMode(modes[next])
+            }
+            VlcDrawerAction.SOURCES_OR_RELATED -> {
+                if (isVod) {
+                    vlcDrawerOpen = false
+                    openRightDrawer()
+                } else if (session.sources.size > 1) {
+                    val next = (session.sourceIndex + delta + session.sources.size) % session.sources.size
+                    vm.selectSource(next)
+                }
+            }
+            VlcDrawerAction.COUNTRY -> {
+                vlcDrawerOpen = false
+                openCountryPicker()
+            }
+            VlcDrawerAction.SLEEP_TIMER -> {
+                val curIdx = VLC_SLEEP_MINUTES.indexOf(sleepTimerMinutes).coerceAtLeast(0)
+                val nextMin = VLC_SLEEP_MINUTES[(curIdx + delta + VLC_SLEEP_MINUTES.size) % VLC_SLEEP_MINUTES.size]
+                sleepTimerMinutes = nextMin
+                vm.showMessage(
+                    if (nextMin > 0) strings.t("Spegnimento tra $nextMin min", "Sleep in $nextMin min")
+                    else strings.t("Timer disattivato", "Sleep timer off"),
+                )
+            }
+            VlcDrawerAction.RECORD_LIVE -> if (!isVod) {
+                val streamUrl = currentStreamUrlState ?: channel.streamUrl
+                vm.toggleLiveRecordingAsync(channel, streamUrl, activeLiveRecording) { res ->
+                    res.onSuccess { (started, dto) ->
+                        activeLiveRecording = if (started) dto else null
+                        vm.showMessage(
+                            if (started) strings.t("Registrazione avviata (7g)", "Recording started (7d)")
+                            else strings.t("Registrazione fermata e salvata", "Recording stopped and saved"),
+                        )
+                    }.onFailure { err ->
+                        vm.showMessage(err.message ?: strings.t("Errore registrazione", "Recording error"))
+                    }
+                }
+            }
+            VlcDrawerAction.FAVORITE -> vm.toggleFavorite(channel)
+        }
     }
 
     fun scheduleAutoReconnect(reason: String, immediateSourceFailover: Boolean = false) {
@@ -1733,8 +1848,9 @@ fun PlayerScreen(vm: MainViewModel) {
 
                 if (!liveSafetyBufferEnabled || !player.isCurrentMediaItemLive || !windowSafeForCushion || disableCushionFor1080pLowRam) {
                     cushionBuilding = false
-                    if (kotlin.math.abs(player.playbackParameters.speed - 1.0f) > 0.002f) {
-                        runCatching { player.playbackParameters = PlaybackParameters(1.0f, 1.0f) }
+                    val targetBaseSpeed = if (BuildConfig.IS_PREVIEW_DECK && latestChannel.isVodContent) vlcSpeedState else 1.0f
+                    if (kotlin.math.abs(player.playbackParameters.speed - targetBaseSpeed) > 0.002f) {
+                        runCatching { player.playbackParameters = PlaybackParameters(targetBaseSpeed, 1.0f) }
                     }
                 } else {
                     val bufferedAheadMs = (player.bufferedPosition - player.currentPosition).coerceAtLeast(0L)
@@ -2258,6 +2374,8 @@ fun PlayerScreen(vm: MainViewModel) {
         numberEntry,
         countryPickerOpen,
         osdMenuOpen,
+        vlcDrawerOpen,
+        vlcBarFocused,
         quickDrawerOpen,
         rightDrawerOpen,
         showMixRegionPicker,
@@ -2268,6 +2386,8 @@ fun PlayerScreen(vm: MainViewModel) {
             numberEntry.isEmpty() &&
             !countryPickerOpen &&
             !osdMenuOpen &&
+            !vlcDrawerOpen &&
+            !vlcBarFocused &&
             !quickDrawerOpen &&
             !rightDrawerOpen &&
             !showMixRegionPicker &&
@@ -2276,6 +2396,31 @@ fun PlayerScreen(vm: MainViewModel) {
         ) {
             delay(6000)
             controlsVisible = false
+            vlcBarFocused = false
+        }
+    }
+
+    LaunchedEffect(channel.id) {
+        vlcSpeed = 1.0f
+        vlcBarFocused = false
+        vlcDrawerOpen = false
+    }
+
+    LaunchedEffect(vlcSpeed, isVod, player, session.playToken) {
+        if (BuildConfig.IS_PREVIEW_DECK && isVod) {
+            runCatching { player.playbackParameters = PlaybackParameters(vlcSpeed, 1.0f) }
+        }
+    }
+
+    LaunchedEffect(sleepTimerMinutes) {
+        if (sleepTimerMinutes <= 0) return@LaunchedEffect
+        while (isActive && sleepTimerMinutes > 0) {
+            delay(60_000L)
+            sleepTimerMinutes = (sleepTimerMinutes - 1).coerceAtLeast(0)
+            if (sleepTimerMinutes == 0) {
+                vm.showMessage(strings.t("Timer spegnimento scaduto", "Sleep timer expired"))
+                vm.stopPlayback()
+            }
         }
     }
 
@@ -2323,6 +2468,11 @@ fun PlayerScreen(vm: MainViewModel) {
             rightDrawerOpen -> rightDrawerOpen = false
             countryPickerOpen -> countryPickerOpen = false
             osdMenuOpen -> osdMenuOpen = false
+            vlcDrawerOpen -> vlcDrawerOpen = false
+            vlcBarFocused -> {
+                vlcBarFocused = false
+                controlsVisible = false
+            }
             numberEntry.isNotEmpty() -> {
                 cancelNumberEntry()
                 wakeControls()
@@ -2364,6 +2514,8 @@ fun PlayerScreen(vm: MainViewModel) {
                     !rightDrawerOpen &&
                     !countryPickerOpen &&
                     !osdMenuOpen &&
+                    !vlcDrawerOpen &&
+                    !vlcBarFocused &&
                     !isTimeshiftPaused &&
                     errorMessage == null &&
                     numberEntry.isEmpty()
@@ -2651,6 +2803,70 @@ fun PlayerScreen(vm: MainViewModel) {
                     return@onPreviewKeyEvent true
                 }
 
+                if (BuildConfig.IS_PREVIEW_DECK && vlcDrawerOpen) {
+                    val hasSrc = if (isVod) vodRelatedItems.isNotEmpty() else session.sources.size > 1
+                    val rows = vlcDrawerActions(isVod, hasSrc)
+                    when (code) {
+                        AndroidKeyEvent.KEYCODE_BACK,
+                        AndroidKeyEvent.KEYCODE_MENU,
+                        AndroidKeyEvent.KEYCODE_SETTINGS,
+                        -> {
+                            vlcDrawerOpen = false
+                            wakeControls()
+                        }
+                        AndroidKeyEvent.KEYCODE_DPAD_UP -> {
+                            vlcDrawerIndex = (vlcDrawerIndex - 1).coerceAtLeast(0)
+                        }
+                        AndroidKeyEvent.KEYCODE_DPAD_DOWN -> {
+                            vlcDrawerIndex = (vlcDrawerIndex + 1).coerceAtMost(rows.lastIndex)
+                        }
+                        AndroidKeyEvent.KEYCODE_DPAD_LEFT -> {
+                            rows.getOrNull(vlcDrawerIndex)?.let { handleVlcDrawerAction(it, -1) }
+                        }
+                        AndroidKeyEvent.KEYCODE_DPAD_RIGHT,
+                        AndroidKeyEvent.KEYCODE_DPAD_CENTER,
+                        AndroidKeyEvent.KEYCODE_ENTER,
+                        AndroidKeyEvent.KEYCODE_NUMPAD_ENTER,
+                        -> {
+                            rows.getOrNull(vlcDrawerIndex)?.let { handleVlcDrawerAction(it, +1) }
+                        }
+                    }
+                    return@onPreviewKeyEvent true
+                }
+
+                if (BuildConfig.IS_PREVIEW_DECK && vlcBarFocused) {
+                    val actions = vlcBarActions(isVod)
+                    when (code) {
+                        AndroidKeyEvent.KEYCODE_BACK -> {
+                            vlcBarFocused = false
+                            controlsVisible = false
+                        }
+                        AndroidKeyEvent.KEYCODE_DPAD_UP -> {
+                            vlcBarFocused = false
+                            wakeControls()
+                        }
+                        AndroidKeyEvent.KEYCODE_DPAD_DOWN,
+                        AndroidKeyEvent.KEYCODE_MENU,
+                        AndroidKeyEvent.KEYCODE_SETTINGS,
+                        -> {
+                            openVlcDrawerAt(null)
+                        }
+                        AndroidKeyEvent.KEYCODE_DPAD_LEFT -> {
+                            vlcBarIndex = (vlcBarIndex - 1).coerceAtLeast(0)
+                        }
+                        AndroidKeyEvent.KEYCODE_DPAD_RIGHT -> {
+                            vlcBarIndex = (vlcBarIndex + 1).coerceAtMost(actions.lastIndex)
+                        }
+                        AndroidKeyEvent.KEYCODE_DPAD_CENTER,
+                        AndroidKeyEvent.KEYCODE_ENTER,
+                        AndroidKeyEvent.KEYCODE_NUMPAD_ENTER,
+                        -> {
+                            actions.getOrNull(vlcBarIndex)?.let { executeVlcBarAction(it) }
+                        }
+                    }
+                    return@onPreviewKeyEvent true
+                }
+
                 if (code == AndroidKeyEvent.KEYCODE_BACK) {
                     if (numberEntry.isNotEmpty()) {
                         cancelNumberEntry()
@@ -2744,34 +2960,50 @@ fun PlayerScreen(vm: MainViewModel) {
                     code == AndroidKeyEvent.KEYCODE_MENU ||
                     code == AndroidKeyEvent.KEYCODE_SETTINGS
                 ) {
-                    osdMenuOpen = true
-                    osdRow = 0
-                    osdCol = 0
-                    wakeControls()
+                    if (BuildConfig.IS_PREVIEW_DECK) {
+                        openVlcDrawerAt(null)
+                    } else {
+                        osdMenuOpen = true
+                        osdRow = 0
+                        osdCol = 0
+                        wakeControls()
+                    }
                     return@onPreviewKeyEvent true
                 }
 
                 if (code == AndroidKeyEvent.KEYCODE_PROG_YELLOW) {
-                    osdMenuOpen = true
-                    osdRow = 0
-                    osdCol = 0
-                    wakeControls()
+                    if (BuildConfig.IS_PREVIEW_DECK) {
+                        openVlcDrawerAt(null)
+                    } else {
+                        osdMenuOpen = true
+                        osdRow = 0
+                        osdCol = 0
+                        wakeControls()
+                    }
                     return@onPreviewKeyEvent true
                 }
 
                 if (code == AndroidKeyEvent.KEYCODE_MEDIA_AUDIO_TRACK) {
-                    osdMenuOpen = true
-                    osdRow = 1
-                    osdCol = 0
-                    wakeControls()
+                    if (BuildConfig.IS_PREVIEW_DECK) {
+                        openVlcDrawerAt(VlcDrawerAction.AUDIO)
+                    } else {
+                        osdMenuOpen = true
+                        osdRow = 1
+                        osdCol = 0
+                        wakeControls()
+                    }
                     return@onPreviewKeyEvent true
                 }
 
                 if (code == AndroidKeyEvent.KEYCODE_CAPTIONS) {
-                    osdMenuOpen = true
-                    osdRow = 2
-                    osdCol = 0
-                    wakeControls()
+                    if (BuildConfig.IS_PREVIEW_DECK) {
+                        openVlcDrawerAt(VlcDrawerAction.SUBTITLES)
+                    } else {
+                        osdMenuOpen = true
+                        osdRow = 2
+                        osdCol = 0
+                        wakeControls()
+                    }
                     return@onPreviewKeyEvent true
                 }
 
@@ -2844,7 +3076,13 @@ fun PlayerScreen(vm: MainViewModel) {
                     AndroidKeyEvent.KEYCODE_CHANNEL_DOWN,
                     AndroidKeyEvent.KEYCODE_MEDIA_PREVIOUS,
                     -> {
-                        if (isVod) {
+                        if (BuildConfig.IS_PREVIEW_DECK && code == AndroidKeyEvent.KEYCODE_DPAD_DOWN) {
+                            controlsVisible = true
+                            vlcBarFocused = true
+                            vlcBarIndex = 1
+                            hideTick++
+                            true
+                        } else if (isVod) {
                             if (!openRightDrawer()) wakeControls()
                             true
                         } else {
@@ -3049,22 +3287,42 @@ fun PlayerScreen(vm: MainViewModel) {
         }
 
         AnimatedVisibility(
-            visible = controlsVisible && errorMessage == null && !osdMenuOpen && !quickDrawerOpen && !rightDrawerOpen && !isTimeshiftPaused && pendingRecording == null,
+            visible = controlsVisible && errorMessage == null && !osdMenuOpen && !vlcDrawerOpen && !quickDrawerOpen && !rightDrawerOpen && !isTimeshiftPaused && pendingRecording == null,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.align(Alignment.BottomCenter),
         ) {
-            PlayerBottomStrip(
-                channel = channel,
-                isMixMode = session.isMixMode,
-                timeshiftStage = timeshiftStage,
-                timeshiftPosMs = timeshiftPosMs,
-                timeshiftDurMs = timeshiftDurMs,
-                isVod = isVod,
-                isPlaying = isPlayingState,
-                vodPosMs = vodPosMs,
-                vodDurMs = vodDurMs,
-            )
+            if (BuildConfig.IS_PREVIEW_DECK) {
+                val inTs = timeshiftStage == TimeshiftStage.PLAYING_TIMESHIFT ||
+                    timeshiftStage == TimeshiftStage.PLAYING_LIMIT_REACHED
+                VlcPreviewBottomBar(
+                    channel = channel,
+                    countryCode = channelCountryCode ?: channel.country.orEmpty(),
+                    isVod = isVod,
+                    isPlaying = isPlayingState,
+                    inTimeshift = inTs,
+                    posMs = if (isVod) vodPosMs else timeshiftPosMs,
+                    durMs = if (isVod) vodDurMs else timeshiftDurMs,
+                    clockTick = clockTick,
+                    vlcSpeed = vlcSpeed,
+                    sleepMinutesRemaining = sleepTimerMinutes,
+                    streamInfo = streamDetails,
+                    barFocused = vlcBarFocused,
+                    selectedIndex = vlcBarIndex,
+                )
+            } else {
+                PlayerBottomStrip(
+                    channel = channel,
+                    isMixMode = session.isMixMode,
+                    timeshiftStage = timeshiftStage,
+                    timeshiftPosMs = timeshiftPosMs,
+                    timeshiftDurMs = timeshiftDurMs,
+                    isVod = isVod,
+                    isPlaying = isPlayingState,
+                    vodPosMs = vodPosMs,
+                    vodDurMs = vodDurMs,
+                )
+            }
         }
 
         AnimatedVisibility(
@@ -3119,40 +3377,67 @@ fun PlayerScreen(vm: MainViewModel) {
             }
         }
 
-        AnimatedVisibility(
-            visible = osdMenuOpen,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier.align(Alignment.BottomCenter),
-        ) {
-            PlayerOsdMenu(
-                selectedRow = osdRow,
-                selectedCol = osdCol,
-                currentAspectMode = aspectMode,
-                onSelectAspectMode = { vm.setAspectRatioMode(it) },
-                audioTracks = audioTracks,
-                onSelectAudioTrack = { applyAudioTrack(player, it) },
-                subtitleTracks = subtitleTracks,
-                subtitlesDisabled = subtitlesDisabled,
-                onDisableSubtitles = { disableSubtitles(player) },
-                onSelectSubtitleTrack = { applySubtitleTrack(player, it) },
-                isFavorite = channel.favorite,
-                onToggleFavorite = { vm.toggleFavorite(channel) },
-                onOpenCountryPicker = {
-                    osdMenuOpen = false
-                    openCountryPicker()
-                },
-                hasSources = !isVod && session.sources.isNotEmpty(),
-                onOpenSources = {
-                    osdMenuOpen = false
-                    openRightDrawer()
-                },
-                streamDetails = streamDetails,
-                onClose = {
-                    osdMenuOpen = false
-                    wakeControls()
-                },
-            )
+        if (BuildConfig.IS_PREVIEW_DECK) {
+            AnimatedVisibility(
+                visible = vlcDrawerOpen,
+                enter = fadeIn(tween(180)) + slideInHorizontally { it },
+                exit = fadeOut(tween(150)) + slideOutHorizontally { it },
+                modifier = Modifier.align(Alignment.CenterEnd),
+            ) {
+                VlcPlayerSettingsDrawer(
+                    isVod = isVod,
+                    hasSourcesOrRelated = if (isVod) vodRelatedItems.isNotEmpty() else session.sources.size > 1,
+                    selectedIndex = vlcDrawerIndex,
+                    vlcSpeed = vlcSpeed,
+                    audioTracks = audioTracks,
+                    subtitleTracks = subtitleTracks,
+                    subtitlesDisabled = subtitlesDisabled,
+                    aspectMode = aspectMode,
+                    sourcesCount = session.sources.size,
+                    activeSourceIndex = session.sourceIndex,
+                    relatedCount = vodRelatedItems.size,
+                    countryLabel = activeCountry?.name ?: activeCountryCode,
+                    sleepMinutesRemaining = sleepTimerMinutes,
+                    isRecordingLive = activeLiveRecording?.status == "recording",
+                    isFavorite = channel.favorite,
+                )
+            }
+        } else {
+            AnimatedVisibility(
+                visible = osdMenuOpen,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier.align(Alignment.BottomCenter),
+            ) {
+                PlayerOsdMenu(
+                    selectedRow = osdRow,
+                    selectedCol = osdCol,
+                    currentAspectMode = aspectMode,
+                    onSelectAspectMode = { vm.setAspectRatioMode(it) },
+                    audioTracks = audioTracks,
+                    onSelectAudioTrack = { applyAudioTrack(player, it) },
+                    subtitleTracks = subtitleTracks,
+                    subtitlesDisabled = subtitlesDisabled,
+                    onDisableSubtitles = { disableSubtitles(player) },
+                    onSelectSubtitleTrack = { applySubtitleTrack(player, it) },
+                    isFavorite = channel.favorite,
+                    onToggleFavorite = { vm.toggleFavorite(channel) },
+                    onOpenCountryPicker = {
+                        osdMenuOpen = false
+                        openCountryPicker()
+                    },
+                    hasSources = !isVod && session.sources.isNotEmpty(),
+                    onOpenSources = {
+                        osdMenuOpen = false
+                        openRightDrawer()
+                    },
+                    streamDetails = streamDetails,
+                    onClose = {
+                        osdMenuOpen = false
+                        wakeControls()
+                    },
+                )
+            }
         }
 
         // 1-Minute Counterclockwise Circular Next-Episode Countdown (bottom-right)
