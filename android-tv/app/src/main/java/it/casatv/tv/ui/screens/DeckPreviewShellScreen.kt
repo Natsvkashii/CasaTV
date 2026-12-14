@@ -67,6 +67,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import it.casatv.tv.BuildConfig
 import it.casatv.tv.data.Channel
 import it.casatv.tv.data.GlobalSearchResult
 import it.casatv.tv.ui.MainViewModel
@@ -247,12 +248,14 @@ fun DeckPreviewShellScreen(
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Bold,
                             )
-                            Text(
-                                text = "Preview",
-                                color = DeckAccent,
-                                fontSize = 9.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
+                            if (BuildConfig.IS_PREVIEW_DECK) {
+                                Text(
+                                    text = "Preview",
+                                    color = DeckAccent,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
                         }
                     }
                 }
@@ -394,13 +397,15 @@ fun DeckPreviewShellScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        text = "PREVIEW",
-                        color = DeckAccent,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 0.7.sp,
-                    )
+                    if (BuildConfig.IS_PREVIEW_DECK) {
+                        Text(
+                            text = "PREVIEW",
+                            color = DeckAccent,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = 0.7.sp,
+                        )
+                    }
                     if (clockText.isNotBlank()) {
                         Text(
                             text = clockText,

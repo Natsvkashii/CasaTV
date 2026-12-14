@@ -1848,7 +1848,7 @@ fun PlayerScreen(vm: MainViewModel) {
 
                 if (!liveSafetyBufferEnabled || !player.isCurrentMediaItemLive || !windowSafeForCushion || disableCushionFor1080pLowRam) {
                     cushionBuilding = false
-                    val targetBaseSpeed = if (BuildConfig.IS_PREVIEW_DECK && latestChannel.isVodContent) vlcSpeedState else 1.0f
+                    val targetBaseSpeed = if (BuildConfig.USE_DECK_UI && latestChannel.isVodContent) vlcSpeedState else 1.0f
                     if (kotlin.math.abs(player.playbackParameters.speed - targetBaseSpeed) > 0.002f) {
                         runCatching { player.playbackParameters = PlaybackParameters(targetBaseSpeed, 1.0f) }
                     }
@@ -2407,7 +2407,7 @@ fun PlayerScreen(vm: MainViewModel) {
     }
 
     LaunchedEffect(vlcSpeed, isVod, player, session.playToken) {
-        if (BuildConfig.IS_PREVIEW_DECK && isVod) {
+        if (BuildConfig.USE_DECK_UI && isVod) {
             runCatching { player.playbackParameters = PlaybackParameters(vlcSpeed, 1.0f) }
         }
     }
@@ -2803,7 +2803,7 @@ fun PlayerScreen(vm: MainViewModel) {
                     return@onPreviewKeyEvent true
                 }
 
-                if (BuildConfig.IS_PREVIEW_DECK && vlcDrawerOpen) {
+                if (BuildConfig.USE_DECK_UI && vlcDrawerOpen) {
                     val hasSrc = if (isVod) vodRelatedItems.isNotEmpty() else session.sources.size > 1
                     val rows = vlcDrawerActions(isVod, hasSrc)
                     when (code) {
@@ -2834,7 +2834,7 @@ fun PlayerScreen(vm: MainViewModel) {
                     return@onPreviewKeyEvent true
                 }
 
-                if (BuildConfig.IS_PREVIEW_DECK && vlcBarFocused) {
+                if (BuildConfig.USE_DECK_UI && vlcBarFocused) {
                     val actions = vlcBarActions(isVod)
                     when (code) {
                         AndroidKeyEvent.KEYCODE_BACK -> {
@@ -2960,7 +2960,7 @@ fun PlayerScreen(vm: MainViewModel) {
                     code == AndroidKeyEvent.KEYCODE_MENU ||
                     code == AndroidKeyEvent.KEYCODE_SETTINGS
                 ) {
-                    if (BuildConfig.IS_PREVIEW_DECK) {
+                    if (BuildConfig.USE_DECK_UI) {
                         openVlcDrawerAt(null)
                     } else {
                         osdMenuOpen = true
@@ -2972,7 +2972,7 @@ fun PlayerScreen(vm: MainViewModel) {
                 }
 
                 if (code == AndroidKeyEvent.KEYCODE_PROG_YELLOW) {
-                    if (BuildConfig.IS_PREVIEW_DECK) {
+                    if (BuildConfig.USE_DECK_UI) {
                         openVlcDrawerAt(null)
                     } else {
                         osdMenuOpen = true
@@ -2984,7 +2984,7 @@ fun PlayerScreen(vm: MainViewModel) {
                 }
 
                 if (code == AndroidKeyEvent.KEYCODE_MEDIA_AUDIO_TRACK) {
-                    if (BuildConfig.IS_PREVIEW_DECK) {
+                    if (BuildConfig.USE_DECK_UI) {
                         openVlcDrawerAt(VlcDrawerAction.AUDIO)
                     } else {
                         osdMenuOpen = true
@@ -2996,7 +2996,7 @@ fun PlayerScreen(vm: MainViewModel) {
                 }
 
                 if (code == AndroidKeyEvent.KEYCODE_CAPTIONS) {
-                    if (BuildConfig.IS_PREVIEW_DECK) {
+                    if (BuildConfig.USE_DECK_UI) {
                         openVlcDrawerAt(VlcDrawerAction.SUBTITLES)
                     } else {
                         osdMenuOpen = true
@@ -3076,7 +3076,7 @@ fun PlayerScreen(vm: MainViewModel) {
                     AndroidKeyEvent.KEYCODE_CHANNEL_DOWN,
                     AndroidKeyEvent.KEYCODE_MEDIA_PREVIOUS,
                     -> {
-                        if (BuildConfig.IS_PREVIEW_DECK && code == AndroidKeyEvent.KEYCODE_DPAD_DOWN) {
+                        if (BuildConfig.USE_DECK_UI && code == AndroidKeyEvent.KEYCODE_DPAD_DOWN) {
                             controlsVisible = true
                             vlcBarFocused = true
                             vlcBarIndex = 1
@@ -3292,7 +3292,7 @@ fun PlayerScreen(vm: MainViewModel) {
             exit = fadeOut(),
             modifier = Modifier.align(Alignment.BottomCenter),
         ) {
-            if (BuildConfig.IS_PREVIEW_DECK) {
+            if (BuildConfig.USE_DECK_UI) {
                 val inTs = timeshiftStage == TimeshiftStage.PLAYING_TIMESHIFT ||
                     timeshiftStage == TimeshiftStage.PLAYING_LIMIT_REACHED
                 VlcPreviewBottomBar(
@@ -3377,7 +3377,7 @@ fun PlayerScreen(vm: MainViewModel) {
             }
         }
 
-        if (BuildConfig.IS_PREVIEW_DECK) {
+        if (BuildConfig.USE_DECK_UI) {
             AnimatedVisibility(
                 visible = vlcDrawerOpen,
                 enter = fadeIn(tween(180)) + slideInHorizontally { it },

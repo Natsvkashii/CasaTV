@@ -807,14 +807,52 @@ fun SettingsScreen(
                             },
                             firstActionFocus = rightPaneFirstFocus,
                         )
+                        SettingsCard(
+                            title = strings.t("Aggiornamenti App", "App Updates", "Actualizaciones de la App"),
+                            subtitle = strings.t(
+                                "Versione installata ${BuildConfig.VERSION_NAME} · Controlla nuove versioni dal server o su GitHub (${BuildConfig.GITHUB_REPO}).",
+                                "Installed version ${BuildConfig.VERSION_NAME} · Check for updates from the server or GitHub (${BuildConfig.GITHUB_REPO}).",
+                                "Versión instalada ${BuildConfig.VERSION_NAME} · Busca actualizaciones en el servidor o GitHub (${BuildConfig.GITHUB_REPO}).",
+                            ),
+                        ) {
+                            val updateFreq by vm.updateFrequency.collectAsStateWithLifecycle()
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                TvButton(
+                                    text = strings.t("Verifica aggiornamenti", "Check updates", "Buscar actualizaciones"),
+                                    onClick = { vm.checkForUpdates(silent = false) },
+                                    primary = true,
+                                    icon = Icons.Filled.Refresh,
+                                )
+                            }
+                            Spacer(Modifier.height(14.dp))
+                            Text(
+                                text = strings.t(
+                                    "Frequenza controllo automatico aggiornamenti",
+                                    "Automatic update check frequency",
+                                    "Frecuencia de búsqueda automática de actualizaciones",
+                                ),
+                                color = CasaMuted,
+                                fontSize = 12.sp,
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                TvUpdateFrequency.entries.forEach { freq ->
+                                    TvButton(
+                                        text = freq.label,
+                                        onClick = { vm.setUpdateFrequency(freq) },
+                                        primary = updateFreq == freq,
+                                    )
+                                }
+                            }
+                        }
                         if (adminUnlocked) {
                             AdminSecurityCard(vm = vm, strings = strings)
                             SettingsCard(
-                                title = strings.t("Aggiornamenti & Azioni Server", "Updates & Server Actions", "Actualizaciones y Acciones"),
+                                title = strings.t("Azioni Server", "Server Actions", "Acciones del Servidor"),
                                 subtitle = strings.t(
-                                    "Cerca nuove versioni su GitHub Releases (${BuildConfig.GITHUB_REPO}) o sincronizza il server.",
-                                    "Check for new versions on GitHub Releases (${BuildConfig.GITHUB_REPO}) or sync the server.",
-                                    "Busca nuevas versiones en GitHub Releases (${BuildConfig.GITHUB_REPO}) o sincroniza el servidor.",
+                                    "Gestisci catalogo e connessione amministratore del server CasaTV.",
+                                    "Manage CasaTV server catalog and admin connection.",
+                                    "Gestiona el catálogo y la conexión del servidor CasaTV.",
                                 ),
                             ) {
                                 val source = config?.catalog?.source.orEmpty()
@@ -843,37 +881,10 @@ fun SettingsScreen(
                                         icon = Icons.Filled.Refresh,
                                     )
                                     TvButton(
-                                        text = strings.t("Verifica aggiornamenti", "Check updates", "Buscar actualizaciones"),
-                                        onClick = { vm.checkForUpdates(silent = false) },
-                                        primary = true,
-                                        icon = Icons.Filled.Refresh,
-                                    )
-                                    TvButton(
                                         text = strings.t("Scollega", "Disconnect", "Desconectar"),
                                         onClick = { confirmDisconnect = true },
                                         primary = false,
                                     )
-                                }
-                                Spacer(Modifier.height(14.dp))
-                                val updateFreq by vm.updateFrequency.collectAsStateWithLifecycle()
-                                Text(
-                                    text = strings.t(
-                                        "Frequenza controllo automatico aggiornamenti",
-                                        "Automatic update check frequency",
-                                        "Frecuencia de búsqueda automática de actualizaciones",
-                                    ),
-                                    color = CasaMuted,
-                                    fontSize = 12.sp,
-                                )
-                                Spacer(Modifier.height(8.dp))
-                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    TvUpdateFrequency.entries.forEach { freq ->
-                                        TvButton(
-                                            text = freq.label,
-                                            onClick = { vm.setUpdateFrequency(freq) },
-                                            primary = updateFreq == freq,
-                                        )
-                                    }
                                 }
                             }
                             SystemCard(

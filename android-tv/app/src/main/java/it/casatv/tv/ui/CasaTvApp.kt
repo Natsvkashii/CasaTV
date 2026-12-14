@@ -130,7 +130,7 @@ fun CasaTvApp(vm: MainViewModel) {
         Box(
             Modifier
                 .fillMaxSize()
-                .background(if (BuildConfig.IS_PREVIEW_DECK) Color(0xFF0C1217) else CasaBackground),
+                .background(if (BuildConfig.USE_DECK_UI) Color(0xFF0C1217) else CasaBackground),
         ) {
             Box(
                 modifier = Modifier
@@ -150,7 +150,7 @@ fun CasaTvApp(vm: MainViewModel) {
                         }
                     },
             ) {
-                if (!BuildConfig.IS_PREVIEW_DECK) {
+                if (!BuildConfig.USE_DECK_UI) {
                     BackgroundGlow()
                 }
                 if (!showStartupIntro || underlyingMounted) {
@@ -193,7 +193,7 @@ fun CasaTvApp(vm: MainViewModel) {
                             onBack = { inSettings = false },
                         )
                     } else {
-                        if (BuildConfig.IS_PREVIEW_DECK) {
+                        if (BuildConfig.USE_DECK_UI) {
                             Box(
                                 Modifier
                                     .fillMaxSize()

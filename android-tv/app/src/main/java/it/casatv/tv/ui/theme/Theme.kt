@@ -286,7 +286,7 @@ fun CasaTvTheme(
     darkTheme: Boolean = false,
     content: @Composable () -> Unit,
 ) {
-    val usePreview = BuildConfig.IS_PREVIEW_DECK
+    val usePreview = BuildConfig.USE_DECK_UI
     val palette = when {
         usePreview -> PreviewDeckCasaPalette
         darkTheme -> DarkCasaPalette
