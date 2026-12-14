@@ -25,8 +25,10 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -48,6 +50,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -84,6 +87,7 @@ import it.casatv.tv.ui.countryName
 import it.casatv.tv.ui.initials
 import androidx.compose.ui.window.Dialog
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -142,7 +146,13 @@ fun DeckPreviewShellScreen(
     onOpenHistory: () -> Unit,
     onOpenUpdate: () -> Unit,
 ) {
-    var section by rememberSaveable { mutableStateOf(DeckSection.HOME) }
+    val deckSectionName by vm.deckSection.collectAsStateWithLifecycle()
+    val section = remember(deckSectionName) {
+        DeckSection.entries.firstOrNull { it.name == deckSectionName } ?: DeckSection.HOME
+    }
+    fun selectDeckSection(target: DeckSection) {
+        vm.setDeckSection(target.name)
+    }
     var railExpanded by remember { mutableStateOf(false) }
 
     val profile by vm.activeProfile.collectAsStateWithLifecycle()
@@ -188,7 +198,7 @@ fun DeckPreviewShellScreen(
     }
 
     BackHandler(enabled = section != DeckSection.HOME) {
-        section = DeckSection.HOME
+        selectDeckSection(DeckSection.HOME)
     }
 
     var clockText by remember { mutableStateOf("") }
@@ -280,7 +290,7 @@ fun DeckPreviewShellScreen(
                         label = item.label,
                         expanded = railExpanded,
                         selected = section == item,
-                        onClick = { section = item },
+                        onClick = { selectDeckSection(item) },
                     )
                 }
 
@@ -337,8 +347,8 @@ fun DeckPreviewShellScreen(
                         vodItems = vodItems,
                         zapQueue = zapQueue,
                         epgGuide = epgGuide,
-                        onOpenGuide = { section = DeckSection.TV_GUIDE },
-                        onOpenChannels = { section = DeckSection.CHANNELS },
+                        onOpenGuide = { selectDeckSection(DeckSection.TV_GUIDE) },
+                        onOpenChannels = { selectDeckSection(DeckSection.CHANNELS) },
                         onOpenRecordings = onOpenRecordings,
                         onOpenUpdate = onOpenUpdate,
                     )
@@ -361,6 +371,15 @@ fun DeckPreviewShellScreen(
                         genres = vodGenres,
                         selectedGenre = vodSelectedGenre,
                         loading = vodLoading,
+                        savedScrollIndex = vm.vodMoviesScrollIndex,
+                        savedScrollOffset = vm.vodMoviesScrollOffset,
+                        onSaveScroll = { idx, off ->
+                            vm.vodMoviesScrollIndex = idx
+                            vm.vodMoviesScrollOffset = off
+                        },
+                        restoreFocusId = vm.lastVodFocusId.collectAsStateWithLifecycle().value,
+                        pendingFocusRestore = vm.deckPendingFocusRestore,
+                        onConsumedFocusRestore = { vm.deckPendingFocusRestore = false },
                         onSelectGenre = { vm.setVodGenre(it) },
                         onOpenItem = { item -> vm.openVodItem(item, vodItems) },
                         onLoadMore = { vm.loadVodCatalog(reset = false) },
@@ -371,6 +390,15 @@ fun DeckPreviewShellScreen(
                         genres = vodGenres,
                         selectedGenre = vodSelectedGenre,
                         loading = vodLoading,
+                        savedScrollIndex = vm.vodSeriesScrollIndex,
+                        savedScrollOffset = vm.vodSeriesScrollOffset,
+                        onSaveScroll = { idx, off ->
+                            vm.vodSeriesScrollIndex = idx
+                            vm.vodSeriesScrollOffset = off
+                        },
+                        restoreFocusId = vm.lastVodFocusId.collectAsStateWithLifecycle().value,
+                        pendingFocusRestore = vm.deckPendingFocusRestore,
+                        onConsumedFocusRestore = { vm.deckPendingFocusRestore = false },
                         onSelectGenre = { vm.setVodGenre(it) },
                         onOpenItem = { item -> vm.openVodItem(item, vodItems) },
                         onLoadMore = { vm.loadVodCatalog(reset = false) },
@@ -756,14 +784,62 @@ private fun DeckChannelsSplitScreen(
     val epgMap = remember(epgGuide) {
         epgGuide?.channels.orEmpty().associateBy { it.id }
     }
-    var selectedChannel by remember(channels) { mutableStateOf(channels.firstOrNull()) }
+    val lastPlayedId by vm.lastPlayedChannelId.collectAsStateWithLifecycle()
+    val restoreTargetId = vm.deckSelectedChannelId ?: lastPlayedId
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = vm.channelsScrollIndex,
+        initialFirstVisibleItemScrollOffset = vm.channelsScrollOffset,
+    )
+    val restoreFocusRequester = remember { FocusRequester() }
+
+    var selectedChannel by remember(channels, restoreTargetId) {
+        mutableStateOf(
+            channels.firstOrNull { it.id == restoreTargetId } ?: channels.firstOrNull(),
+        )
+    }
     var showAllCountriesDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+            .distinctUntilChanged()
+            .collect { (idx, off) ->
+                vm.channelsScrollIndex = idx
+                vm.channelsScrollOffset = off
+            }
+    }
+
+    LaunchedEffect(listState, channels.size, loading) {
+        snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
+            .distinctUntilChanged()
+            .collect { lastVis ->
+                if (!loading && channels.isNotEmpty() && lastVis >= channels.lastIndex - 8) {
+                    vm.loadMoreZapQueue()
+                }
+            }
+    }
 
     LaunchedEffect(channels, loading) {
         if (channels.isEmpty()) {
             selectedChannel = null
-        } else if (selectedChannel == null || channels.none { it.id == selectedChannel?.id }) {
-            selectedChannel = channels.firstOrNull()
+        } else {
+            val match = restoreTargetId?.let { id -> channels.firstOrNull { it.id == id } }
+            if (match != null) {
+                selectedChannel = match
+            } else if (selectedChannel == null || channels.none { it.id == selectedChannel?.id }) {
+                selectedChannel = channels.firstOrNull()
+            }
+            if (vm.deckPendingFocusRestore && restoreTargetId != null) {
+                val targetIdx = channels.indexOfFirst { it.id == restoreTargetId }
+                if (targetIdx >= 0) {
+                    val visible = listState.layoutInfo.visibleItemsInfo.any { it.index == targetIdx }
+                    if (!visible) {
+                        runCatching { listState.scrollToItem(targetIdx) }
+                    }
+                    delay(60)
+                    runCatching { restoreFocusRequester.requestFocus() }
+                }
+                vm.deckPendingFocusRestore = false
+            }
         }
     }
 
@@ -872,6 +948,7 @@ private fun DeckChannelsSplitScreen(
             horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .weight(0.56f)
                     .fillMaxHeight(),
@@ -890,6 +967,9 @@ private fun DeckChannelsSplitScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .then(
+                                if (ch.id == restoreTargetId) Modifier.focusRequester(restoreFocusRequester) else Modifier,
+                            )
                             .clip(RoundedCornerShape(10.dp))
                             .background(
                                 when {
@@ -907,8 +987,15 @@ private fun DeckChannelsSplitScreen(
                                 },
                                 shape = RoundedCornerShape(10.dp),
                             )
-                            .onFocusChanged { if (it.isFocused) selectedChannel = ch }
+                            .onFocusChanged {
+                                if (it.isFocused) {
+                                    selectedChannel = ch
+                                    vm.deckSelectedChannelId = ch.id
+                                }
+                            }
                             .clickable(interactionSource = interaction, indication = null) {
+                                selectedChannel = ch
+                                vm.deckSelectedChannelId = ch.id
                                 vm.startPlayback(ch, channels)
                             }
                             .padding(horizontal = 10.dp, vertical = 7.dp),
@@ -1268,6 +1355,12 @@ private fun DeckVodCatalogScreen(
     genres: List<it.casatv.tv.data.Facet>,
     selectedGenre: String?,
     loading: Boolean,
+    savedScrollIndex: Int,
+    savedScrollOffset: Int,
+    onSaveScroll: (Int, Int) -> Unit,
+    restoreFocusId: String?,
+    pendingFocusRestore: Boolean,
+    onConsumedFocusRestore: () -> Unit,
     onSelectGenre: (String?) -> Unit,
     onOpenItem: (Channel) -> Unit,
     onLoadMore: () -> Unit,
@@ -1276,6 +1369,30 @@ private fun DeckVodCatalogScreen(
         val seen = HashSet<String>(items.size)
         items.filter { ch ->
             seen.add(normalizedVodDedupKey(ch))
+        }
+    }
+    val gridState = rememberLazyGridState(
+        initialFirstVisibleItemIndex = savedScrollIndex,
+        initialFirstVisibleItemScrollOffset = savedScrollOffset,
+    )
+    val restoreFocusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(gridState) {
+        snapshotFlow { gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset }
+            .distinctUntilChanged()
+            .collect { (idx, off) -> onSaveScroll(idx, off) }
+    }
+
+    LaunchedEffect(pendingFocusRestore, dedupItems.size) {
+        if (pendingFocusRestore && restoreFocusId != null && dedupItems.isNotEmpty()) {
+            val targetIdx = dedupItems.indexOfFirst { it.id == restoreFocusId }
+            if (targetIdx >= 0) {
+                val visible = gridState.layoutInfo.visibleItemsInfo.any { it.index == targetIdx }
+                if (!visible) runCatching { gridState.scrollToItem(targetIdx) }
+                delay(60)
+                runCatching { restoreFocusRequester.requestFocus() }
+            }
+            onConsumedFocusRestore()
         }
     }
 
@@ -1321,6 +1438,7 @@ private fun DeckVodCatalogScreen(
             }
         } else {
             LazyVerticalGrid(
+                state = gridState,
                 columns = GridCells.Adaptive(minSize = 118.dp),
                 contentPadding = PaddingValues(top = 8.dp, bottom = 14.dp, start = 4.dp, end = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1330,6 +1448,7 @@ private fun DeckVodCatalogScreen(
                 items(dedupItems, key = { it.id }) { item ->
                     DeckVodPosterCard(
                         channel = item,
+                        modifier = if (item.id == restoreFocusId) Modifier.focusRequester(restoreFocusRequester) else Modifier,
                         onClick = { onOpenItem(item) },
                     )
                 }
@@ -1427,6 +1546,34 @@ private fun DeckFavoritesScreen(
             else -> favorites.filter { !it.isVodContent }
         }
     }
+    val favGridState = rememberLazyGridState(
+        initialFirstVisibleItemIndex = vm.favoritesScrollIndex,
+        initialFirstVisibleItemScrollOffset = vm.favoritesScrollOffset,
+    )
+    val favRestoreFocusRequester = remember { FocusRequester() }
+    val favTargetId = vm.favoritesSelectedId ?: vm.lastPlayedChannelId.collectAsStateWithLifecycle().value
+
+    LaunchedEffect(favGridState) {
+        snapshotFlow { favGridState.firstVisibleItemIndex to favGridState.firstVisibleItemScrollOffset }
+            .distinctUntilChanged()
+            .collect { (idx, off) ->
+                vm.favoritesScrollIndex = idx
+                vm.favoritesScrollOffset = off
+            }
+    }
+
+    LaunchedEffect(filtered.size) {
+        if (vm.deckPendingFocusRestore && favTargetId != null && filtered.isNotEmpty()) {
+            val idx = filtered.indexOfFirst { it.id == favTargetId }
+            if (idx >= 0) {
+                val visible = favGridState.layoutInfo.visibleItemsInfo.any { it.index == idx }
+                if (!visible) runCatching { favGridState.scrollToItem(idx) }
+                delay(60)
+                runCatching { favRestoreFocusRequester.requestFocus() }
+            }
+            vm.deckPendingFocusRestore = false
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -1469,6 +1616,7 @@ private fun DeckFavoritesScreen(
             }
         } else {
             LazyVerticalGrid(
+                state = favGridState,
                 columns = GridCells.Adaptive(minSize = if (favoritesFilter == "live") 168.dp else 118.dp),
                 contentPadding = PaddingValues(top = 8.dp, bottom = 14.dp, start = 4.dp, end = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1476,16 +1624,25 @@ private fun DeckFavoritesScreen(
                 modifier = Modifier.fillMaxSize(),
             ) {
                 items(filtered, key = { "fav_${it.id}" }) { ch ->
+                    val mod = if (ch.id == favTargetId) Modifier.focusRequester(favRestoreFocusRequester) else Modifier
                     if (ch.isVodContent) {
                         DeckVodPosterCard(
                             channel = ch,
-                            onClick = { vm.openVodItem(ch, filtered) },
+                            modifier = mod,
+                            onClick = {
+                                vm.favoritesSelectedId = ch.id
+                                vm.openVodItem(ch, filtered)
+                            },
                         )
                     } else {
                         DeckLiveChannelCard(
                             channel = ch,
                             subtitle = ch.subtitle,
-                            onClick = { vm.startPlayback(ch, filtered) },
+                            modifier = mod,
+                            onClick = {
+                                vm.favoritesSelectedId = ch.id
+                                vm.startPlayback(ch, filtered)
+                            },
                         )
                     }
                 }
@@ -1563,6 +1720,7 @@ private fun DeckHeroButton(
 private fun DeckLiveChannelCard(
     channel: Channel,
     subtitle: String,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
@@ -1578,7 +1736,7 @@ private fun DeckLiveChannelCard(
         label = "logoBackdrop",
     )
     Column(
-        modifier = Modifier
+        modifier = modifier
             .width(176.dp)
             .graphicsLayer { scaleX = scale; scaleY = scale }
             .clip(RoundedCornerShape(12.dp))
@@ -1751,6 +1909,7 @@ private fun DeckContinueCard(
 @Composable
 private fun DeckVodPosterCard(
     channel: Channel,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
@@ -1759,7 +1918,7 @@ private fun DeckVodPosterCard(
     val title = vodDisplayTitle(channel)
 
     Column(
-        modifier = Modifier
+        modifier = modifier
             .width(118.dp)
             .graphicsLayer { scaleX = scale; scaleY = scale }
             .clip(RoundedCornerShape(10.dp))

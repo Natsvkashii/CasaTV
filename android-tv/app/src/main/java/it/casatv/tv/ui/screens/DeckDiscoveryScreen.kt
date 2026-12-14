@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
@@ -35,9 +36,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -54,6 +58,7 @@ import it.casatv.tv.ui.MainViewModel
 import it.casatv.tv.ui.components.CasaIcons
 import it.casatv.tv.ui.components.CountryFlagIcon
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 private val DiscSurface = Color(0xFF131C23)
 private val DiscAccent = Color(0xFF38D4F5)
@@ -70,11 +75,36 @@ fun DeckDiscoveryScreen(vm: MainViewModel) {
     val filter by vm.discoveryFilter.collectAsStateWithLifecycle()
     val loading by vm.discoveryLoading.collectAsStateWithLifecycle()
 
-    var selectedId by remember { mutableStateOf<String?>(null) }
+    var selectedId by remember { mutableStateOf(vm.discoverySelectedId) }
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = vm.discoveryScrollIndex,
+        initialFirstVisibleItemScrollOffset = vm.discoveryScrollOffset,
+    )
+    val restoreFocusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+            .distinctUntilChanged()
+            .collect { (idx, off) ->
+                vm.discoveryScrollIndex = idx
+                vm.discoveryScrollOffset = off
+            }
+    }
 
     LaunchedEffect(items) {
         if (items.isNotEmpty() && items.none { it.id == selectedId }) {
             selectedId = items.first().id
+            vm.discoverySelectedId = selectedId
+        }
+        if (vm.deckPendingFocusRestore && selectedId != null && items.isNotEmpty()) {
+            val idx = items.indexOfFirst { it.id == selectedId }
+            if (idx >= 0) {
+                val visible = listState.layoutInfo.visibleItemsInfo.any { it.index == idx }
+                if (!visible) runCatching { listState.scrollToItem(idx) }
+                delay(60)
+                runCatching { restoreFocusRequester.requestFocus() }
+            }
+            vm.deckPendingFocusRestore = false
         }
     }
 
@@ -205,6 +235,7 @@ fun DeckDiscoveryScreen(vm: MainViewModel) {
             ) {
                 // Left scrollable discovery list
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier.weight(1.15f).fillMaxHeight(),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -212,8 +243,16 @@ fun DeckDiscoveryScreen(vm: MainViewModel) {
                         DiscItemRow(
                             item = item,
                             selected = item.id == selected?.id,
-                            onFocused = { selectedId = item.id },
-                            onClick = { vm.playDiscoveryItem(item) },
+                            modifier = if (item.id == selectedId) Modifier.focusRequester(restoreFocusRequester) else Modifier,
+                            onFocused = {
+                                selectedId = item.id
+                                vm.discoverySelectedId = item.id
+                            },
+                            onClick = {
+                                selectedId = item.id
+                                vm.discoverySelectedId = item.id
+                                vm.playDiscoveryItem(item)
+                            },
                         )
                     }
                 }
@@ -237,6 +276,7 @@ fun DeckDiscoveryScreen(vm: MainViewModel) {
 private fun DiscItemRow(
     item: DiscoveryItem,
     selected: Boolean,
+    modifier: Modifier = Modifier,
     onFocused: () -> Unit,
     onClick: () -> Unit,
 ) {
@@ -258,7 +298,7 @@ private fun DiscItemRow(
     }
 
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
             .background(if (focused) Color(0xFF192833) else DiscSurface)

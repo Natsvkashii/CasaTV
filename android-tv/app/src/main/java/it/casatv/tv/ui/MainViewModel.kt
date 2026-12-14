@@ -559,6 +559,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _playback = MutableStateFlow<PlaybackSession?>(null)
     val playback: StateFlow<PlaybackSession?> = _playback.asStateFlow()
 
+    private val _deckSection = MutableStateFlow("HOME")
+    val deckSection: StateFlow<String> = _deckSection.asStateFlow()
+
+    fun setDeckSection(name: String) {
+        _deckSection.value = name
+    }
+
     private val _lastPlayedChannelId = MutableStateFlow<String?>(null)
     val lastPlayedChannelId: StateFlow<String?> = _lastPlayedChannelId.asStateFlow()
 
@@ -567,12 +574,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     var channelsScrollIndex: Int = 0
     var channelsScrollOffset: Int = 0
+    var deckSelectedChannelId: String? = null
     var vodScrollIndex: Int = 0
     var vodScrollOffset: Int = 0
+    var vodMoviesScrollIndex: Int = 0
+    var vodMoviesScrollOffset: Int = 0
+    var vodSeriesScrollIndex: Int = 0
+    var vodSeriesScrollOffset: Int = 0
+    var discoveryScrollIndex: Int = 0
+    var discoveryScrollOffset: Int = 0
+    var discoverySelectedId: String? = null
     var favoritesScrollIndex: Int = 0
     var favoritesScrollOffset: Int = 0
+    var favoritesSelectedId: String? = null
     var searchScrollIndex: Int = 0
     var searchScrollOffset: Int = 0
+    var deckPendingFocusRestore: Boolean = false
 
     private val _aspectRatioMode = MutableStateFlow(
         prefs.getInt(KEY_ASPECT_RATIO_MODE, androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT)
@@ -1398,6 +1415,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         prefs.edit().putString(KEY_TV_SORT_MODE, norm).apply()
         channelsScrollIndex = 0
         channelsScrollOffset = 0
+        deckSelectedChannelId = null
         _zapQueue.value = emptyList()
         _tvTotal.value = 0
         _tvHasMore.value = false
@@ -1411,6 +1429,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _tvCountry.value = code
         channelsScrollIndex = 0
         channelsScrollOffset = 0
+        deckSelectedChannelId = null
         _zapQueue.value = emptyList()
         _tvTotal.value = 0
         _tvHasMore.value = false
@@ -1903,6 +1922,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val reqId = ++vodDetailRequestSeq
         _lastPlayedChannelId.value = channel.id
         _lastVodFocusId.value = channel.id
+        deckPendingFocusRestore = true
         val srv = _serverUrl.value
         if (channel.isVodContent && !srv.isNullOrBlank()) {
             api.use(srv)
@@ -2829,7 +2849,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _lastPlayedChannelId.value = channel.id
         if (updateVodFocus && channel.isVodContent) {
             _lastVodFocusId.value = channel.id
+        } else if (!channel.isVodContent) {
+            deckSelectedChannelId = channel.id
         }
+        deckPendingFocusRestore = true
         if (channel.streamUrl.isBlank() && preloadedSources.isEmpty()) {
             showMessage(
                 localize(
