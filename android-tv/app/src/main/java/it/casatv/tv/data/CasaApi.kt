@@ -445,6 +445,18 @@ class CasaApi {
     suspend fun similarChannels(id: String, limit: Int = 120): SimilarChannelsResponse =
         getJson(baseUrl, "/api/channels/$id/similar", mapOf("limit" to limit.toString()))
 
+    suspend fun getDiscoveryItems(source: String = "all", limit: Int = 100): DiscoveryResponse =
+        getJson(baseUrl, "/api/discovery/items", mapOf("source" to source, "limit" to limit.toString()))
+
+    suspend fun triggerDiscoveryScan(): DiscoveryActionResponse =
+        sendJson(base = baseUrl, path = "/api/discovery/scan", method = "POST", body = EMPTY_BODY)
+
+    suspend fun approveDiscoveryItem(id: String): DiscoveryActionResponse =
+        sendJson(base = baseUrl, path = "/api/discovery/items/$id/approve", method = "POST", body = EMPTY_BODY)
+
+    suspend fun rejectDiscoveryItem(id: String): DiscoveryActionResponse =
+        sendJson(base = baseUrl, path = "/api/discovery/items/$id/reject", method = "POST", body = EMPTY_BODY)
+
     suspend fun getWatchHistory(limit: Int = 120, offset: Int = 0): WatchHistoryResponse =
         getJson(baseUrl, "/api/history", mapOf("limit" to limit.toString(), "offset" to offset.toString()))
 

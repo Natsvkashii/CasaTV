@@ -90,6 +90,7 @@ class CasaHttpServer(
     private val timeshift = TimeshiftManager(context, liveRelay)
     private val epg = EpgManager.get(context)
     private val popularity = ChannelPopularityManager.get(context)
+    private val discovery = it.casatv.server.core.DeepDiscoveryManager.get(context)
     private val diag = ServerDiagnosticLogger.get(context)
     private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val vodHttpClient = okhttp3.OkHttpClient.Builder()
@@ -148,6 +149,12 @@ class CasaHttpServer(
                 }
                 runCatching {
                     it.casatv.server.core.StreamHealthManager.get(context).start(
+                        isPlaybackActive = { liveRelay.hasActiveViewers() || db.hasActivePlayingClient() },
+                        isImportActive = { it.casatv.server.core.PlaylistImportEngine.get(context).hasActiveImport() },
+                    )
+                }
+                runCatching {
+                    discovery.start(
                         isPlaybackActive = { liveRelay.hasActiveViewers() || db.hasActivePlayingClient() },
                         isImportActive = { it.casatv.server.core.PlaylistImportEngine.get(context).hasActiveImport() },
                     )
@@ -422,6 +429,7 @@ class CasaHttpServer(
             "recordings" -> recordingsRoutes(session, parts)
             "history" -> historyRoutes(session, parts)
             "diagnostics" -> diagnosticsRoutes(session, parts)
+            "discovery" -> discoveryRoutes(session, parts)
             "maintenance" -> maintenanceRoutes(session, parts)
             "refresh", "scan" -> maintenance(session, parts)
             "settings" -> settingsRoutes(session, parts)
@@ -4738,6 +4746,47 @@ class CasaHttpServer(
             })
         }
         return errorResponse(Response.Status.NOT_FOUND, "Endpoint diagnostica non trovato")
+    }
+
+    private fun discoveryRoutes(session: IHTTPSession, parts: List<String>): Response {
+        val sub = parts.getOrNull(1) ?: "items"
+        return when {
+            sub == "items" && parts.size == 2 && session.method == Method.GET -> {
+                val source = session.parm("source").ifBlank { "all" }
+                val limit = session.parm("limit").toIntOrNull()?.coerceIn(1, 200) ?: 100
+                jsonResponse(discovery.listItemsJson(source, limit))
+            }
+            sub == "status" && session.method == Method.GET -> {
+                jsonResponse(discovery.statusJson())
+            }
+            sub == "scan" && session.method == Method.POST -> {
+                val started = discovery.triggerScanNow()
+                jsonResponse(
+                    buildJsonObject {
+                        put("ok", true)
+                        put("started", started)
+                        put("status", discovery.statusJson())
+                    },
+                )
+            }
+            sub == "toggle" && session.method == Method.POST -> {
+                val body = session.jsonBody()
+                val enabled = body.bool("enabled") ?: !discovery.isEnabled()
+                discovery.setEnabled(enabled)
+                jsonResponse(discovery.statusJson())
+            }
+            sub == "items" && parts.size >= 4 && session.method == Method.POST -> {
+                val itemId = parts[2]
+                val action = parts[3]
+                val ok = when (action) {
+                    "approve" -> discovery.approveItem(itemId)
+                    "reject" -> discovery.rejectItem(itemId)
+                    else -> return errorResponse(Response.Status.NOT_FOUND, "Azione non trovata")
+                }
+                jsonResponse(buildJsonObject { put("ok", ok); put("status", discovery.statusJson()) })
+            }
+            else -> errorResponse(Response.Status.NOT_FOUND, "Endpoint discovery non trovato")
+        }
     }
 
     private fun maintenanceRoutes(session: IHTTPSession, parts: List<String>): Response {

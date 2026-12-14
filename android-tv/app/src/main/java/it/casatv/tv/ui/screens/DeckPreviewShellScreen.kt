@@ -104,6 +104,7 @@ private enum class DeckSection(val label: String) {
     CHANNELS("Canali TV"),
     MOVIES("Film"),
     SERIES("Serie TV"),
+    DISCOVERY("Scoperte"),
     FAVORITES("Preferiti"),
 }
 
@@ -180,6 +181,7 @@ fun DeckPreviewShellScreen(
             DeckSection.SERIES -> if (vm.vodFilterType.value != "series") vm.setVodFilterType("series")
             DeckSection.HOME -> if (vm.vodFilterType.value != "vod") vm.setVodFilterType("vod")
             DeckSection.TV_GUIDE -> vm.loadEpgGuide()
+            DeckSection.DISCOVERY -> vm.loadDiscovery()
             DeckSection.FAVORITES -> vm.loadFavorites(showLoading = false)
             else -> Unit
         }
@@ -269,6 +271,7 @@ fun DeckPreviewShellScreen(
                     DeckSection.CHANNELS to CasaIcons.Tv,
                     DeckSection.MOVIES to Icons.Filled.PlayArrow,
                     DeckSection.SERIES to CasaIcons.Layers,
+                    DeckSection.DISCOVERY to CasaIcons.Public,
                     DeckSection.FAVORITES to Icons.Filled.Favorite,
                 )
                 navIcons.forEach { (item, icon) ->
@@ -378,6 +381,7 @@ fun DeckPreviewShellScreen(
                         results = searchResults,
                         loading = searchLoading,
                     )
+                    DeckSection.DISCOVERY -> DeckDiscoveryScreen(vm = vm)
                     DeckSection.FAVORITES -> DeckFavoritesScreen(
                         vm = vm,
                         favorites = favorites,

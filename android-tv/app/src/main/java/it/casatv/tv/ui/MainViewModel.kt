@@ -25,6 +25,8 @@ import it.casatv.tv.data.DiagnosticReporter
 import it.casatv.tv.data.OfflineCache
 import kotlinx.coroutines.Dispatchers
 import it.casatv.tv.data.Channel
+import it.casatv.tv.data.DiscoveryItem
+import it.casatv.tv.data.DiscoveryStatus
 import it.casatv.tv.data.EpgCountriesResponse
 import it.casatv.tv.data.EpgDeckGuideResponse
 import it.casatv.tv.data.EpgGuideChannelDto
@@ -244,6 +246,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _tvLoadingMore = MutableStateFlow(false)
     val tvLoadingMore: StateFlow<Boolean> = _tvLoadingMore.asStateFlow()
+
+    // Deep Web Discovery ("Scoperte")
+    private val _discoveryItems = MutableStateFlow<List<DiscoveryItem>>(emptyList())
+    val discoveryItems: StateFlow<List<DiscoveryItem>> = _discoveryItems.asStateFlow()
+
+    private val _discoveryStatus = MutableStateFlow(DiscoveryStatus())
+    val discoveryStatus: StateFlow<DiscoveryStatus> = _discoveryStatus.asStateFlow()
+
+    private val _discoveryFilter = MutableStateFlow("all")
+    val discoveryFilter: StateFlow<String> = _discoveryFilter.asStateFlow()
+
+    private val _discoveryLoading = MutableStateFlow(false)
+    val discoveryLoading: StateFlow<Boolean> = _discoveryLoading.asStateFlow()
 
     // VOD (Movies & Series)
     private val _vodItems = MutableStateFlow<List<Channel>>(emptyList())
@@ -1418,6 +1433,86 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun countryDisplayName(code: String): String = countryName(code, language)
+
+    fun loadDiscovery(source: String = _discoveryFilter.value) {
+        if (_serverUrl.value.isNullOrBlank()) return
+        viewModelScope.launch {
+            _discoveryLoading.value = true
+            runCatching { api.getDiscoveryItems(source = source, limit = 120) }
+                .onSuccess { res ->
+                    _discoveryStatus.value = res.status
+                    _discoveryItems.value = res.items
+                }
+                .onFailure { err ->
+                    showMessage("Errore scoperte: ${err.message ?: "rete"}")
+                }
+            _discoveryLoading.value = false
+        }
+    }
+
+    fun setDiscoveryFilter(source: String) {
+        _discoveryFilter.value = source
+        loadDiscovery(source)
+    }
+
+    fun triggerDiscoveryScan() {
+        viewModelScope.launch {
+            runCatching { api.triggerDiscoveryScan() }
+                .onSuccess { res ->
+                    _discoveryStatus.value = res.status
+                    showMessage(
+                        if (res.started) "Scansione profonda avviata in background..."
+                        else "Scansione già in corso (${res.status.phase})",
+                    )
+                }
+                .onFailure { err ->
+                    showMessage("Errore avvio scansione: ${err.message}")
+                }
+        }
+    }
+
+    fun approveDiscoveryItem(item: DiscoveryItem) {
+        viewModelScope.launch {
+            runCatching { api.approveDiscoveryItem(item.id) }
+                .onSuccess { res ->
+                    _discoveryStatus.value = res.status
+                    _discoveryItems.value = _discoveryItems.value.map {
+                        if (it.id == item.id) it.copy(status = "approved") else it
+                    }
+                    showMessage("Verificato e approvato: ${item.title}")
+                }
+        }
+    }
+
+    fun rejectDiscoveryItem(item: DiscoveryItem) {
+        viewModelScope.launch {
+            runCatching { api.rejectDiscoveryItem(item.id) }
+                .onSuccess { res ->
+                    _discoveryStatus.value = res.status
+                    _discoveryItems.value = _discoveryItems.value.filterNot { it.id == item.id }
+                    showMessage("Scartato: ${item.title}")
+                }
+        }
+    }
+
+    fun playDiscoveryItem(item: DiscoveryItem) {
+        val queue = _discoveryItems.value.map { it.toChannel() }
+        val target = item.toChannel()
+        val preloaded = listOf(
+            StreamSource(
+                id = item.id,
+                url = item.streamUrl,
+                quality = item.quality.ifBlank { "HD" },
+            ),
+        )
+        startPlayback(
+            channel = target,
+            queue = queue,
+            preloadedSources = preloaded,
+            initialSourceIndex = 0,
+            updateVodFocus = false,
+        )
+    }
 
     fun loadZapQueue(country: String = _tvCountry.value ?: _activeProfile.value?.country.orEmpty()) {
         if (_config.value == null || _activeProfile.value == null) return

@@ -738,3 +738,67 @@ data class EpgRefreshResponse(
     val refreshing: Boolean = false,
     val selectedCountries: List<String> = emptyList(),
 )
+
+@Serializable
+data class DiscoveryStatus(
+    val enabled: Boolean = true,
+    val scanning: Boolean = false,
+    val phase: String = "idle",
+    val total: Int = 0,
+    val pending: Int = 0,
+    val approved: Int = 0,
+    val lastScanAt: Long = 0L,
+    val lastAdded: Int = 0,
+    val lastError: String = "",
+    val peertubeCount: Int = 0,
+    val archiveCount: Int = 0,
+    val openCodeCount: Int = 0,
+    val communityCount: Int = 0,
+)
+
+@Serializable
+data class DiscoveryItem(
+    val id: String = "",
+    val sourceType: String = "",
+    val title: String = "",
+    val streamUrl: String = "",
+    val contentType: String = "live",
+    val category: String = "",
+    val country: String = "",
+    val language: String = "",
+    val logo: String = "",
+    val description: String = "",
+    val originLabel: String = "",
+    val quality: String = "HD",
+    val status: String = "pending",
+    val discoveredAt: Long = 0L,
+) {
+    fun toChannel(): Channel = Channel(
+        id = id,
+        name = title,
+        country = country.takeIf { it.isNotBlank() },
+        categories = if (category.isNotBlank()) listOf(category) else emptyList(),
+        categoryNames = if (category.isNotBlank()) listOf(category) else emptyList(),
+        quality = quality.ifBlank { "HD" },
+        logo = logo.takeIf { it.isNotBlank() },
+        streamUrl = streamUrl,
+        contentType = contentType.ifBlank { "live" },
+        isVod = contentType == "movie",
+        vodStreamUrl = if (contentType == "movie") streamUrl else null,
+        streamsCount = 1,
+        onlineStreams = 1,
+    )
+}
+
+@Serializable
+data class DiscoveryResponse(
+    val status: DiscoveryStatus = DiscoveryStatus(),
+    val items: List<DiscoveryItem> = emptyList(),
+)
+
+@Serializable
+data class DiscoveryActionResponse(
+    val ok: Boolean = false,
+    val started: Boolean = false,
+    val status: DiscoveryStatus = DiscoveryStatus(),
+)
