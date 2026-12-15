@@ -119,6 +119,28 @@ fun formatVlcSpeed(speed: Float): String {
 }
 
 @Composable
+fun SourceHealthDot(healthColor: String, sizeDp: Int = 10) {
+    val fill = when (healthColor.lowercase()) {
+        "black" -> Color(0xFF0A0A0A)
+        "red" -> Color(0xFFEF4444)
+        "yellow" -> Color(0xFFFACC15)
+        else -> Color(0xFF22C55E)
+    }
+    val ring = if (healthColor.equals("black", ignoreCase = true)) {
+        Color(0xFF94A3B8)
+    } else {
+        Color(0x40FFFFFF)
+    }
+    Box(
+        modifier = Modifier
+            .size(sizeDp.dp)
+            .clip(CircleShape)
+            .background(fill)
+            .border(1.2.dp, ring, CircleShape),
+    )
+}
+
+@Composable
 fun VlcPreviewBottomBar(
     channel: Channel,
     countryCode: String,
@@ -416,6 +438,7 @@ fun VlcPlayerSettingsDrawer(
     aspectMode: Int,
     sourcesCount: Int,
     activeSourceIndex: Int,
+    activeSourceColor: String = "green",
     relatedCount: Int,
     countryLabel: String,
     sleepMinutesRemaining: Int,
@@ -553,15 +576,32 @@ fun VlcPlayerSettingsDrawer(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Text(
-                    text = value,
-                    color = if (focused) Color(0xFF071117) else VlcAccentCyan,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.widthIn(max = 105.dp),
-                )
+                if (action == VlcDrawerAction.SOURCES_OR_RELATED && !isVod) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        SourceHealthDot(healthColor = activeSourceColor, sizeDp = 9)
+                        Text(
+                            text = value,
+                            color = if (focused) Color(0xFF071117) else VlcAccentCyan,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                } else {
+                    Text(
+                        text = value,
+                        color = if (focused) Color(0xFF071117) else VlcAccentCyan,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 105.dp),
+                    )
+                }
             }
         }
     }

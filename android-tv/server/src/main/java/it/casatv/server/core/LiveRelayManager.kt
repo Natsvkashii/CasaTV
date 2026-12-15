@@ -352,6 +352,31 @@ class LiveRelayManager(context: Context) {
         }
     }
 
+    fun sourceHealthColor(url: String): String {
+        val cleanUrl = normalizeHealthKey(url)
+        val dbColor = db?.sourceHealthColor(cleanUrl) ?: "green"
+        val entry = streamHealth[cleanUrl] ?: return dbColor
+        val now = System.currentTimeMillis()
+        if (maxOf(entry.lastSuccessMs, entry.lastFailMs, entry.lastStallMs) < now - HEALTH_TTL_MS) {
+            return dbColor
+        }
+        val liveColor = when {
+            entry.lastFailMs > entry.lastSuccessMs &&
+                (entry.lastFailReason.startsWith("http_40") || entry.failCount >= 4) -> "black"
+            entry.lastFailMs > entry.lastSuccessMs && (entry.failCount >= 2 || entry.stallCount >= 3) -> "red"
+            entry.stallCount >= 3 -> "red"
+            entry.lastFailMs > entry.lastSuccessMs || entry.stallCount in 1..2 -> "yellow"
+            else -> "green"
+        }
+        fun rank(c: String) = when (c) {
+            "green" -> 0
+            "yellow" -> 1
+            "red" -> 2
+            else -> 3
+        }
+        return if (rank(liveColor) >= rank(dbColor)) liveColor else dbColor
+    }
+
     private fun staticUrlReliabilityScore(url: String): Int {
         val low = url.trim().lowercase(Locale.ROOT)
         var score = 0

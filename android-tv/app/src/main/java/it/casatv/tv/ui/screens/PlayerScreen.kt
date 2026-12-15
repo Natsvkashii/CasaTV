@@ -128,6 +128,7 @@ import it.casatv.tv.ui.components.CountryFlagIcon
 import it.casatv.tv.ui.components.OsdAudioTrack
 import it.casatv.tv.ui.components.OsdSubtitleTrack
 import it.casatv.tv.ui.components.PlayerOsdMenu
+import it.casatv.tv.ui.components.SourceHealthDot
 import it.casatv.tv.ui.components.VLC_SLEEP_MINUTES
 import it.casatv.tv.ui.components.VLC_SPEED_OPTIONS
 import it.casatv.tv.ui.components.VlcBarAction
@@ -190,6 +191,7 @@ private class PlayerDiagState {
     @Volatile var lastLoadErrorMsg: String = ""
     @Volatile var lastHttpStatus: Int = 0
     @Volatile var lastDroppedFrames: Int = 0
+    val recentStallTimestamps: MutableList<Long> = ArrayList()
 }
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
@@ -1114,11 +1116,29 @@ fun PlayerScreen(vm: MainViewModel) {
                 return@launch
             }
 
+            // When a live stream fails due to buffering timeout, frequent stalls, or upstream errors,
+            // switch immediately to a healthy alternative source BEFORE retrying the broken URL.
+            val isVodNow = latestChannel.isVodContent
+            val shouldFailoverFirst = !isVodNow && (
+                immediateSourceFailover ||
+                    reason == "buffering_timeout" ||
+                    reason == "stall_watchdog" ||
+                    reason == "frequent_buffering"
+                )
+            if (shouldFailoverFirst && vm.tryNextSource(currentStreamUrlState)) {
+                reportChannelDiag(
+                    code = TvDiagnosticCodes.TV_FAILOVER_SRC,
+                    severity = "warn",
+                    message = "Passaggio automatico a sorgente migliore ($reason)",
+                    extraDetails = mapOf("attempt" to 1, "reason" to reason, "immediate" to true),
+                )
+                return@launch
+            }
+
             // Immediate autonomous direct-stream failover when server relay or VOD proxy drops
             val currentUri = runCatching {
                 player.currentMediaItem?.localConfiguration?.uri?.toString().orEmpty()
             }.getOrDefault("")
-            val isVodNow = latestChannel.isVodContent
             val isServerProxiedVod = isVodNow && currentUri.contains("/api/vod/stream/")
             if ((activeRelayUrl != null || isServerProxiedVod) && currentStreamUrlState != null) {
                 val savedVodPos = if (isVodNow) runCatching { player.currentPosition }.getOrDefault(0L).coerceAtLeast(0L) else 0L
@@ -1145,7 +1165,7 @@ fun PlayerScreen(vm: MainViewModel) {
                 return@launch
             }
 
-            if (immediateSourceFailover && vm.tryNextSource()) {
+            if (immediateSourceFailover && vm.tryNextSource(currentStreamUrlState)) {
                 reportChannelDiag(
                     code = TvDiagnosticCodes.TV_FAILOVER_SRC,
                     severity = "warn",
@@ -1429,6 +1449,14 @@ fun PlayerScreen(vm: MainViewModel) {
                             val srcUrl = currentStreamUrlState.orEmpty()
                             if (srcUrl.isNotBlank() && !latestChannel.isVodContent) {
                                 vm.reportChannelSourceAsync(latestChannel.id, srcUrl, "stall")
+                                synchronized(diagState.recentStallTimestamps) {
+                                    diagState.recentStallTimestamps.add(now)
+                                    diagState.recentStallTimestamps.removeAll { now - it > 60_000L }
+                                    if (diagState.recentStallTimestamps.size >= 2) {
+                                        diagState.recentStallTimestamps.clear()
+                                        scheduleAutoReconnect("frequent_buffering", immediateSourceFailover = true)
+                                    }
+                                }
                             }
                             val sinceSyncSeekMs = if (diagState.lastSyncSeekAtMs > 0L) now - diagState.lastSyncSeekAtMs else -1L
                             val reason = when {
@@ -1747,10 +1775,10 @@ fun PlayerScreen(vm: MainViewModel) {
 
             if (pState == Player.STATE_BUFFERING && errorMessage == null && !reconnectPending && currentStreamUrlState != null) {
                 if (bufferingSinceMs == 0L) bufferingSinceMs = now
-                if (now - bufferingSinceMs > 20_000L) {
+                if (now - bufferingSinceMs > 9_000L) {
                     val elapsedBufMs = now - bufferingSinceMs
                     bufferingSinceMs = now
-                    android.util.Log.w("CasaTV", "Buffering prolungato (>20s), avvio riconnessione automatica")
+                    android.util.Log.w("CasaTV", "Buffering prolungato (>9s), passo a sorgente migliore")
                     val srcUrl = currentStreamUrlState.orEmpty()
                     if (!latestChannel.isVodContent && srcUrl.isNotBlank()) {
                         vm.reportChannelSourceAsync(latestChannel.id, srcUrl, "stall")
@@ -2823,12 +2851,20 @@ fun PlayerScreen(vm: MainViewModel) {
                         AndroidKeyEvent.KEYCODE_DPAD_LEFT -> {
                             rows.getOrNull(vlcDrawerIndex)?.let { handleVlcDrawerAction(it, -1) }
                         }
-                        AndroidKeyEvent.KEYCODE_DPAD_RIGHT,
+                        AndroidKeyEvent.KEYCODE_DPAD_RIGHT -> {
+                            rows.getOrNull(vlcDrawerIndex)?.let { handleVlcDrawerAction(it, +1) }
+                        }
                         AndroidKeyEvent.KEYCODE_DPAD_CENTER,
                         AndroidKeyEvent.KEYCODE_ENTER,
                         AndroidKeyEvent.KEYCODE_NUMPAD_ENTER,
                         -> {
-                            rows.getOrNull(vlcDrawerIndex)?.let { handleVlcDrawerAction(it, +1) }
+                            val act = rows.getOrNull(vlcDrawerIndex)
+                            if (act == VlcDrawerAction.SOURCES_OR_RELATED && !isVod) {
+                                vlcDrawerOpen = false
+                                openRightDrawer()
+                            } else if (act != null) {
+                                handleVlcDrawerAction(act, +1)
+                            }
                         }
                     }
                     return@onPreviewKeyEvent true
@@ -3395,6 +3431,7 @@ fun PlayerScreen(vm: MainViewModel) {
                     aspectMode = aspectMode,
                     sourcesCount = session.sources.size,
                     activeSourceIndex = session.sourceIndex,
+                    activeSourceColor = session.sources.getOrNull(session.sourceIndex)?.healthColor ?: "green",
                     relatedCount = vodRelatedItems.size,
                     countryLabel = activeCountry?.name ?: activeCountryCode,
                     sleepMinutesRemaining = sleepTimerMinutes,
@@ -3757,8 +3794,15 @@ private fun QuickSourcesDrawer(
                     append(src.name.ifBlank { channelName })
                     if (src.recommended) append(" · ${strings.t("Consigliata", "Recommended", "Recomendada")}")
                 }
+                val colorLabel = when (src.healthColor.lowercase()) {
+                    "black" -> strings.t("Non funziona", "Offline", "No funciona")
+                    "red" -> strings.t("Problemi gravi", "Major issues", "Problemas graves")
+                    "yellow" -> strings.t("Instabile", "Unstable", "Inestable")
+                    else -> strings.t("Ottima", "Healthy", "Óptima")
+                }
                 val subtitle = listOfNotNull(
                     if (isActive) strings.t("ATTIVA", "ACTIVE", "ACTIVA") else null,
+                    colorLabel,
                     src.quality.ifBlank { "HD" },
                     proto.takeIf { it.isNotBlank() },
                     host.takeIf { it.isNotBlank() },
@@ -3776,6 +3820,7 @@ private fun QuickSourcesDrawer(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
+                    SourceHealthDot(healthColor = src.healthColor, sizeDp = 11)
                     Text(
                         text = "${index + 1}",
                         color = if (isCursor || isActive) Color.White else Color(0xFFA3A3A3),

@@ -2836,6 +2836,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         runCatching { api.channelSources(channelId).sources.filter { it.url.isNotBlank() } }
             .getOrDefault(emptyList())
 
+    private val failedSessionSourceUrls = java.util.Collections.synchronizedSet(HashSet<String>())
+
     fun startPlayback(
         channel: Channel,
         queue: List<Channel>,
@@ -2843,6 +2845,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         initialSourceIndex: Int = -1,
         updateVodFocus: Boolean = true,
     ) {
+        failedSessionSourceUrls.clear()
         vodDetailRequestSeq++
         vodDetailJob?.cancel()
         _seriesDetailLoading.value = false
@@ -3145,17 +3148,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    suspend fun tryNextSource(): Boolean {
+    suspend fun tryNextSource(failedUrl: String? = null): Boolean {
         val initial = _playback.value ?: return false
         val channelId = initial.channel.id
         val token = initial.playToken
+        failedUrl?.trim()?.takeIf { it.isNotBlank() }?.let { failedSessionSourceUrls.add(it) }
+        initial.sources.getOrNull(initial.sourceIndex)?.url?.trim()?.takeIf { it.isNotBlank() }?.let {
+            failedSessionSourceUrls.add(it)
+        }
+        initial.channel.streamUrl.trim().takeIf { initial.sourceIndex < 0 && it.isNotBlank() }?.let {
+            failedSessionSourceUrls.add(it)
+        }
         var session = initial
         if (session.sources.isEmpty()) {
             val loaded = runCatching { api.channelSources(channelId) }
                 .getOrNull()
                 ?.sources
                 ?.filter { it.url.isNotBlank() }
-                ?.take(8)
+                ?.take(12)
                 .orEmpty()
             val latest = _playback.value ?: return false
             if (latest.channel.id != channelId || latest.playToken != token) return false
@@ -3170,16 +3180,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         val currentCheck = _playback.value ?: return false
         if (currentCheck.channel.id != channelId || currentCheck.playToken != token) return false
-        var next = if (session.sourceIndex < 0) 0 else session.sourceIndex + 1
-        // Skip the initial source if it is identical to the streamUrl that just failed.
-        if (
-            session.sourceIndex < 0 &&
-            next == 0 &&
-            session.sources.getOrNull(0)?.url == session.channel.streamUrl
-        ) {
-            next = 1
+
+        fun colorRank(color: String): Int = when (color.lowercase()) {
+            "green" -> 0
+            "yellow" -> 1
+            "red" -> 2
+            else -> 3
         }
-        if (next >= session.sources.size) {
+        val candidates = session.sources.indices.filter { idx ->
+            idx != session.sourceIndex &&
+                session.sources[idx].url.trim() !in failedSessionSourceUrls
+        }
+        val next = candidates
+            .sortedWith(compareBy<Int>({ colorRank(session.sources[it].healthColor) }, { it }))
+            .firstOrNull()
+        if (next == null) {
             if (session.isMixMode) {
                 deadMixChannelIds.add(channelId)
                 viewModelScope.launch(Dispatchers.IO) { api.reportMixDead(channelId) }
@@ -3187,6 +3202,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _playback.value = session
             return false
         }
+        showMessage("Cambio automatico a sorgente ${next + 1}/${session.sources.size}")
         _playback.value = session.copy(
             sourceIndex = next,
             playToken = session.playToken + 1,

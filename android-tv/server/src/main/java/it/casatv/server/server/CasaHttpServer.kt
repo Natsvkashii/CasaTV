@@ -5077,7 +5077,10 @@ class CasaHttpServer(
                     val host = uri?.host.orEmpty()
                     val proto = uri?.scheme?.uppercase(Locale.ROOT).orEmpty()
                     val (healthStatus, latencyMs) = liveRelay.streamHealthInfo(alt.url)
-                    val stalls = db.sourceStallCount(alt.url)
+                    val healthColor = liveRelay.sourceHealthColor(alt.url)
+                    val healthSummary = db.sourceHealthSummary(alt.url)
+                    val stalls = maxOf(db.sourceStallCount(alt.url), healthSummary?.stallCount ?: 0)
+                    val fails = healthSummary?.failCount ?: 0
                     add(
                         buildJsonObject {
                             put("id", "src-${alt.id}")
@@ -5088,10 +5091,12 @@ class CasaHttpServer(
                             put("protocol", proto)
                             if (host.isNotBlank()) put("feed", host) else put("feed", JsonNull)
                             put("status", healthStatus)
+                            put("healthColor", healthColor)
                             if (latencyMs != null) put("latencyMs", latencyMs) else put("latencyMs", JsonNull)
-                            put("recommended", idx == 0)
+                            put("recommended", idx == 0 && healthColor == "green")
                             put("preferred", alt.url.trim() == preferredUrl)
                             put("stalls", stalls)
+                            put("fails", fails)
                             put("url", alt.url)
                         },
                     )

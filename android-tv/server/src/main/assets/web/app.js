@@ -4,7 +4,7 @@ import { WORLD_MAP_GRATICULE, WORLD_MAP_REGIONS } from './world-map-data.js?v=26
 import { startWebLoadersDriver, createZappingLoaderHtml, runWebStartupSplash } from './tv-animations.js?v=26.12.009';
 
 const GITHUB_REPO = 'Natsvkashii/CasaTV';
-const WEB_APP_VERSION = '26.12.034';
+const WEB_APP_VERSION = '26.12.036';
 const LOW_RAM_WEB =
   typeof navigator !== 'undefined' &&
   Number(navigator.deviceMemory || 0) > 0 &&
@@ -4233,10 +4233,16 @@ function renderPlayerCarousel() {
       .map((src, idx) => {
         const isAct = idx === state.playerSourceIdx || (curUrl && src.url === curUrl);
         const cur = idx === state.rightDrawerCursorIdx ? 'is-cursor' : '';
+        const hColor = String(src.healthColor || 'green').toLowerCase();
+        const dotBg = hColor === 'black' ? '#0A0A0A' : hColor === 'red' ? '#EF4444' : hColor === 'yellow' ? '#FACC15' : '#22C55E';
+        const dotRing = hColor === 'black' ? '1.5px solid #94A3B8' : '1px solid rgba(255,255,255,0.25)';
+        const hText = hColor === 'black' ? t('Non funziona', 'Offline') : hColor === 'red' ? t('Problemi gravi', 'Severe') : hColor === 'yellow' ? t('Instabile', 'Unstable') : t('Ottima', 'Healthy');
+        const dotHtml = `<span title="${esc(hText)}" style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${dotBg};border:${dotRing};flex-shrink:0;margin-right:8px;"></span>`;
         const title = src.quality || src.label || `${t('Sorgente', 'Source', 'Fuente')} ${idx + 1}`;
-        const meta = [src.protocol, src.host, src.latencyMs != null ? `${src.latencyMs} ms` : ''].filter(Boolean).join(' · ');
+        const meta = [hText, src.protocol, src.host, src.latencyMs != null ? `${src.latencyMs} ms` : ''].filter(Boolean).join(' · ');
         return `
           <button type="button" class="drawer-item ${isAct ? 'is-playing' : ''} ${cur}" data-rd-idx="${idx}">
+            ${dotHtml}
             <div class="drawer-item-meta">
               <strong>${esc(title)}</strong>
               <small>${esc(meta)}</small>

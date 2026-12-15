@@ -1877,6 +1877,31 @@ class ServerDatabase private constructor(context: Context) :
         return sourceHealthCache[url.trim()]?.stallCount ?: 0
     }
 
+    fun sourceHealthSummary(url: String): PersistedSourceHealth? {
+        ensureSourceMetaLoaded()
+        return sourceHealthCache[url.trim()]
+    }
+
+    fun sourceHealthColor(url: String): String {
+        val h = sourceHealthSummary(url) ?: return "green"
+        val now = System.currentTimeMillis()
+        val recentIssue = (now - maxOf(h.updatedAt, h.lastStallAt)) < 24L * 3600_000L
+        val recoveredRecently = h.lastOkAt > h.updatedAt && h.lastOkAt > h.lastStallAt && h.successCount >= 1
+        if (h.state in setOf("purge_ready", "quarantine")) return "black"
+        if (!recoveredRecently && h.lastHttpCode in setOf(401, 403, 404, 406, 410, 451, 458) && recentIssue) return "black"
+        if (!recoveredRecently && h.failCount >= 4 && recentIssue) return "black"
+        if (!recoveredRecently && (h.stallCount >= 3 || h.failCount >= 2 || h.state == "cooldown") && recentIssue) return "red"
+        if (!recoveredRecently && (h.stallCount in 1..2 || h.failCount == 1) && recentIssue) return "yellow"
+        return "green"
+    }
+
+    fun healthColorRank(color: String): Int = when (color) {
+        "green" -> 0
+        "yellow" -> 1
+        "red" -> 2
+        else -> 3
+    }
+
     private fun ftsTokensForLookup(raw: String): List<String> =
         Regex("""[\p{L}\p{N}]+""")
             .findAll(raw.lowercase(Locale.ROOT))
@@ -3376,7 +3401,21 @@ class ServerDatabase private constructor(context: Context) :
     ): List<IptvChannel> {
         val book = UnifiedBookStore.get(appContext)
         if (book.isActive()) {
-            runCatching { return book.listAlternativeChannels(channel, limit) }
+            val bookList = runCatching { book.listAlternativeChannels(channel, (limit * 2).coerceAtLeast(limit)) }.getOrNull()
+            if (!bookList.isNullOrEmpty()) {
+                val groupKey = runCatching { canonicalLiveGroupKeyAndCountry(channel.name, channel.country, channel.tvgId).first }.getOrNull()
+                return if (!sortSelfByScore && dynamicScoreAdjustment == null) {
+                    bookList.take(limit)
+                } else {
+                    bookList.sortedBy { alt ->
+                        val colorRank = healthColorRank(sourceHealthColor(alt.url)) * 10_000
+                        val dbScore = persistentSourceScoreAdjustment(groupKey, alt.url, alt.playlistId)
+                        val dynScore = dynamicScoreAdjustment?.invoke(alt.url) ?: 0
+                        val httpsBonus = if (alt.url.startsWith("https://", ignoreCase = true)) -25 else 0
+                        colorRank + dbScore + dynScore + httpsBonus
+                    }.take(limit)
+                }
+            }
         }
         val targetKey = normalizeAlternativeName(channel.name)
         val (canonKey, _) = canonicalLiveGroupKeyAndCountry(channel.name, channel.country, channel.tvgId)
