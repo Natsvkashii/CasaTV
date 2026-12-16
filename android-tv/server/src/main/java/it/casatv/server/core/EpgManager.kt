@@ -627,7 +627,7 @@ class EpgManager private constructor(private val app: Context) {
         requestedCountries: List<String>? = null,
         fromSec: Long,
         toSec: Long,
-        perCountryLimit: Int = 80,
+        perCountryLimit: Int = 200,
     ): EpgGuideResult {
         val selected = selectedCountries()
         val effectiveCountries = if (requestedCountries.isNullOrEmpty()) {
@@ -649,8 +649,9 @@ class EpgManager private constructor(private val app: Context) {
             val catalogChannels = serverDb.queryChannels(
                 country = cc,
                 contentType = "live",
+                sortByPopularity = true,
                 dedupLive = true,
-                limit = 1200,
+                limit = 1800,
                 offset = 0,
             ).first
 
@@ -679,7 +680,7 @@ class EpgManager private constructor(private val app: Context) {
                 count++
             }
             if (count < perCountryLimit) {
-                val remaining = minOf(perCountryLimit - count, 20)
+                val remaining = minOf(perCountryLimit - count, 50)
                 for (item in withoutPrograms.take(remaining)) {
                     out.add(item)
                 }
@@ -850,16 +851,39 @@ class EpgManager private constructor(private val app: Context) {
             CountryFeed("MX", "Messico", "MX1", "America/Mexico_City"),
             CountryFeed("AR", "Argentina", "AR1", "America/Argentina/Buenos_Aires"),
             CountryFeed("CA", "Canada", "CA2", "America/Toronto"),
-            CountryFeed("JP", "Giappone", "JP1", "Asia/Tokyo"),
+            CountryFeed("CO", "Colombia", "CO1", "America/Bogota"),
+            CountryFeed("CL", "Cile", "CL1", "America/Santiago"),
+            CountryFeed("PE", "Perù", "PE1", "America/Lima"),
+            CountryFeed("UY", "Uruguay", "UY1", "America/Montevideo"),
+            CountryFeed("CR", "Costa Rica", "CR1", "America/Costa_Rica"),
+            CountryFeed("DO", "Rep. Dominicana", "DO1", "America/Santo_Domingo"),
+            CountryFeed("IE", "Irlanda", "IE1", "Europe/Dublin"),
             CountryFeed("NL", "Paesi Bassi", "NL1", "Europe/Amsterdam"),
             CountryFeed("BE", "Belgio", "BE2", "Europe/Brussels"),
             CountryFeed("CH", "Svizzera", "CH1", "Europe/Zurich"),
             CountryFeed("AT", "Austria", "AT1", "Europe/Vienna"),
+            CountryFeed("SE", "Svezia", "SE1", "Europe/Stockholm"),
+            CountryFeed("NO", "Norvegia", "NO1", "Europe/Oslo"),
+            CountryFeed("DK", "Danimarca", "DK1", "Europe/Copenhagen"),
+            CountryFeed("FI", "Finlandia", "FI1", "Europe/Helsinki"),
             CountryFeed("PL", "Polonia", "PL1", "Europe/Warsaw"),
+            CountryFeed("CZ", "Repubblica Ceca", "CZ1", "Europe/Prague"),
+            CountryFeed("SK", "Slovacchia", "SK1", "Europe/Bratislava"),
+            CountryFeed("HU", "Ungheria", "HU1", "Europe/Budapest"),
             CountryFeed("RO", "Romania", "RO1", "Europe/Bucharest"),
+            CountryFeed("HR", "Croazia", "HR1", "Europe/Zagreb"),
+            CountryFeed("RS", "Serbia", "RS1", "Europe/Belgrade"),
+            CountryFeed("SI", "Slovenia", "SI1", "Europe/Ljubljana"),
+            CountryFeed("BG", "Bulgaria", "BG1", "Europe/Sofia"),
             CountryFeed("GR", "Grecia", "GR1", "Europe/Athens"),
             CountryFeed("TR", "Turchia", "TR1", "Europe/Istanbul"),
+            CountryFeed("RU", "Russia", "RU1", "Europe/Moscow"),
+            CountryFeed("AE", "Emirati Arabi", "AE1", "Asia/Dubai"),
+            CountryFeed("IL", "Israele", "IL1", "Asia/Jerusalem"),
+            CountryFeed("IN", "India", "IN4", "Asia/Kolkata"),
+            CountryFeed("JP", "Giappone", "JP1", "Asia/Tokyo"),
             CountryFeed("AU", "Australia", "AU1", "Australia/Sydney"),
+            CountryFeed("NZ", "Nuova Zelanda", "NZ1", "Pacific/Auckland"),
         )
 
         private val SUPPORTED_MAP: Map<String, CountryFeed> =
@@ -867,7 +891,7 @@ class EpgManager private constructor(private val app: Context) {
 
         private val XMLTV_BASIC_FMT = DateTimeFormatter.ofPattern("yyyyMMddHHmmss", Locale.ROOT)
         private val DIACRITICS_RE = Regex("\\p{InCombiningDiacriticalMarks}+")
-        private val QUALITY_NOISE_RE = Regex("\\b(fhd|uhd|4k|hd|sd|hevc|h265|vip|raw|backup|alt|ita|usa)\\b")
+        private val QUALITY_NOISE_RE = Regex("\\b(fhd|uhd|4k|1080p|1080i|720p|50fps|60fps|hd|sd|hevc|h264|h265|vip|raw|backup|alt|it|uk|es|fr|de|pt|us|ita|usa|plus)\\b")
         private val NON_ALNUM_RE = Regex("[^a-z0-9]+")
 
         @Volatile

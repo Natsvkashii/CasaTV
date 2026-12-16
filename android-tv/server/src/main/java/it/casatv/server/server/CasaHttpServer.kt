@@ -1001,9 +1001,10 @@ class CasaHttpServer(
                     favoriteOnlyProfileId = null,
                     contentType = contentType,
                     sortByName = false,
+                    sortByPopularity = true,
                     dedupVod = false,
                     dedupLive = dedupLive,
-                    limit = maxOf(offset + limit, 450).coerceAtMost(1200),
+                    limit = maxOf(offset + limit, 600).coerceAtMost(1500),
                     offset = 0,
                 )
                 val sorted = popularity.rankChannels(

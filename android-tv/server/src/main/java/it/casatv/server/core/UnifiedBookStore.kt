@@ -547,6 +547,7 @@ class UnifiedBookStore private constructor(context: Context) {
                 bdb.execSQL("CREATE INDEX IF NOT EXISTS idx_xsrc_entity ON xtream_sources(entity_id, quality_code DESC, health_score DESC)")
                 bdb.execSQL("CREATE INDEX IF NOT EXISTS idx_rsrc_entity ON raw_sources(entity_id, quality_code DESC, health_score DESC)")
                 bdb.execSQL("CREATE INDEX IF NOT EXISTS idx_entities_type_country_num ON entities(content_type, country, number)")
+                bdb.execSQL("CREATE INDEX IF NOT EXISTS idx_entities_type_country_sources ON entities(content_type, country, source_count DESC, number)")
                 bdb.execSQL("CREATE INDEX IF NOT EXISTS idx_entities_type_cat_num ON entities(content_type, category, number)")
                 bdb.execSQL("CREATE INDEX IF NOT EXISTS idx_entities_type_name ON entities(content_type, name COLLATE NOCASE, number)")
                 bdb.execSQL("CREATE INDEX IF NOT EXISTS idx_entities_country_num ON entities(country, number)")
@@ -846,6 +847,7 @@ class UnifiedBookStore private constructor(context: Context) {
                 val bdb = bookHelper.writableDatabase
                 synchronized(writeLock) {
                     bdb.execSQL("CREATE INDEX IF NOT EXISTS idx_entities_type_num ON entities(content_type, number)")
+                    bdb.execSQL("CREATE INDEX IF NOT EXISTS idx_entities_type_country_sources ON entities(content_type, country, source_count DESC, number)")
                 }
                 Log.i(TAG, "Indice veloce idx_entities_type_num verificato su casatv-book.db")
             }.onFailure { err ->
@@ -1146,6 +1148,7 @@ class UnifiedBookStore private constructor(context: Context) {
         favoriteOnlyProfileId: String? = null,
         contentType: String? = null,
         sortByName: Boolean = false,
+        sortByPopularity: Boolean = false,
         dedupVod: Boolean = false,
         limit: Int = 100,
         offset: Int = 0,
@@ -1204,7 +1207,11 @@ class UnifiedBookStore private constructor(context: Context) {
         }
 
         val rows = ArrayList<EntityRow>(limit + 1)
-        val orderSql = if (sortByName) "ORDER BY e.name COLLATE NOCASE ASC, e.number ASC" else "ORDER BY e.number ASC"
+        val orderSql = when {
+            sortByName -> "ORDER BY e.name COLLATE NOCASE ASC, e.number ASC"
+            sortByPopularity -> "ORDER BY e.source_count DESC, e.number ASC"
+            else -> "ORDER BY e.number ASC"
+        }
         val nonMatchWhere = if (clauses.isEmpty()) "1 = 1" else clauses.joinToString(" AND ")
 
         if (ftsTokens.isNotEmpty()) {

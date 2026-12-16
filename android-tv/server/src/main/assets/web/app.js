@@ -4,7 +4,7 @@ import { WORLD_MAP_GRATICULE, WORLD_MAP_REGIONS } from './world-map-data.js?v=26
 import { startWebLoadersDriver, createZappingLoaderHtml, runWebStartupSplash } from './tv-animations.js?v=26.12.009';
 
 const GITHUB_REPO = 'Natsvkashii/CasaTV';
-const WEB_APP_VERSION = '26.12.039';
+const WEB_APP_VERSION = '26.12.040';
 const LOW_RAM_WEB =
   typeof navigator !== 'undefined' &&
   Number(navigator.deviceMemory || 0) > 0 &&
@@ -215,7 +215,7 @@ function isLikelyAudioOnlyChannel(ch) {
   return !hasVideoHint && WEB_RADIO_NAME_RE.test(String(ch.name || ''));
 }
 
-/* ---------------- Device Detection (Smartphone / Tablet / PC) ---------------- */
+/* ---------------- Device & Browser Engine Detection ---------------- */
 function isIOSDevice() {
   const ua = navigator.userAgent || '';
   return /iPhone|iPad|iPod/i.test(ua) || (/Macintosh/i.test(ua) && (navigator.maxTouchPoints || 0) > 1);
@@ -226,12 +226,44 @@ function isSafariBrowser() {
   return /Safari/i.test(ua) && !/Chrome|Chromium|Edg|OPR|Brave|Firefox|FxiOS|CriOS/i.test(ua);
 }
 
+function isFirefoxBrowser() {
+  const ua = navigator.userAgent || '';
+  return /Firefox|FxiOS/i.test(ua);
+}
+
+function detectWebBrowserEngine() {
+  if (isSafariBrowser()) return 'safari';
+  if (isFirefoxBrowser()) return 'firefox';
+  return 'chromium';
+}
+
+function effectiveWebEngine() {
+  const pref = state?.webEngineProfile;
+  if (pref === 'safari' || pref === 'firefox' || pref === 'chromium') return pref;
+  return detectWebBrowserEngine();
+}
+
+function isNativeBrowserPlayerActive() {
+  if (isIOSDevice()) return true;
+  return state?.webPlayerMode === 'native';
+}
+
+function webEngineLabel(engine = effectiveWebEngine()) {
+  if (engine === 'safari') return 'Safari';
+  if (engine === 'firefox') return 'Firefox';
+  return 'Chromium';
+}
+
 function needsVodHlsRemux(ch, video) {
   if (!ch?.id) return false;
   const raw = String(ch.streamUrl || '').split(/[?#]/)[0].toLowerCase();
-  const isUnsupportedExt = /\.(mkv|avi|mov|flv|wmv|ts)$/.test(raw);
+  const engine = effectiveWebEngine();
+  const isUnsupportedExt = /\.(mkv|avi|mov|flv|wmv|ts|webm)$/.test(raw);
   if (!isUnsupportedExt) return false;
-  if (isSafariBrowser() || isIOSDevice()) return true;
+  if (raw.endsWith('.webm')) {
+    return engine === 'safari' || isIOSDevice();
+  }
+  if (engine === 'safari' || isIOSDevice() || engine === 'firefox') return true;
   if (raw.endsWith('.mkv') && video && typeof video.canPlayType === 'function') {
     return video.canPlayType('video/x-matroska') === '';
   }
@@ -281,6 +313,9 @@ const state = {
   showRemoteHintsBanner: localStorage.getItem('casatv_show_remote_hints') !== 'false',
   updateFrequency: localStorage.getItem('casatv_update_freq') || 'WEEKLY',
   page: 'channels', // 'channels' | 'guide' | 'vod' | 'favorites' | 'history' | 'settings'
+  railCollapsed: localStorage.getItem('casatv_rail_collapsed') === 'true',
+  webPlayerMode: localStorage.getItem('casatv_web_player_mode') || 'auto', // 'auto' | 'native' | 'casatv'
+  webEngineProfile: localStorage.getItem('casatv_web_engine_profile') || 'auto', // 'auto' | 'safari' | 'chromium' | 'firefox'
   settingsSection: 'profile', // 'profile' | 'sources' | 'server' | 'guide'
   serverUrl: window.location.origin,
   serverDisconnected: false,
@@ -1311,7 +1346,20 @@ function parseM3uText(text) {
   return result;
 }
 
-/* ---------------- Left Slide-Out Navigation Drawer ---------------- */
+/* ---------------- Left Rail / Slide-Out Navigation Drawer ---------------- */
+function isDesktopRailViewport() {
+  return window.matchMedia?.('(min-width: 1025px)')?.matches || false;
+}
+
+function applyRailCollapsedState() {
+  const collapsed = Boolean(state.railCollapsed);
+  document.documentElement.classList.toggle('is-rail-collapsed', collapsed);
+  const btn = $('#topbar-menu-btn');
+  if (btn && isDesktopRailViewport()) {
+    btn.setAttribute('aria-expanded', String(!collapsed));
+  }
+}
+
 function openNavDrawer() {
   const drawer = $('#nav-drawer');
   const backdrop = $('#nav-drawer-backdrop');
@@ -1333,32 +1381,34 @@ function closeNavDrawer() {
     drawer.setAttribute('aria-hidden', 'true');
   }
   if (backdrop) backdrop.hidden = true;
-  if (btn) btn.setAttribute('aria-expanded', 'false');
+  if (btn && !isDesktopRailViewport()) btn.setAttribute('aria-expanded', 'false');
   syncModalScrollLock();
 }
 
 function toggleNavDrawer() {
+  if (isDesktopRailViewport()) {
+    state.railCollapsed = !state.railCollapsed;
+    localStorage.setItem('casatv_rail_collapsed', String(state.railCollapsed));
+    applyRailCollapsedState();
+    return;
+  }
   const drawer = $('#nav-drawer');
   if (drawer?.classList.contains('is-open')) closeNavDrawer();
   else openNavDrawer();
 }
 
-/* ---------------- Topbar & Left Drawer Sync ---------------- */
+/* ---------------- Topbar & Left Rail Sync ---------------- */
 function updateShellChrome() {
-  // Localization
-  $('#nav-tab-channels').textContent = t('Canali', 'Channels', 'Canales');
-  const guideNavTab = $('#nav-tab-guide');
-  if (guideNavTab) guideNavTab.textContent = t('Guida TV', 'TV Guide', 'Guía TV');
-  const vodNavTab = $('#nav-tab-vod');
-  if (vodNavTab) vodNavTab.textContent = t('Film & Serie', 'Movies & Series', 'Cine y Series');
-  $('#nav-tab-favorites').textContent = t('Preferiti', 'Favorites', 'Favoritos');
+  applyRailCollapsedState();
 
   const dChan = $('#drawer-nav-channels-label');
   if (dChan) dChan.textContent = t('Canali', 'Channels', 'Canales');
   const dGuide = $('#drawer-nav-guide-label');
   if (dGuide) dGuide.textContent = t('Guida TV', 'TV Guide', 'Guía TV');
-  const dVod = $('#drawer-nav-vod-label');
-  if (dVod) dVod.textContent = t('Film & Serie', 'Movies & Series', 'Cine y Series');
+  const dMovies = $('#drawer-nav-movies-label');
+  if (dMovies) dMovies.textContent = t('Film', 'Movies', 'Películas');
+  const dSeries = $('#drawer-nav-series-label');
+  if (dSeries) dSeries.textContent = t('Serie TV', 'TV Series', 'Series TV');
   const dFav = $('#drawer-nav-favorites-label');
   if (dFav) dFav.textContent = t('Preferiti', 'Favorites', 'Favoritos');
   const dMix = $('#drawer-nav-mix-label');
@@ -1377,18 +1427,18 @@ function updateShellChrome() {
       : t('Cerca canali…', 'Search channels…', 'Buscar canales…');
   }
 
-  // Nav highlights
-  const activeNav = state.searchQuery ? 'channels' : state.page;
-  $$('.subtab-btn').forEach((btn) => {
-    const isAct = btn.dataset.nav === activeNav;
-    btn.classList.toggle('is-active', isAct);
-    btn.setAttribute('aria-selected', String(isAct));
-  });
+  // Nav highlights (map unified VOD page to movies/series rail items)
+  const activeNav = state.searchQuery
+    ? 'channels'
+    : state.page === 'vod'
+      ? (state.vodType === 'series' ? 'series' : 'movies')
+      : state.page;
   $$('.nav-drawer-item[data-nav]').forEach((btn) => {
-    btn.classList.toggle('is-active', btn.dataset.nav === activeNav);
+    const isAct = state.page === 'vod' && state.vodType === 'vod'
+      ? (btn.dataset.nav === 'movies' || btn.dataset.nav === 'series')
+      : btn.dataset.nav === activeNav;
+    btn.classList.toggle('is-active', isAct);
   });
-  $('#topbar-history-btn')?.classList.toggle('is-active', state.page === 'history');
-  $('#topbar-settings-btn')?.classList.toggle('is-active', state.page === 'settings');
 
   // Country button (only shown on Live Channels tab, NOT on global Film & Serie)
   const countryBtn = $('#topbar-country-btn');
@@ -2908,6 +2958,7 @@ function renderVodScreen(root) {
       state.vodCategory = '';
       state.vodPlatformMenuOpen = false;
       state.vodCategoriesKey = '';
+      updateShellChrome();
       loadVodCategories().then(() => { if (state.page === 'vod') renderCurrentScreen(); });
       loadVodCatalog({ reset: true });
     }),
@@ -2951,7 +3002,16 @@ function renderVodScreen(root) {
 /* ---------------- Navigation ---------------- */
 function navigate(page) {
   closeNavDrawer();
-  if (page !== 'settings' && state.importPollTimer) {
+  let targetPage = page;
+  let desiredVodType = null;
+  if (page === 'movies') {
+    targetPage = 'vod';
+    desiredVodType = 'movie';
+  } else if (page === 'series') {
+    targetPage = 'vod';
+    desiredVodType = 'series';
+  }
+  if (targetPage !== 'settings' && state.importPollTimer) {
     clearInterval(state.importPollTimer);
     state.importPollTimer = null;
   }
@@ -2961,19 +3021,29 @@ function navigate(page) {
     state.searchResults = [];
     $('#global-search-clear').hidden = true;
   }
-  state.page = page;
-  if (window.location.hash !== `#/${page}`) {
-    history.replaceState(null, '', `#/${page}`);
+  const vodTypeChanged = desiredVodType && state.vodType !== desiredVodType;
+  if (vodTypeChanged) {
+    state.vodType = desiredVodType;
+    state.vodGenre = '';
+    state.vodPlatform = '';
+    state.vodCategory = '';
+    state.vodPlatformMenuOpen = false;
+    state.vodCategoriesKey = '';
   }
-  if (page === 'favorites') loadFavorites();
-  if (page === 'guide') loadEpgGuide();
-  if (page === 'history') loadWatchHistory();
-  if (page === 'vod') {
+  state.page = targetPage;
+  const targetHash = targetPage === 'vod' && desiredVodType ? `#/${page}` : `#/${targetPage}`;
+  if (window.location.hash !== targetHash) {
+    history.replaceState(null, '', targetHash);
+  }
+  if (targetPage === 'favorites') loadFavorites();
+  if (targetPage === 'guide') loadEpgGuide();
+  if (targetPage === 'history') loadWatchHistory();
+  if (targetPage === 'vod') {
     loadVodContinue().then(() => { if (state.page === 'vod') renderCurrentScreen(); });
     loadVodCategories().then(() => { if (state.page === 'vod') renderCurrentScreen(); });
-    if (!state.vodItems.length) loadVodCatalog({ reset: true });
+    if (vodTypeChanged || !state.vodItems.length) loadVodCatalog({ reset: true });
   }
-  if (page === 'settings') refreshSystemStatus();
+  if (targetPage === 'settings') refreshSystemStatus();
   updateShellChrome();
   renderCurrentScreen();
 }
@@ -5766,14 +5836,17 @@ function tunePlayerChannel(ch, { isMix = state.playerIsMix, skipMarkPlayed = isM
 
   const video = $('#preview-video');
   const iosNative = isIOSDevice();
+  const browserEngine = effectiveWebEngine();
+  const nativePlayer = isNativeBrowserPlayerActive();
   if (video) {
-    video.controls = iosNative;
+    video.controls = nativePlayer;
     video.playsInline = true;
-    if (iosNative) {
+    if (iosNative || browserEngine === 'safari') {
       video.setAttribute('webkit-playsinline', '');
       video.setAttribute('x-webkit-airplay', 'allow');
     }
   }
+  updatePlayerEngineUi();
   const loading = $('#player-loading');
   const errBox = $('#player-error');
   const reconnectPill = $('#player-reconnect-pill');
@@ -6135,7 +6208,12 @@ function tunePlayerChannel(ch, { isMix = state.playerIsMix, skipMarkPlayed = isM
         scheduleWebReconnect(e?.error?.code || e?.error?.message || 'dash_error');
       });
       dp.initialize(video, streamUrl, true);
-    } else if (!(isSafariBrowser() && streamUrl.includes('/api/vod/hls/')) && !isIOSDevice() && window.Hls && window.Hls.isSupported() && isHlsStreamUrl(streamUrl)) {
+    const useSafariNativeHls =
+      (browserEngine === 'safari' || iosNative) &&
+      isHlsStreamUrl(streamUrl) &&
+      typeof video.canPlayType === 'function' &&
+      video.canPlayType('application/vnd.apple.mpegurl') !== '';
+    } else if (!useSafariNativeHls && window.Hls && window.Hls.isSupported() && isHlsStreamUrl(streamUrl)) {
       const hls = new window.Hls({
         enableWorker: true,
         lowLatencyMode: !state.liveSafetyBuffer,
@@ -6219,13 +6297,19 @@ function tunePlayerChannel(ch, { isMix = state.playerIsMix, skipMarkPlayed = isM
           scheduleWebReconnect(data.details || data.type || 'hls_error');
         }
       });
-    } else if (!isIOSDevice() && isMpegTsStreamUrl(streamUrl) && !window.mpegts) {
+    } else if (!iosNative && isMpegTsStreamUrl(streamUrl) && !window.mpegts) {
       ensureVendorScript('/vendor/mpegts.min.js')
         .then(() => {
           if (state.playerOpen && state.tuneSeq === seq) attachStream(streamUrl, { keepFrame });
         })
-        .catch(() => scheduleWebReconnect('mpegts_script_failed'));
-    } else if (!isIOSDevice() && isMpegTsStreamUrl(streamUrl) && window.mpegts?.isSupported?.()) {
+        .catch(() => {
+          if (ch.id && !state.localOverrideChannels && !vodMode && !state._relayAttemptedSeq?.[seq]) {
+            triggerServerRelayFallback();
+          } else {
+            scheduleWebReconnect('mpegts_script_failed');
+          }
+        });
+    } else if (!iosNative && isMpegTsStreamUrl(streamUrl) && window.mpegts?.isSupported?.()) {
       const mp = window.mpegts.createPlayer(
         { type: 'mpegts', isLive: true, url: streamUrl },
         {
@@ -6247,20 +6331,23 @@ function tunePlayerChannel(ch, { isMix = state.playerIsMix, skipMarkPlayed = isM
           mp.destroy();
         } catch (_) {}
         if (state.mpegtsPlayer === mp) state.mpegtsPlayer = null;
+        if (ch.id && !state.localOverrideChannels && !vodMode && !state._relayAttemptedSeq?.[seq]) {
+          triggerServerRelayFallback();
+          return;
+        }
         scheduleWebReconnect(errDetail || errType || 'mpegts_error');
       });
       mp.attachMediaElement(video);
       mp.load();
       Promise.resolve(mp.play()).then(onReady).catch(() => {});
     } else {
-      const useIosNative = isIOSDevice();
-      video.controls = useIosNative;
+      video.controls = nativePlayer;
       video.src = streamUrl;
       if (!vodMode) {
         video.onloadedmetadata = () => {
           safePlayVideo();
           onReady();
-          if (useIosNative && state.playerOpen && state.tuneSeq === seq) {
+          if (iosNative && state.playerOpen && state.tuneSeq === seq) {
             try {
               if (video.webkitSupportsFullscreen && !video.webkitDisplayingFullscreen) {
                 video.webkitEnterFullscreen();
@@ -6272,20 +6359,24 @@ function tunePlayerChannel(ch, { isMix = state.playerIsMix, skipMarkPlayed = isM
       video.onerror = () => {
         if (!state.playerOpen || state.tuneSeq !== seq) return;
         const code = video.error?.code;
-        if (vodMode && code === 4) {
+        if (vodMode && (code === 4 || code === 3)) {
           if (ch.id && !String(streamUrl || '').includes('/api/vod/hls/')) {
             const hlsFallbackUrl = `/api/vod/hls/${encodeURIComponent(ch.id)}/playlist.m3u8`;
             attachStream(hlsFallbackUrl, { keepFrame });
             return;
           }
-          reportWebDiag('WEB_PLAYER_ERR', 'error', `MediaError VOD code=4 (non supportato / remux fallito)`, { mediaErrorCode: code, isVod: true });
+          reportWebDiag('WEB_PLAYER_ERR', 'error', `MediaError VOD code=${code} (non supportato / remux fallito)`, { mediaErrorCode: code, isVod: true });
           loading.hidden = true;
           onFail(
             t(
-              'Formato video (es. MKV) non supportato direttamente da questo browser. Prova Chrome/Brave desktop o guarda questo titolo su CasaTV Android TV / Mobile.',
-              'This video container (e.g. MKV) is not natively supported by this browser. Try desktop Chrome/Brave or watch on CasaTV Android TV / Mobile.',
+              'Formato video (es. MKV) non supportato direttamente da questo browser. Prova a cambiare modalità o guarda questo titolo su CasaTV Android TV / Mobile.',
+              'This video container (e.g. MKV) is not natively supported by this browser. Try switching player mode or watch on CasaTV Android TV / Mobile.',
             ),
           );
+          return;
+        }
+        if (!vodMode && ch.id && !state.localOverrideChannels && !state._relayAttemptedSeq?.[seq]) {
+          triggerServerRelayFallback();
           return;
         }
         reportWebDiag('WEB_PLAYER_ERR', 'error', `Errore <video> HTML5 (code=${code ?? 'unknown'})`, { mediaErrorCode: code ?? -1, isVod: Boolean(vodMode) });
@@ -6295,7 +6386,9 @@ function tunePlayerChannel(ch, { isMix = state.playerIsMix, skipMarkPlayed = isM
     }
   };
 
-  if (iosNative && ch.id && !state.localOverrideChannels && !vodMode) {
+  const triggerServerRelayFallback = () => {
+    if (!state.playerOpen || state.tuneSeq !== seq || !ch.id || state.localOverrideChannels || vodMode) return;
+    state._relayAttemptedSeq = { ...(state._relayAttemptedSeq || {}), [seq]: true };
     if (state.relayTunedChannelId && state.relayTunedChannelId !== ch.id) {
       api('/api/relay/release', {
         method: 'POST',
@@ -6325,6 +6418,18 @@ function tunePlayerChannel(ch, { isMix = state.playerIsMix, skipMarkPlayed = isM
         if (!state.playerOpen || state.tuneSeq !== seq) return;
         attachStream(url, { keepFrame: false });
       });
+  };
+
+  const shouldPreRelay =
+    !state.localOverrideChannels &&
+    !vodMode &&
+    Boolean(ch.id) &&
+    (iosNative ||
+      (browserEngine === 'safari' && !isHlsStreamUrl(url) && !isDashStreamUrl(url)) ||
+      (browserEngine === 'firefox' && isMpegTsStreamUrl(url)));
+
+  if (shouldPreRelay) {
+    triggerServerRelayFallback();
   } else {
     attachStream(url, { keepFrame: false });
   }
@@ -6478,11 +6583,30 @@ function updatePlayerFavButton() {
   btn.classList.toggle('is-active', fav);
 }
 
+function updatePlayerEngineUi() {
+  const nativeActive = isNativeBrowserPlayerActive();
+  const stage = $('.player-stage');
+  if (stage) stage.classList.toggle('is-native-controls', nativeActive);
+  const video = $('#preview-video');
+  if (video) video.controls = nativeActive;
+  const labelEl = $('#player-engine-mode-label');
+  if (labelEl) {
+    const modeName =
+      state.webPlayerMode === 'native'
+        ? t('Nativo', 'Native')
+        : state.webPlayerMode === 'casatv'
+          ? 'CasaTV'
+          : 'Auto';
+    labelEl.textContent = `${t('Player', 'Player')}: ${modeName} (${webEngineLabel()})`;
+  }
+}
+
 function updatePlayerChromeVisibility() {
   const pipBtn = $('#player-pip-btn');
   if (pipBtn) pipBtn.hidden = !document.pictureInPictureEnabled;
   const drawerBtn = $('#player-drawer-toggle');
   if (drawerBtn) drawerBtn.hidden = state.playerIsMix || state.playerIsVod;
+  updatePlayerEngineUi();
 }
 
 function wakePlayerControls() {
@@ -7352,6 +7476,41 @@ function renderSettingsProfile(detail, p) {
 
     <section class="settings-card">
       <div class="settings-card-head">
+        <h3>${t('Player Web & Motore Browser', 'Web Player & Browser Engine', 'Reproductor Web y Motor')}</h3>
+        <p>${t(
+          'Scegli tra i controlli nativi predefiniti di Firefox, Chromium o Safari oppure l\'interfaccia CasaTV.',
+          'Switch between native Firefox, Chromium, or Safari controls and the CasaTV overlay.',
+        )}</p>
+      </div>
+      <div class="setting-row">
+        <span class="setting-label">${t('INTERFACCIA PLAYER', 'PLAYER INTERFACE', 'INTERFAZ REPRODUCTOR')}</span>
+        <div class="btn-row">
+          ${[
+            { id: 'auto', label: `Auto (${isIOSDevice() ? t('Nativo', 'Native') : 'CasaTV'})` },
+            { id: 'native', label: t('Browser nativo', 'Browser native') },
+            { id: 'casatv', label: 'CasaTV' },
+          ]
+            .map((m) => `<button type="button" class="casa-btn sm ${state.webPlayerMode === m.id ? 'primary is-solid' : 'ghost'}" data-web-player-mode="${m.id}">${esc(m.label)}</button>`)
+            .join('')}
+        </div>
+      </div>
+      <div class="setting-row">
+        <span class="setting-label">${t('STANDARD BROWSER', 'BROWSER ENGINE', 'MOTOR NAVEGADOR')}</span>
+        <div class="btn-row">
+          ${[
+            { id: 'auto', label: `Auto (${webEngineLabel(detectWebBrowserEngine())})` },
+            { id: 'chromium', label: 'Chromium' },
+            { id: 'firefox', label: 'Firefox' },
+            { id: 'safari', label: 'Safari' },
+          ]
+            .map((p) => `<button type="button" class="casa-btn sm ${state.webEngineProfile === p.id ? 'primary is-solid' : 'ghost'}" data-web-engine-profile="${p.id}">${esc(p.label)}</button>`)
+            .join('')}
+        </div>
+      </div>
+    </section>
+
+    <section class="settings-card">
+      <div class="settings-card-head">
         <h3>${t('Canali solo audio in Mix', 'Audio-only channels in Mix', 'Canales solo audio en Mix')}</h3>
         <p>${t('Esclude di default radio e flussi senza video (es. FM) dallo zapping casuale Mix.', 'Excludes radio and video-less streams (e.g. FM) from Mix shuffle by default.', 'Excluye por defecto radios y flujos sin vídeo (ej. FM) del Mix aleatorio.')}</p>
       </div>
@@ -7494,6 +7653,22 @@ function renderSettingsProfile(detail, p) {
     state.verifiedMixQueue = [];
     renderCurrentScreen();
   });
+  $$('[data-web-player-mode]', detail).forEach((btn) =>
+    btn.addEventListener('click', () => {
+      state.webPlayerMode = btn.dataset.webPlayerMode || 'auto';
+      localStorage.setItem('casatv_web_player_mode', state.webPlayerMode);
+      updatePlayerEngineUi();
+      renderCurrentScreen();
+    }),
+  );
+  $$('[data-web-engine-profile]', detail).forEach((btn) =>
+    btn.addEventListener('click', () => {
+      state.webEngineProfile = btn.dataset.webEngineProfile || 'auto';
+      localStorage.setItem('casatv_web_engine_profile', state.webEngineProfile);
+      updatePlayerEngineUi();
+      renderCurrentScreen();
+    }),
+  );
 
   $$('[data-lang]', detail).forEach((btn) => {
     btn.addEventListener('click', async () => {
@@ -9401,6 +9576,16 @@ function bindGlobalEvents() {
 
   // Player controls
   $('#player-close-btn')?.addEventListener('click', closePlayer);
+  $('#player-engine-mode-btn')?.addEventListener('click', () => {
+    const order = ['auto', 'native', 'casatv'];
+    const idx = order.indexOf(state.webPlayerMode || 'auto');
+    state.webPlayerMode = order[(idx + 1) % order.length];
+    localStorage.setItem('casatv_web_player_mode', state.webPlayerMode);
+    updatePlayerEngineUi();
+    if (state.playerOpen && state.playerChannel) {
+      tunePlayerChannel(state.playerChannel, { isMix: state.playerIsMix, skipMarkPlayed: true });
+    }
+  });
   $('#player-drawer-toggle')?.addEventListener('click', () => togglePlayerDrawer());
   $('#drawer-close-btn')?.addEventListener('click', () => togglePlayerDrawer(false));
   $('#player-related-btn')?.addEventListener('click', () => toggleRightDrawer());
@@ -10230,8 +10415,14 @@ async function bootData() {
 }
 
 startWebLoadersDriver();
+applyRailCollapsedState();
 bindGlobalEvents();
 const initialHash = window.location.hash.replace(/^#\/?/, '');
-if (initialHash === 'favorites' || initialHash === 'settings' || initialHash === 'vod' || initialHash === 'guide') state.page = initialHash;
+if (initialHash === 'movies' || initialHash === 'series') {
+  state.page = 'vod';
+  state.vodType = initialHash === 'movies' ? 'movie' : 'series';
+} else if (initialHash === 'favorites' || initialHash === 'settings' || initialHash === 'vod' || initialHash === 'guide' || initialHash === 'history') {
+  state.page = initialHash;
+}
 updateShellChrome();
 bootData();

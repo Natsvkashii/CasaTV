@@ -131,6 +131,10 @@ class ChannelPopularityManager private constructor(private val app: Context) {
         val lowerName: String,
     )
 
+    private val PLACEHOLDER_CHANNEL_RE = Regex(
+        """(?i)\b(no\s*match|no\s*game|no\s*event|no\s*signal|offline|off\s*air|coming\s*soon|evento\s*terminato|nessun\s*evento|test\s*channel|placeholder|banner|separator)\b""",
+    )
+
     fun rankChannels(
         country: String?,
         sortMode: String,
@@ -150,15 +154,27 @@ class ChannelPopularityManager private constructor(private val app: Context) {
         for (ch in channels) {
             val norm = normalizeChannelTitle(serverDb, ch)
             val fame = lookupFameScore(fameMap, norm, ch.name)
-            val mirrors = ch.sourceCount.coerceAtMost(80).toLong()
+            val mirrors = ch.sourceCount.coerceAtMost(200).toLong()
+            val isPlaceholder = PLACEHOLDER_CHANNEL_RE.containsMatchIn(ch.name)
             val score = if (sortMode == "most_watched") {
                 val userSec = watchDurations[ch.id]
                     ?: watchDurations["name:$norm"]
                     ?: 0L
-                // User's own watch time dominates, then global fame & mirror count break ties
-                (userSec.coerceAtMost(1_000_000L) * 100L) + (fame * 10L) + mirrors
+                if (isPlaceholder && userSec == 0L) {
+                    -10_000L
+                } else {
+                    // User's own watch time dominates, then mirror diffusion & Wikidata fame break ties
+                    (userSec.coerceAtMost(1_000_000L) * 100L) + (mirrors * 15L) + fame.coerceAtMost(120)
+                }
             } else {
-                (fame * 25L) + mirrors
+                if (isPlaceholder) {
+                    -10_000L
+                } else {
+                    // Real playlist diffusion (mirrors) + Wikidata boost for widely carried national networks
+                    val cappedFame = fame.coerceAtMost(120).toLong()
+                    val wikidataBonus = if (mirrors >= 3L) cappedFame * 20L else cappedFame * 3L
+                    (mirrors * 40L) + wikidataBonus
+                }
             }
             scored.add(RankedChannelEntry(ch, score, ch.name.lowercase(Locale.ROOT)))
         }
@@ -262,7 +278,7 @@ class ChannelPopularityManager private constructor(private val app: Context) {
         val langHint = COUNTRY_LANGS[cc] ?: "en"
         val sparql = """
             SELECT ?itemLabel (MAX(?sl) AS ?sitelinks) WHERE {
-              VALUES ?t { wd:Q2001305 wd:Q1616075 }
+              VALUES ?t { wd:Q2001305 wd:Q1616075 wd:Q141683 }
               ?item wdt:P31 ?t .
               ?item wdt:P17 wd:$qid .
               ?item wikibase:sitelinks ?sl .

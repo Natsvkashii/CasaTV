@@ -106,6 +106,15 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round
   display: flex;
   flex-direction: column;
 }
+.app-content-col {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+}
 
 .topbar {
   position: sticky;
@@ -3247,15 +3256,10 @@ body.modal-scroll-lock {
 
 /* ---------------- Responsive & Viewport-Adaptive Layouts ---------------- */
 
-/* Tablet & Compact Desktop (<= 1180px): hide multi-pill topbar, use Left Drawer */
-@media (max-width: 1180px) {
+@media (max-width: 1024px) {
   .topbar {
     padding: max(10px, env(safe-area-inset-top, 10px)) 16px 10px;
     gap: 8px;
-  }
-  .subtab-pill,
-  .mix-pill-btn {
-    display: none;
   }
   .search-pill {
     flex: 1 1 0;
@@ -3266,19 +3270,134 @@ body.modal-scroll-lock {
   }
 }
 
+/* Unified TV-style Persistent Left Rail on Desktop (>= 1025px) */
+@media (min-width: 1025px) {
+  .app-shell {
+    flex-direction: row;
+    align-items: stretch;
+  }
+  .nav-drawer-backdrop,
+  .nav-drawer-close,
+  #drawer-country-btn {
+    display: none !important;
+  }
+  .nav-drawer {
+    position: sticky;
+    top: 0;
+    left: auto;
+    bottom: auto;
+    height: 100vh;
+    height: 100dvh;
+    width: 232px;
+    flex: none;
+    transform: none !important;
+    visibility: visible !important;
+    box-shadow: none;
+    border-right: 1px solid var(--border);
+    background: var(--surface-solid);
+    z-index: 40;
+    transition: width 0.2s cubic-bezier(0.22, 1, 0.36, 1), padding 0.2s;
+  }
+  .search-pill {
+    flex: 1 1 280px;
+    max-width: 560px;
+  }
+  .topbar {
+    padding: 12px 24px;
+  }
+  .topbar .circle-icon-btn,
+  .topbar .country-pill,
+  .topbar .status-pill {
+    height: 40px;
+  }
+  .topbar .circle-icon-btn {
+    width: 40px;
+  }
+
+  /* Collapsed Icon-Only Rail State (matches compact TV Deck sidebar) */
+  html.is-rail-collapsed .nav-drawer {
+    width: 72px;
+    padding: 14px 10px;
+    align-items: center;
+  }
+  html.is-rail-collapsed .nav-drawer-head {
+    justify-content: center;
+    padding: 2px 0 8px;
+    width: 100%;
+  }
+  html.is-rail-collapsed .nav-drawer-brand strong {
+    font-size: 13px;
+    letter-spacing: -0.4px;
+  }
+  html.is-rail-collapsed .nav-drawer-ver,
+  html.is-rail-collapsed .nav-drawer-profile-meta,
+  html.is-rail-collapsed .nav-drawer-item span,
+  html.is-rail-collapsed #drawer-status-text {
+    display: none;
+  }
+  html.is-rail-collapsed .nav-drawer-profile {
+    width: 46px;
+    height: 46px;
+    padding: 4px;
+    justify-content: center;
+    border-radius: 14px;
+  }
+  html.is-rail-collapsed .nav-drawer-list {
+    width: 100%;
+    align-items: center;
+  }
+  html.is-rail-collapsed .nav-drawer-item {
+    width: 46px;
+    height: 42px;
+    padding: 0;
+    justify-content: center;
+    border-radius: 12px;
+  }
+  html.is-rail-collapsed .nav-drawer-divider {
+    width: 32px;
+    margin: 6px auto;
+  }
+  html.is-rail-collapsed .nav-drawer-footer {
+    width: 100%;
+    align-items: center;
+  }
+  html.is-rail-collapsed .nav-drawer-status {
+    justify-content: center;
+    padding: 6px 0;
+  }
+}
+
+/* Responsive Card Grid Density (balanced across UHD, Laptop, Tablet & Phone) */
+@media (min-width: 1500px) {
+  .channels-grid {
+    grid-template-columns: repeat(auto-fill, minmax(174px, 1fr));
+    gap: 14px;
+  }
+}
+@media (min-width: 1100px) and (max-width: 1499px) {
+  .channels-grid {
+    grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+    gap: 12px;
+  }
+}
+@media (min-width: 641px) and (max-width: 1099px) {
+  .channels-grid {
+    grid-template-columns: repeat(auto-fill, minmax(144px, 1fr));
+    gap: 11px;
+  }
+}
+
 /* Tablet profile adjustments */
 html[data-device="tablet"] .topbar {
   padding: max(10px, env(safe-area-inset-top, 10px)) 16px 10px;
   gap: 8px;
 }
-html[data-device="tablet"] .subtab-pill,
-html[data-device="tablet"] .mix-pill-btn,
 html[data-device="tablet"] .search-pill,
 html[data-device="tablet"] .country-pill,
 html[data-device="tablet"] .status-pill { height: 40px; }
 html[data-device="tablet"] .circle-icon-btn { width: 40px; height: 40px; }
 html[data-device="tablet"] .channels-grid {
-  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
 }
 
 /* Narrow Tablet & Mobile Settings Layout (<= 960px) */
@@ -3499,6 +3618,17 @@ html.is-ios .player-stage video#preview-video {
 html.is-ios .player-bottom-strip {
   bottom: calc(64px + env(safe-area-inset-bottom, 0px));
   pointer-events: auto;
+}
+
+/* Native browser <video controls> compatibility across Firefox, Chromium & Safari */
+.player-stage.is-native-controls .player-bottom-strip {
+  display: none !important;
+}
+.player-stage.is-native-controls .player-subtitles-overlay {
+  bottom: 72px;
+}
+.player-stage.is-native-controls video#preview-video {
+  max-height: 100dvh;
 }
 
 /* Admin Lock Gate */

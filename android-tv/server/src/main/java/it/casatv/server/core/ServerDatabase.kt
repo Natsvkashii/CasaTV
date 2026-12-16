@@ -2791,6 +2791,7 @@ class ServerDatabase private constructor(context: Context) :
         favoriteOnlyProfileId: String? = null,
         contentType: String? = null,
         sortByName: Boolean = false,
+        sortByPopularity: Boolean = false,
         dedupVod: Boolean = false,
         dedupLive: Boolean = false,
         limit: Int = 100,
@@ -2810,6 +2811,7 @@ class ServerDatabase private constructor(context: Context) :
                     favoriteOnlyProfileId = favoriteOnlyProfileId,
                     contentType = contentType,
                     sortByName = sortByName,
+                    sortByPopularity = sortByPopularity,
                     dedupVod = dedupVod,
                     limit = limit,
                     offset = offset,
@@ -2897,6 +2899,7 @@ class ServerDatabase private constructor(context: Context) :
         val orderSql = when {
             !canStreamOrderFromIndex -> ""
             sortByName -> "ORDER BY c.name COLLATE NOCASE ASC, c.number ASC"
+            sortByPopularity && useLiveCanonJoin -> "ORDER BY lcm.source_count DESC, c.number ASC"
             else -> "ORDER BY c.number ASC"
         }
         val allArgs = joinArgs + args

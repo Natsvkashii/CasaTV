@@ -6,124 +6,17 @@
     <meta name="theme-color" content="#0C1217" id="meta-theme-color" />
     <title>CasaTV</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="/styles.css?v=26.12.039" />
+    <link rel="stylesheet" href="/styles.css?v=26.12.040" />
   </head>
   <body>
     <div class="app-shell">
-      <!-- Unified Top Navigation Bar (adapts cleanly for PC, Tablet, and Smartphone) -->
-      <header class="topbar" id="topbar">
-        <!-- Left Slide-Out Navigation Drawer Toggle -->
-        <button type="button" class="circle-icon-btn topbar-menu-btn" id="topbar-menu-btn" aria-label="Menu" aria-expanded="false" aria-controls="nav-drawer" title="Menu">
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <line x1="4" y1="6" x2="20" y2="6"></line>
-            <line x1="4" y1="12" x2="20" y2="12"></line>
-            <line x1="4" y1="18" x2="20" y2="18"></line>
-          </svg>
-        </button>
-
-        <!-- Segmented Pill: Canali | Guida TV | Film & Serie | Preferiti -->
-        <div class="subtab-pill" role="tablist" aria-label="Sezioni">
-          <button type="button" class="subtab-btn is-active" data-nav="channels" role="tab" aria-selected="true" id="nav-tab-channels">
-            Canali
-          </button>
-          <button type="button" class="subtab-btn" data-nav="guide" role="tab" aria-selected="false" id="nav-tab-guide">
-            Guida TV
-          </button>
-          <button type="button" class="subtab-btn" data-nav="vod" role="tab" aria-selected="false" id="nav-tab-vod">
-            Film &amp; Serie
-          </button>
-          <button type="button" class="subtab-btn" data-nav="favorites" role="tab" aria-selected="false" id="nav-tab-favorites">
-            Preferiti
-          </button>
-        </div>
-
-        <!-- Standalone Mix Pill to the right of Preferiti -->
-        <button type="button" class="mix-pill-btn" id="btn-open-mix" title="Mix Mappamondo">
-          <span class="mix-dot" aria-hidden="true"></span>
-          <span>Mix</span>
-        </button>
-
-        <!-- Universal Global Channel Search Bar -->
-        <div class="search-pill" id="search-pill">
-          <svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true">
-            <circle cx="11" cy="11" r="7"></circle>
-            <path d="m20 20-3.5-3.5"></path>
-          </svg>
-          <input type="search" id="global-search-input" class="search-input" placeholder="Cerca canali…" autocomplete="off" />
-          <div class="search-spinner" id="search-spinner" hidden></div>
-          <button type="button" class="search-clear-btn" id="global-search-clear" aria-label="Cancella ricerca" hidden>
-            <svg class="btn-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
-          </button>
-        </div>
-
-        <!-- Country Selector Pill -->
-        <button type="button" class="country-pill" id="topbar-country-btn" title="Cambia Paese TV">
-          <span id="topbar-country-flag"></span>
-          <span id="topbar-country-name">Italia</span>
-          <span class="caret" aria-hidden="true">
-            <svg class="btn-svg sm" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
-          </span>
-        </button>
-
-        <!-- Live Server Status / Channel Count Pill -->
-        <div class="status-pill" id="topbar-status-pill" title="Stato server e canali">
-          <span class="status-dot" id="topbar-status-dot"></span>
-          <span id="topbar-status-text">Carico…</span>
-        </div>
-
-        <!-- Optional GitHub Update Badge -->
-        <button type="button" class="update-pill" id="topbar-update-badge" hidden title="Aggiornamento disponibile su GitHub">
-          <svg class="btn-svg sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
-          <span id="topbar-update-text">v0.0.0</span>
-        </button>
-
-        <!-- Profile Circular Button -->
-        <button type="button" class="circle-icon-btn profile-btn" id="topbar-profile-btn" title="Profilo utente">
-          <span id="topbar-profile-avatar"></span>
-        </button>
-
-        <!-- Recordings Circular Button -->
-        <button type="button" class="circle-icon-btn" id="topbar-recordings-btn" title="Registrazioni (7 giorni)" aria-label="Registrazioni">
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <circle cx="12" cy="12" r="9"></circle>
-            <circle cx="12" cy="12" r="3" fill="currentColor" stroke="none"></circle>
-          </svg>
-        </button>
-
-        <!-- Watch History Circular Button (between Recordings and Settings) -->
-        <button type="button" class="circle-icon-btn" id="topbar-history-btn" data-nav="history" title="Cronologia" aria-label="Cronologia">
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <circle cx="12" cy="12" r="9"></circle>
-            <polyline points="12 7 12 12 15.5 14"></polyline>
-          </svg>
-        </button>
-
-        <!-- Settings Gear Circular Button -->
-        <button type="button" class="circle-icon-btn" id="topbar-settings-btn" data-nav="settings" title="Impostazioni" aria-label="Impostazioni">
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <circle cx="12" cy="12" r="3"></circle>
-            <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H10a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V10a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"></path>
-          </svg>
-        </button>
-      </header>
-
-      <!-- Main Screen Viewport -->
-      <main class="main-stage" id="app" tabindex="-1">
-        <div class="loading-box casatv-loader-wrap">
-          <canvas class="casatv-loader-canvas" data-casatv-loader="zapping" width="216" height="216"></canvas>
-          <div class="casatv-loader-label">
-            <span>CARICAMENTO</span><span class="casatv-dots" data-casatv-dots><span class="casatv-dot">.</span><span class="casatv-dot">.</span><span class="casatv-dot">.</span></span>
-          </div>
-        </div>
-      </main>
-
-      <!-- Left Slide-Out Navigation Drawer Backdrop & Panel -->
+      <!-- Left Rail / Slide-Out Navigation Drawer -->
       <div class="nav-drawer-backdrop" id="nav-drawer-backdrop" hidden></div>
       <aside class="nav-drawer" id="nav-drawer" aria-label="Menu di navigazione" aria-hidden="true">
         <div class="nav-drawer-head">
           <div class="nav-drawer-brand">
             <strong>CasaTV</strong>
-            <span class="nav-drawer-ver" id="drawer-version-tag">26.12.039</span>
+            <span class="nav-drawer-ver" id="drawer-version-tag">26.12.040</span>
           </div>
           <button type="button" class="circle-icon-btn nav-drawer-close" id="nav-drawer-close" aria-label="Chiudi menu">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
@@ -147,9 +40,13 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
             <span id="drawer-nav-guide-label">Guida TV</span>
           </button>
-          <button type="button" class="nav-drawer-item" data-nav="vod">
+          <button type="button" class="nav-drawer-item" data-nav="movies">
             <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2.5"></rect><path d="M7 4v16M17 4v16M2 9h5M2 15h5M17 9h5M17 15h5"></path></svg>
-            <span id="drawer-nav-vod-label">Film &amp; Serie</span>
+            <span id="drawer-nav-movies-label">Film</span>
+          </button>
+          <button type="button" class="nav-drawer-item" data-nav="series">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="14" rx="2.5"></rect><path d="M8 21h8M12 18v3M10 9l5 3-5 3z"></path></svg>
+            <span id="drawer-nav-series-label">Serie TV</span>
           </button>
           <button type="button" class="nav-drawer-item" data-nav="favorites">
             <svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>
@@ -188,6 +85,69 @@
           </div>
         </div>
       </aside>
+
+      <div class="app-content-col">
+        <!-- Unified Clean Topbar (zero redundancy with Left Rail) -->
+        <header class="topbar" id="topbar">
+          <!-- Left Rail Collapse (Desktop) / Drawer Toggle (Tablet/Mobile) -->
+          <button type="button" class="circle-icon-btn topbar-menu-btn" id="topbar-menu-btn" aria-label="Menu" aria-expanded="false" aria-controls="nav-drawer" title="Menu">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <line x1="4" y1="6" x2="20" y2="6"></line>
+              <line x1="4" y1="12" x2="20" y2="12"></line>
+              <line x1="4" y1="18" x2="20" y2="18"></line>
+            </svg>
+          </button>
+
+          <!-- Universal Global Channel Search Bar -->
+          <div class="search-pill" id="search-pill">
+            <svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="11" cy="11" r="7"></circle>
+              <path d="m20 20-3.5-3.5"></path>
+            </svg>
+            <input type="search" id="global-search-input" class="search-input" placeholder="Cerca canali…" autocomplete="off" />
+            <div class="search-spinner" id="search-spinner" hidden></div>
+            <button type="button" class="search-clear-btn" id="global-search-clear" aria-label="Cancella ricerca" hidden>
+              <svg class="btn-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
+
+          <!-- Country Selector Pill -->
+          <button type="button" class="country-pill" id="topbar-country-btn" title="Cambia Paese TV">
+            <span id="topbar-country-flag"></span>
+            <span id="topbar-country-name">Italia</span>
+            <span class="caret" aria-hidden="true">
+              <svg class="btn-svg sm" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+            </span>
+          </button>
+
+          <!-- Live Server Status / Channel Count Pill -->
+          <div class="status-pill" id="topbar-status-pill" title="Stato server e canali">
+            <span class="status-dot" id="topbar-status-dot"></span>
+            <span id="topbar-status-text">Carico…</span>
+          </div>
+
+          <!-- Optional GitHub Update Badge -->
+          <button type="button" class="update-pill" id="topbar-update-badge" hidden title="Aggiornamento disponibile su GitHub">
+            <svg class="btn-svg sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+            <span id="topbar-update-text">v0.0.0</span>
+          </button>
+
+          <!-- Profile Circular Button -->
+          <button type="button" class="circle-icon-btn profile-btn" id="topbar-profile-btn" title="Profilo utente">
+            <span id="topbar-profile-avatar"></span>
+          </button>
+        </header>
+
+        <!-- Main Screen Viewport -->
+        <main class="main-stage" id="app" tabindex="-1">
+          <div class="loading-box casatv-loader-wrap">
+            <canvas class="casatv-loader-canvas" data-casatv-loader="zapping" width="216" height="216"></canvas>
+            <div class="casatv-loader-label">
+              <span>CARICAMENTO</span><span class="casatv-dots" data-casatv-dots><span class="casatv-dot">.</span><span class="casatv-dot">.</span><span class="casatv-dot">.</span></span>
+            </div>
+          </div>
+        </main>
+      </div>
     </div>
 
     <!-- Toast Notifications -->
@@ -283,6 +243,9 @@
             <button type="button" class="player-glass-pill" id="player-mix-regions-btn" hidden>Regioni Mix</button>
           </div>
           <div class="player-top-right">
+            <button type="button" class="player-glass-pill" id="player-engine-mode-btn" title="Cambia modalità player Web (CasaTV / Browser nativo)">
+              <span id="player-engine-mode-label">Player: Auto</span>
+            </button>
             <div class="strip-clocks liquid-glass-tile" id="strip-clocks">
               <div class="strip-clock-block is-country" id="strip-country-clock-block" hidden>
                 <span class="strip-clock-label" id="strip-country-clock-label"></span>
@@ -771,6 +734,6 @@
     </div>
 
     <script src="/vendor/hls.min.js"></script>
-    <script type="module" src="/app.js?v=26.12.039"></script>
+    <script type="module" src="/app.js?v=26.12.040"></script>
   </body>
 </html>
