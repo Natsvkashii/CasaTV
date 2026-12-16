@@ -4,7 +4,7 @@ import { WORLD_MAP_GRATICULE, WORLD_MAP_REGIONS } from './world-map-data.js?v=26
 import { startWebLoadersDriver, createZappingLoaderHtml, runWebStartupSplash } from './tv-animations.js?v=26.12.009';
 
 const GITHUB_REPO = 'Natsvkashii/CasaTV';
-const WEB_APP_VERSION = '26.12.036';
+const WEB_APP_VERSION = '26.12.037';
 const LOW_RAM_WEB =
   typeof navigator !== 'undefined' &&
   Number(navigator.deviceMemory || 0) > 0 &&
@@ -1314,7 +1314,39 @@ function parseM3uText(text) {
   return result;
 }
 
-/* ---------------- Topbar & Bottom Nav Sync ---------------- */
+/* ---------------- Left Slide-Out Navigation Drawer ---------------- */
+function openNavDrawer() {
+  const drawer = $('#nav-drawer');
+  const backdrop = $('#nav-drawer-backdrop');
+  const btn = $('#topbar-menu-btn');
+  if (!drawer) return;
+  drawer.classList.add('is-open');
+  drawer.setAttribute('aria-hidden', 'false');
+  if (backdrop) backdrop.hidden = false;
+  if (btn) btn.setAttribute('aria-expanded', 'true');
+  syncModalScrollLock();
+}
+
+function closeNavDrawer() {
+  const drawer = $('#nav-drawer');
+  const backdrop = $('#nav-drawer-backdrop');
+  const btn = $('#topbar-menu-btn');
+  if (drawer) {
+    drawer.classList.remove('is-open');
+    drawer.setAttribute('aria-hidden', 'true');
+  }
+  if (backdrop) backdrop.hidden = true;
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+  syncModalScrollLock();
+}
+
+function toggleNavDrawer() {
+  const drawer = $('#nav-drawer');
+  if (drawer?.classList.contains('is-open')) closeNavDrawer();
+  else openNavDrawer();
+}
+
+/* ---------------- Topbar & Left Drawer Sync ---------------- */
 function updateShellChrome() {
   // Localization
   $('#nav-tab-channels').textContent = t('Canali', 'Channels', 'Canales');
@@ -1325,15 +1357,25 @@ function updateShellChrome() {
   const discNavTab = $('#nav-tab-discovery');
   if (discNavTab) discNavTab.textContent = t('Scoperte', 'Discovery', 'Descubrimientos');
   $('#nav-tab-favorites').textContent = t('Preferiti', 'Favorites', 'Favoritos');
-  $('#bottom-nav-channels-label').textContent = t('Canali', 'Channels', 'Canales');
-  const guideBotLbl = $('#bottom-nav-guide-label');
-  if (guideBotLbl) guideBotLbl.textContent = t('Guida', 'Guide', 'Guía');
-  const vodBotLbl = $('#bottom-nav-vod-label');
-  if (vodBotLbl) vodBotLbl.textContent = t('Film', 'Movies', 'Cine');
-  const discBotLbl = $('#bottom-nav-discovery-label');
-  if (discBotLbl) discBotLbl.textContent = t('Scoperte', 'Discover', 'Explorar');
-  $('#bottom-nav-favorites-label').textContent = t('Preferiti', 'Favorites', 'Favoritos');
-  $('#bottom-nav-settings-label').textContent = t('Impostazioni', 'Settings', 'Ajustes');
+
+  const dChan = $('#drawer-nav-channels-label');
+  if (dChan) dChan.textContent = t('Canali', 'Channels', 'Canales');
+  const dGuide = $('#drawer-nav-guide-label');
+  if (dGuide) dGuide.textContent = t('Guida TV', 'TV Guide', 'Guía TV');
+  const dVod = $('#drawer-nav-vod-label');
+  if (dVod) dVod.textContent = t('Film & Serie', 'Movies & Series', 'Cine y Series');
+  const dDisc = $('#drawer-nav-discovery-label');
+  if (dDisc) dDisc.textContent = t('Scoperte', 'Discovery', 'Descubrimientos');
+  const dFav = $('#drawer-nav-favorites-label');
+  if (dFav) dFav.textContent = t('Preferiti', 'Favorites', 'Favoritos');
+  const dMix = $('#drawer-nav-mix-label');
+  if (dMix) dMix.textContent = t('Mix Mappamondo', 'World Mix', 'Mix Mundial');
+  const dRec = $('#drawer-nav-recordings-label');
+  if (dRec) dRec.textContent = t('Registrazioni', 'Recordings', 'Grabaciones');
+  const dHist = $('#drawer-nav-history-label');
+  if (dHist) dHist.textContent = t('Cronologia', 'History', 'Historial');
+  const dSet = $('#drawer-nav-settings-label');
+  if (dSet) dSet.textContent = t('Impostazioni', 'Settings', 'Ajustes');
 
   const searchInput = $('#global-search-input');
   if (searchInput) {
@@ -1349,7 +1391,7 @@ function updateShellChrome() {
     btn.classList.toggle('is-active', isAct);
     btn.setAttribute('aria-selected', String(isAct));
   });
-  $$('.bottom-nav-item[data-nav]').forEach((btn) => {
+  $$('.nav-drawer-item[data-nav]').forEach((btn) => {
     btn.classList.toggle('is-active', btn.dataset.nav === activeNav);
   });
   $('#topbar-history-btn')?.classList.toggle('is-active', state.page === 'history');
@@ -1357,42 +1399,67 @@ function updateShellChrome() {
 
   // Country button (only shown on Live Channels tab, NOT on global Film & Serie)
   const countryBtn = $('#topbar-country-btn');
+  const countries = state.config?.facets?.countries || [];
+  const matched = countries.find((c) => c.code === state.tvCountry);
+  const flagMarkup = flagHtml(matched?.code || state.tvCountry);
+  const countryLabel = matched?.name || state.tvCountry;
   if (countryBtn) {
     countryBtn.hidden = Boolean(state.searchQuery) || state.page !== 'channels';
-    const countries = state.config?.facets?.countries || [];
-    const matched = countries.find((c) => c.code === state.tvCountry);
-    $('#topbar-country-flag').innerHTML = flagHtml(matched?.code || state.tvCountry);
-    $('#topbar-country-name').textContent = matched?.name || state.tvCountry;
+    $('#topbar-country-flag').innerHTML = flagMarkup;
+    $('#topbar-country-name').textContent = countryLabel;
+  }
+  const dCountryBtn = $('#drawer-country-btn');
+  if (dCountryBtn) {
+    dCountryBtn.hidden = Boolean(state.searchQuery) || state.page !== 'channels';
+    const dFlag = $('#drawer-country-flag');
+    const dCName = $('#drawer-country-name');
+    if (dFlag) dFlag.innerHTML = flagMarkup;
+    if (dCName) dCName.textContent = countryLabel;
   }
 
-  // Profile button
+  // Profile button & Drawer profile block
   const p = state.activeProfile;
   $('#topbar-profile-avatar').innerHTML = renderProfileAvatar(p?.avatar, p?.name || 'Guest', 34);
+  const dProfAv = $('#drawer-profile-avatar');
+  if (dProfAv) dProfAv.innerHTML = renderProfileAvatar(p?.avatar, p?.name || 'Guest', 38);
+  const dProfName = $('#drawer-profile-name');
+  if (dProfName) dProfName.textContent = p?.name || t('Ospite', 'Guest', 'Invitado');
+  const dProfSub = $('#drawer-profile-sub');
+  if (dProfSub) dProfSub.textContent = t('Cambia o gestisci profilo', 'Switch or manage profile');
 
-  // Status pill
+  // Status pill & Drawer status
   const dot = $('#topbar-status-dot');
   const text = $('#topbar-status-text');
+  const dDot = $('#drawer-status-dot');
+  const dText = $('#drawer-status-text');
+  let statusStr = '';
+  if (state.serverDisconnected) {
+    statusStr = t('Offline', 'Offline', 'Offline');
+  } else if (state.searchQuery) {
+    statusStr = state.searchLoading
+      ? t('Cerco…', 'Searching…', 'Buscando…')
+      : `${state.searchResults.length} ${t('risultati', 'results', 'resultados')}`;
+  } else if (state.page === 'favorites') {
+    statusStr = `${state.favorites.length} ${t('Preferiti', 'Favorites', 'Favoritos')}`;
+  } else if (state.page === 'guide') {
+    statusStr = t('Guida TV', 'TV Guide', 'Guía TV');
+  } else if (state.page === 'discovery') {
+    statusStr = `${state.discoveryItems.length} ${t('Scoperte', 'Found', 'Hallazgos')}`;
+  } else if (state.page === 'vod') {
+    statusStr = `${fmtNum(state.vodTotal)} ${t('titoli', 'titles', 'títulos')}`;
+  } else {
+    const count = state.localOverrideChannels ? state.localOverrideChannels.length : state.channelsTotal;
+    statusStr = `${fmtNum(count)} ${count === 1 ? t('canale', 'channel', 'canal') : t('canali', 'channels', 'canales')}`;
+  }
   if (dot && text) {
     dot.classList.toggle('on', !state.serverDisconnected);
     dot.classList.toggle('warn', state.serverDisconnected);
-    if (state.serverDisconnected) {
-      text.textContent = t('Offline', 'Offline', 'Offline');
-    } else if (state.searchQuery) {
-      text.textContent = state.searchLoading
-        ? t('Cerco…', 'Searching…', 'Buscando…')
-        : `${state.searchResults.length} ${t('risultati', 'results', 'resultados')}`;
-    } else if (state.page === 'favorites') {
-      text.textContent = `${state.favorites.length} ${t('Preferiti', 'Favorites', 'Favoritos')}`;
-    } else if (state.page === 'guide') {
-      text.textContent = t('Guida TV', 'TV Guide', 'Guía TV');
-    } else if (state.page === 'discovery') {
-      text.textContent = `${state.discoveryItems.length} ${t('Scoperte', 'Found', 'Hallazgos')}`;
-    } else if (state.page === 'vod') {
-      text.textContent = `${fmtNum(state.vodTotal)} ${t('titoli', 'titles', 'títulos')}`;
-    } else {
-      const count = state.localOverrideChannels ? state.localOverrideChannels.length : state.channelsTotal;
-      text.textContent = `${fmtNum(count)} ${count === 1 ? t('canale', 'channel', 'canal') : t('canali', 'channels', 'canales')}`;
-    }
+    text.textContent = statusStr;
+  }
+  if (dDot && dText) {
+    dDot.classList.toggle('on', !state.serverDisconnected);
+    dDot.classList.toggle('warn', state.serverDisconnected);
+    dText.textContent = statusStr;
   }
 
   // Update badge
@@ -2867,6 +2934,7 @@ function renderVodScreen(root) {
 
 /* ---------------- Navigation ---------------- */
 function navigate(page) {
+  closeNavDrawer();
   if (page !== 'settings' && state.importPollTimer) {
     clearInterval(state.importPollTimer);
     state.importPollTimer = null;
@@ -9139,7 +9207,11 @@ function openFavTypeMenu(anchorEl) {
 
 /* ---------------- Global Event Bindings ---------------- */
 function bindGlobalEvents() {
-  $$('.subtab-btn[data-nav], .bottom-nav-item[data-nav], #topbar-history-btn, #topbar-settings-btn').forEach((btn) => {
+  $('#topbar-menu-btn')?.addEventListener('click', toggleNavDrawer);
+  $('#nav-drawer-close')?.addEventListener('click', closeNavDrawer);
+  $('#nav-drawer-backdrop')?.addEventListener('click', closeNavDrawer);
+
+  $$('.subtab-btn[data-nav], .nav-drawer-item[data-nav], #topbar-history-btn, #topbar-settings-btn').forEach((btn) => {
     btn.addEventListener('click', (e) => {
       if (btn.dataset.nav === 'favorites') {
         e.stopPropagation();
@@ -9157,6 +9229,7 @@ function bindGlobalEvents() {
       localStorage.setItem('casatv_fav_filter', state.favoritesFilter);
       const menu = $('#fav-type-menu');
       if (menu) menu.hidden = true;
+      closeNavDrawer();
       navigate('favorites');
     });
   });
@@ -9169,10 +9242,49 @@ function bindGlobalEvents() {
   );
 
   $('#btn-open-mix')?.addEventListener('click', () => openMixRegionPicker({ resetSession: true }));
-  $('#bottom-nav-mix')?.addEventListener('click', () => openMixRegionPicker({ resetSession: true }));
+  $('#drawer-nav-mix')?.addEventListener('click', () => {
+    closeNavDrawer();
+    openMixRegionPicker({ resetSession: true });
+  });
   $('#topbar-country-btn')?.addEventListener('click', openCountryModal);
+  $('#drawer-country-btn')?.addEventListener('click', () => {
+    closeNavDrawer();
+    openCountryModal();
+  });
   $('#topbar-profile-btn')?.addEventListener('click', () => openProfileGate(true));
+  $('#drawer-profile-btn')?.addEventListener('click', () => {
+    closeNavDrawer();
+    openProfileGate(true);
+  });
   $('#topbar-recordings-btn')?.addEventListener('click', openRecordingsModal);
+  $('#drawer-nav-recordings')?.addEventListener('click', () => {
+    closeNavDrawer();
+    openRecordingsModal();
+  });
+
+  // Left-edge swipe to open drawer & swipe-left on drawer to close
+  let _drawerSwipeStart = null;
+  document.addEventListener('touchstart', (e) => {
+    if (state.playerOpen || e.touches.length !== 1) return;
+    const t0 = e.touches[0];
+    const isOpen = $('#nav-drawer')?.classList.contains('is-open');
+    if (isOpen || t0.clientX <= 28) {
+      _drawerSwipeStart = { x: t0.clientX, y: t0.clientY, isOpen };
+    } else {
+      _drawerSwipeStart = null;
+    }
+  }, { passive: true });
+  document.addEventListener('touchend', (e) => {
+    if (!_drawerSwipeStart || e.changedTouches.length !== 1) return;
+    const t1 = e.changedTouches[0];
+    const dx = t1.clientX - _drawerSwipeStart.x;
+    const dy = Math.abs(t1.clientY - _drawerSwipeStart.y);
+    const wasOpen = _drawerSwipeStart.isOpen;
+    _drawerSwipeStart = null;
+    if (dy > 60) return;
+    if (!wasOpen && dx > 56) openNavDrawer();
+    else if (wasOpen && dx < -56) closeNavDrawer();
+  }, { passive: true });
   $$('[data-close-recordings-modal]').forEach((el) =>
     el.addEventListener('click', () => {
       $('#recordings-modal').hidden = true;
@@ -9722,6 +9834,7 @@ function bindGlobalEvents() {
       else if (!$('#country-modal').hidden) $('#country-modal').hidden = true;
       else if (!$('#server-modal').hidden) $('#server-modal').hidden = true;
       else if (!$('#profile-modal').hidden && state.activeProfile) closeProfileGate();
+      else if ($('#nav-drawer')?.classList.contains('is-open')) closeNavDrawer();
       const favMenu = $('#fav-type-menu');
       if (favMenu && !favMenu.hidden) favMenu.hidden = true;
     }
@@ -9765,13 +9878,15 @@ function bindGlobalEvents() {
 
   window.addEventListener('hashchange', () => {
     const h = window.location.hash.replace(/^#\/?/, '');
-    const target = h === 'favorites' || h === 'settings' || h === 'vod' || h === 'history' ? h : 'channels';
+    const valid = ['channels', 'guide', 'vod', 'discovery', 'favorites', 'history', 'settings'];
+    const target = valid.includes(h) ? h : 'channels';
     if (target !== state.page) navigate(target);
   });
 }
 
 function syncModalScrollLock() {
-  const hasOpenOverlay = $$('.modal, .player-overlay, .vod-detail-page').some((el) => !el.hidden);
+  const drawerOpen = Boolean($('#nav-drawer')?.classList.contains('is-open'));
+  const hasOpenOverlay = drawerOpen || $$('.modal, .player-overlay, .vod-detail-page').some((el) => !el.hidden);
   document.documentElement.classList.toggle('modal-scroll-lock', hasOpenOverlay);
   document.body.classList.toggle('modal-scroll-lock', hasOpenOverlay);
 }
