@@ -134,81 +134,7 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round
   background: var(--bg);
 }
 
-/* 1. Segmented Canali | Preferiti Pill */
-.subtab-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 40px;
-  padding: 3px;
-  border-radius: 999px;
-  background: var(--pill-bg);
-  border: 1px solid var(--border);
-  flex: none;
-}
-.subtab-btn {
-  height: 100%;
-  padding: 0 15px;
-  border-radius: 999px;
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--muted);
-  transition: background .16s, color .16s, border-color .16s, transform .1s;
-}
-.subtab-btn:hover { color: var(--text); background: var(--ghost-bg); }
-.subtab-btn.is-active {
-  background: var(--accent);
-  color: var(--on-accent);
-  font-weight: 700;
-}
-[data-theme="light"] .subtab-btn.is-active {
-  background: var(--accent);
-  color: var(--on-accent);
-}
-
-/* 2. Standalone Mix Pill Button (separate, to the right of Preferiti) */
-.mix-pill-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  height: 40px;
-  padding: 0 15px;
-  border-radius: 999px;
-  background: var(--pill-bg);
-  border: 1px solid var(--border);
-  color: var(--text);
-  font-size: 12.5px;
-  font-weight: 700;
-  flex: none;
-  transition: background .16s, border-color .16s, transform .12s, color .16s;
-}
-[data-theme="light"] .mix-pill-btn {
-  background: var(--pill-bg);
-  border-color: var(--border);
-  color: var(--text);
-}
-.mix-pill-btn .mix-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--accent);
-}
-.mix-pill-btn:hover,
-.mix-pill-btn:focus-visible {
-  background: var(--focus-bg);
-  border-color: var(--focus-bg);
-  color: var(--focus-text);
-}
-.mix-pill-btn:hover .mix-dot,
-.mix-pill-btn:focus-visible .mix-dot {
-  background: var(--blue);
-}
-[data-theme="light"] .mix-pill-btn:hover .mix-dot,
-[data-theme="light"] .mix-pill-btn:focus-visible .mix-dot {
-  background: #FFFFFF;
-}
-
-/* 3. Universal Search Bar */
+/* 1. Universal Search Bar */
 .search-pill {
   flex: 1;
   min-width: 150px;
@@ -3458,12 +3384,7 @@ html[data-device="tablet"] .channels-grid {
     padding: max(10px, env(safe-area-inset-top, 10px)) 12px 10px;
     gap: 8px;
   }
-  .subtab-pill,
-  .mix-pill-btn,
-  .status-pill,
-  #topbar-recordings-btn,
-  #topbar-history-btn,
-  #topbar-settings-btn {
+  .status-pill {
     display: none;
   }
   .search-pill {
@@ -3548,12 +3469,7 @@ html[data-device="smartphone"] .topbar {
   padding: max(10px, env(safe-area-inset-top, 10px)) 12px 10px;
   gap: 8px;
 }
-html[data-device="smartphone"] .subtab-pill,
-html[data-device="smartphone"] .mix-pill-btn,
-html[data-device="smartphone"] .status-pill,
-html[data-device="smartphone"] #topbar-recordings-btn,
-html[data-device="smartphone"] #topbar-history-btn,
-html[data-device="smartphone"] #topbar-settings-btn {
+html[data-device="smartphone"] .status-pill {
   display: none;
 }
 html[data-device="smartphone"] .search-pill { flex: 1 1 0; min-width: 0; height: 40px; }
@@ -5113,7 +5029,7 @@ html.is-ios .player-bottom-strip {
 .activity-WARN { color:#ffd38b; }
 .activity-ERROR { color:#ff9592; }
 
-/* Deck UI Channels Bar, EPG Guide & Scoperte Discovery */
+/* Deck UI Channels Bar & EPG Guide */
 .deck-channels-bar {
   display: flex;
   flex-wrap: wrap;

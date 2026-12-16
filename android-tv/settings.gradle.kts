@@ -15,6 +15,11 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "CasaTV"
+include(":core:model")
+include(":core:mix")
+include(":core:network")
+include(":core:updater")
+include(":core:discovery")
 include(":app")
 include(":server")
 include(":mobile")

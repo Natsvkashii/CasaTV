@@ -13,6 +13,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -65,7 +66,7 @@ class LogoCache private constructor(context: Context) {
     private var cachedStatsBytes = 0L
     @Volatile
     private var cachedStatsAtMs = 0L
-    private val backgroundScope = CoroutineScope(Dispatchers.IO)
+    private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private val prefetchDispatcher = Dispatchers.IO.limitedParallelism(3)
@@ -260,6 +261,7 @@ class LogoCache private constructor(context: Context) {
         if (!pruneRunning.compareAndSet(false, true)) return
         try {
             lastPruneAtMs = now
+            pruneNegativeCache(now)
             val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".bin") } ?: return
             var totalBytes = 0L
             for (f in files) totalBytes += f.length()
@@ -279,6 +281,21 @@ class LogoCache private constructor(context: Context) {
             }
         } finally {
             pruneRunning.set(false)
+        }
+    }
+
+    private fun pruneNegativeCache(now: Long) {
+        if (negativeCache.size <= MAX_NEGATIVE_CACHE_ENTRIES) return
+        val iter = negativeCache.entries.iterator()
+        while (iter.hasNext()) {
+            if (iter.next().value <= now) iter.remove()
+        }
+        if (negativeCache.size > MAX_NEGATIVE_CACHE_ENTRIES) {
+            val overflow = negativeCache.size - MAX_NEGATIVE_CACHE_ENTRIES
+            negativeCache.entries
+                .sortedBy { it.value }
+                .take(overflow)
+                .forEach { negativeCache.remove(it.key) }
         }
     }
 
@@ -404,6 +421,7 @@ class LogoCache private constructor(context: Context) {
         private const val NEGATIVE_TRANSIENT_MS = 2L * 60L * 1000L
         private const val PRUNE_COOLDOWN_MS = 5L * 60L * 1000L
         private const val STATS_TTL_MS = 30_000L
+        private const val MAX_NEGATIVE_CACHE_ENTRIES = 2048
         private const val USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 

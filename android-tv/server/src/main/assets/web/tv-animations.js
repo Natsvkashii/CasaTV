@@ -515,17 +515,25 @@ let loadersDriverRunning = false;
 export function startWebLoadersDriver() {
   if (loadersDriverRunning) return;
   loadersDriverRunning = true;
+  let idleTimer = null;
 
   const tick = () => {
+    idleTimer = null;
+    if (document.hidden) {
+      idleTimer = setTimeout(tick, 1000);
+      return;
+    }
     const nowMs = performance.now();
     const nowSec = nowMs / 1000;
     const isLight = document.documentElement.dataset.theme === 'light';
     const themeStroke = isLight ? '#0F172A' : '#FFFFFF';
+    let activeCount = 0;
 
     const canvases = document.querySelectorAll('canvas[data-casatv-loader]');
     for (let i = 0; i < canvases.length; i += 1) {
       const cv = canvases[i];
       if (!cv.isConnected || cv.offsetParent === null) continue;
+      activeCount += 1;
       const mode = cv.dataset.casatvLoader;
       const ctx = cv.getContext('2d');
       if (!ctx) continue;
@@ -621,14 +629,27 @@ export function startWebLoadersDriver() {
     for (let g = 0; g < dotGroups.length; g += 1) {
       const grp = dotGroups[g];
       if (!grp.isConnected || grp.offsetParent === null) continue;
+      activeCount += 1;
       const children = grp.children;
       for (let d = 0; d < children.length; d += 1) {
         children[d].style.opacity = step >= d + 1 ? '1' : '0';
       }
     }
 
-    requestAnimationFrame(tick);
+    if (activeCount > 0) {
+      requestAnimationFrame(tick);
+    } else {
+      idleTimer = setTimeout(tick, 450);
+    }
   };
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && idleTimer !== null) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+      requestAnimationFrame(tick);
+    }
+  });
 
   requestAnimationFrame(tick);
 }

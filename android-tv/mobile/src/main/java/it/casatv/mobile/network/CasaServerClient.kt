@@ -1,5 +1,7 @@
 package it.casatv.mobile.network
 
+import it.casatv.core.network.CasaHttpSupport
+import it.casatv.core.network.CasaJson
 import it.casatv.mobile.data.MobileChannel
 import it.casatv.mobile.data.MobileStreamSource
 import it.casatv.mobile.data.MobileVodCategoriesResponse
@@ -10,50 +12,41 @@ import it.casatv.mobile.data.ServerHealth
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
-import java.util.concurrent.TimeUnit
 
 class CasaServerClient {
-    private val json = Json {
-        ignoreUnknownKeys = true
-        isLenient = true
-        coerceInputValues = true
-    }
+    private val json = CasaJson
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .callTimeout(30, TimeUnit.SECONDS)
-        .build()
+    private val client = CasaHttpSupport.buildClient(
+        connectTimeoutMs = 4_000L,
+        readTimeoutMs = 15_000L,
+        writeTimeoutMs = 15_000L,
+        callTimeoutMs = 30_000L,
+        retryOnFailure = true,
+    )
 
-    private suspend inline fun <T> executeCall(req: Request, block: (Response) -> T): T {
-        val call = client.newCall(req)
-        val handle = kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion {
-            call.cancel()
-        }
-        return try {
-            call.execute().use(block)
-        } finally {
-            handle?.dispose()
-        }
-    }
+    private suspend inline fun <T> executeCall(req: Request, block: (Response) -> T): T =
+        CasaHttpSupport.executeCancellable(client, req, block)
 
     suspend fun checkHealth(baseUrl: String): ServerHealth? = withContext(Dispatchers.IO) {
-        runCatching {
-            val req = Request.Builder().url("${baseUrl.trimEnd('/')}/healthz").build()
-            executeCall(req) { resp ->
-                if (!resp.isSuccessful) return@runCatching null
-                val body = resp.body?.string() ?: return@runCatching null
-                json.decodeFromString<ServerHealth>(body)
-            }
-        }.getOrNull()
+        CasaHttpSupport.checkHealthz(client, baseUrl)?.let { dto ->
+            ServerHealth(
+                ok = dto.ok,
+                name = dto.name,
+                version = dto.version,
+                channels = dto.channels,
+                liveChannels = dto.liveChannels,
+                streams = dto.streams,
+                movies = dto.movies,
+                series = dto.series,
+                vodTotal = dto.vodTotal,
+            )
+        }
     }
 
     suspend fun fetchChannels(

@@ -1,7 +1,14 @@
-# Keep NanoHTTPD internals used through reflection-free entry points.
--keep class fi.iki.elonen.** { *; }
+-keepattributes *Annotation*, InnerClasses, Signature
 -dontwarn fi.iki.elonen.**
-# kotlinx.serialization
--keepattributes *Annotation*, InnerClasses
+-dontwarn javax.jmdns.**
+-dontwarn kotlinx.serialization.**
+-dontwarn okhttp3.**
+-dontwarn okio.**
 -dontnote kotlinx.serialization.**
+
+-keep class fi.iki.elonen.** { *; }
+-keep class javax.jmdns.** { *; }
+-keep class kotlinx.serialization.** { *; }
+-keep class it.casatv.core.model.** { *; }
+-keep class it.casatv.core.updater.** { *; }
 -keepclassmembers class it.casatv.server.** { *; }

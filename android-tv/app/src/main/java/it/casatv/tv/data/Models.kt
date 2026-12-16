@@ -292,15 +292,6 @@ data class EpgProgram(
 
 @androidx.compose.runtime.Immutable
 @Serializable
-data class ChannelEpg(
-    val channelId: String = "",
-    val now: EpgProgram? = null,
-    val next: EpgProgram? = null,
-    val upcoming: List<EpgProgram> = emptyList(),
-)
-
-@androidx.compose.runtime.Immutable
-@Serializable
 data class EpgGuideChannel(
     val id: String,
     val name: String = "",
@@ -428,13 +419,6 @@ sealed interface GlobalSearchResult {
         val channel: Channel,
     ) : GlobalSearchResult
 }
-
-data class BrowseFilter(
-    val country: String? = null,
-    val category: String? = null,
-    val language: String? = null,
-    val query: String = "",
-)
 
 @Serializable
 data class SyncPeer(

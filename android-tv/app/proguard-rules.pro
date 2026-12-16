@@ -1,6 +1,12 @@
-# CasaTV currently ships unminified. Keep these rules for a future release build.
--keepattributes *Annotation*
--keep class kotlinx.serialization.** { *; }
+-keepattributes *Annotation*, InnerClasses, Signature
+-dontwarn kotlinx.serialization.**
+-dontwarn okhttp3.**
+-dontwarn okio.**
 
+-keep class it.casatv.tv.data.** { *; }
+-keep class it.casatv.core.model.** { *; }
+-keep class it.casatv.core.updater.** { *; }
+-keep class kotlinx.serialization.** { *; }
+-keep class androidx.media3.** { *; }
 -keep class androidx.media3.decoder.ffmpeg.** { *; }
 -keep class androidx.media3.datasource.rtmp.** { *; }

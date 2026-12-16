@@ -13,8 +13,8 @@ android {
         applicationId = "it.casatv.tv"
         minSdk = 24
         targetSdk = 35
-        versionCode = 2612040
-        versionName = "26.12.040"
+        versionCode = 2612041
+        versionName = "26.12.041"
         buildConfigField("String", "GITHUB_REPO", "\"Natsvkashii/CasaTV\"")
         buildConfigField("Boolean", "IS_PREVIEW_DECK", "false")
         buildConfigField("Boolean", "USE_DECK_UI", "true")
@@ -35,7 +35,8 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             signingConfig = signingConfigs.getByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -74,6 +75,11 @@ android {
 }
 
 dependencies {
+    implementation(project(":core:model"))
+    implementation(project(":core:mix"))
+    implementation(project(":core:network"))
+    implementation(project(":core:updater"))
+    implementation(project(":core:discovery"))
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.activity:activity-compose:1.9.3")

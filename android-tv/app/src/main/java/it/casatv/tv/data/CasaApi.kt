@@ -1,23 +1,22 @@
 package it.casatv.tv.data
 
+import it.casatv.core.network.CasaHttpSupport
+import it.casatv.core.network.CasaJson
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 class ApiException(
     val status: Int,
@@ -25,29 +24,24 @@ class ApiException(
 ) : Exception(message)
 
 class CasaApi {
-    private val json = Json {
-        ignoreUnknownKeys = true
-        coerceInputValues = true
-        explicitNulls = false
-        isLenient = true
-    }
+    private val json = CasaJson
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
-        .callTimeout(40, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(true)
-        .build()
+    private val client = CasaHttpSupport.buildClient(
+        connectTimeoutMs = 12_000L,
+        readTimeoutMs = 25_000L,
+        writeTimeoutMs = 15_000L,
+        callTimeoutMs = 40_000L,
+        retryOnFailure = true,
+    )
 
-    private val probeClient = OkHttpClient.Builder()
-        .connectTimeout(1800, TimeUnit.MILLISECONDS)
-        .readTimeout(1800, TimeUnit.MILLISECONDS)
-        .callTimeout(2800, TimeUnit.MILLISECONDS)
-        .followRedirects(true)
-        .followSslRedirects(true)
-        .retryOnConnectionFailure(false)
-        .build()
+    private val probeClient = CasaHttpSupport.buildClient(
+        connectTimeoutMs = 1_800L,
+        readTimeoutMs = 1_800L,
+        writeTimeoutMs = 1_800L,
+        callTimeoutMs = 2_800L,
+        retryOnFailure = false,
+        followRedirects = true,
+    )
 
     @Volatile
     var baseUrl: String = ""
@@ -951,29 +945,21 @@ class CasaApi {
             requestBuilder.header("X-Admin-Pin", it)
         }
 
-        val call = client.newCall(requestBuilder.build())
-        val cancelHandle = kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion {
-            call.cancel()
-        }
-        try {
-            call.execute().use { response ->
-                val raw = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    val message = runCatching {
-                        json.decodeFromString<ApiError>(raw).error
-                    }.getOrNull().orEmpty().ifBlank {
-                        when (response.code) {
-                            404 -> "Risorsa non trovata"
-                            502 -> "Il canale non è raggiungibile in questo momento"
-                            else -> "Errore del server (${response.code})"
-                        }
+        CasaHttpSupport.executeCancellable(client, requestBuilder.build()) { response ->
+            val raw = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                val message = runCatching {
+                    json.decodeFromString<ApiError>(raw).error
+                }.getOrNull().orEmpty().ifBlank {
+                    when (response.code) {
+                        404 -> "Risorsa non trovata"
+                        502 -> "Il canale non è raggiungibile in questo momento"
+                        else -> "Errore del server (${response.code})"
                     }
-                    throw ApiException(response.code, message)
                 }
-                raw
+                throw ApiException(response.code, message)
             }
-        } finally {
-            cancelHandle?.dispose()
+            raw
         }
     }
 
@@ -1096,29 +1082,14 @@ class CasaApi {
     }
 
     companion object {
-        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
-        private val EMPTY_BODY = ByteArray(0).toRequestBody(null)
-        private val PORT_SUFFIX_REGEX = Regex(":\\d+$")
+        private val JSON_MEDIA_TYPE = CasaHttpSupport.JSON_MEDIA_TYPE
+        private val EMPTY_BODY = CasaHttpSupport.EMPTY_BODY
         private const val EXO_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
-        fun normalizeBaseUrl(input: String): String {
-            var raw = input.trim()
-            require(raw.isNotBlank()) { "Inserisci l’indirizzo del server" }
-            if (!raw.startsWith("http://") && !raw.startsWith("https://")) {
-                raw = "http://$raw"
-            }
-            val parsed = raw.toHttpUrlOrNull()
-                ?: throw IllegalArgumentException("Indirizzo del server non valido")
-            val authority = raw.substringAfter("://").substringBefore('/')
-            val hasPort = PORT_SUFFIX_REGEX.containsMatchIn(authority)
-            val builder = parsed.newBuilder().encodedPath("/")
-            if (parsed.scheme == "http" && !hasPort) builder.port(8787)
-            return builder.build().toString().trimEnd('/')
-        }
+        fun normalizeBaseUrl(input: String): String = CasaHttpSupport.normalizeBaseUrl(input)
 
-        fun apiRoot(hint: String): HttpUrl =
-            normalizeBaseUrl(hint).toHttpUrl()
+        fun apiRoot(hint: String): HttpUrl = CasaHttpSupport.apiRoot(hint)
     }
 }
 

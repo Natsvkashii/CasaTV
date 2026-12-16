@@ -49,6 +49,8 @@ class MixBackgroundPool(
     private val regionCursor = AtomicInteger(0)
     @Volatile
     private var poolScope: CoroutineScope? = null
+    @Volatile
+    private var lastClientRequestAtMs: Long = 0L
 
     fun invalidate() {
         verifiedPool.clear()
@@ -74,6 +76,12 @@ class MixBackgroundPool(
                         .onFailure { Log.w("CasaMix", "Background Mix refill error: ${it.message}") }
                     delay(if (verifiedPool.size < 36) 1_400L else 4_000L)
                 } else {
+                    val lastReq = lastClientRequestAtMs
+                    val idleMs = if (lastReq <= 0L) Long.MAX_VALUE else (System.currentTimeMillis() - lastReq)
+                    if (idleMs > MIX_IDLE_PAUSE_MS) {
+                        delay(60_000L)
+                        continue
+                    }
                     // Continuously rotate heavily served/old entries out so MIX never loops over a static snapshot
                     val staleKeys = verifiedPool.entries
                         .sortedWith(compareByDescending<Map.Entry<String, VerifiedEntry>> { it.value.servedCount }.thenBy { it.value.verifiedAtMs })
@@ -133,6 +141,7 @@ class MixBackgroundPool(
     ): List<IptvChannel> {
         pruneCaches()
         val now = System.currentTimeMillis()
+        lastClientRequestAtMs = now
         val normRegions = regions.map { it.uppercase(Locale.ROOT) }.filter { it.isNotBlank() && it != "ALL_WORLD" }.toSet()
         val normLangs = languages.map { it.lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.toSet()
         val normGenres = genres.map { it.lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.toSet()
@@ -448,6 +457,7 @@ class MixBackgroundPool(
         private const val DEVICE_RECENT_TTL_MS = 45 * 60_000L
         private const val MAX_DEVICE_RECENT = 300
         private const val MAX_DEAD_CACHE = 4000
+        private const val MIX_IDLE_PAUSE_MS = 10L * 60_000L
 
         private val AUDIO_EXT_RE = Regex("""\.(mp3|aac|aacp|ogg|oga|opus|flac|m4a|wav|wma|pls)(\?|#|$)""", RegexOption.IGNORE_CASE)
         private val AUDIO_EP_RE = Regex("""(/stream(\?|/|$)|;stream|\.(mp3|aac|ogg|opus|flac|m4a)(\?|$))""", RegexOption.IGNORE_CASE)

@@ -18,6 +18,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -151,6 +152,10 @@ class ServerDatabase private constructor(context: Context) :
     private val clientFlushScheduled = AtomicBoolean(false)
     private val clientTouchExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "casa-client-touch").apply { isDaemon = true }
+    }
+    private val bgMaintenanceSeq = AtomicInteger(1)
+    private val bgMaintenanceExecutor = Executors.newFixedThreadPool(2) { r ->
+        Thread(r, "casa-db-bg-${bgMaintenanceSeq.getAndIncrement()}").apply { isDaemon = true }
     }
     private val vodPageSessionsLock = Any()
     private val vodPageSessions = object : LinkedHashMap<String, VodPageSession>(16, 0.75f, true) {
@@ -736,20 +741,14 @@ class ServerDatabase private constructor(context: Context) :
 
     private fun triggerBackgroundLiveCanonicalRebuild() {
         if (!liveCanonRebuilding.compareAndSet(false, true)) return
-        Thread(
-            {
-                try {
-                    rebuildLiveCanonicalMapSync()
-                } catch (err: Throwable) {
-                    Log.w("CasaDB", "Background live canonical rebuild failed: ${err.message}")
-                } finally {
-                    liveCanonRebuilding.set(false)
-                }
-            },
-            "CasaLiveCanonicalRebuild",
-        ).apply {
-            isDaemon = true
-            start()
+        bgMaintenanceExecutor.execute {
+            try {
+                rebuildLiveCanonicalMapSync()
+            } catch (err: Throwable) {
+                Log.w("CasaDB", "Background live canonical rebuild failed: ${err.message}")
+            } finally {
+                liveCanonRebuilding.set(false)
+            }
         }
     }
 
@@ -2311,20 +2310,14 @@ class ServerDatabase private constructor(context: Context) :
             return
         }
         if (!statsRefreshing.compareAndSet(false, true)) return
-        Thread(
-            {
-                try {
-                    refreshCatalogStatsSync()
-                } catch (err: Throwable) {
-                    Log.w("CasaDB", "Background catalog stats refresh failed: ${err.message}")
-                } finally {
-                    statsRefreshing.set(false)
-                }
-            },
-            "CasaCatalogStatsRefresh",
-        ).apply {
-            isDaemon = true
-            start()
+        bgMaintenanceExecutor.execute {
+            try {
+                refreshCatalogStatsSync()
+            } catch (err: Throwable) {
+                Log.w("CasaDB", "Background catalog stats refresh failed: ${err.message}")
+            } finally {
+                statsRefreshing.set(false)
+            }
         }
     }
 
@@ -4413,36 +4406,30 @@ class ServerDatabase private constructor(context: Context) :
 
     private fun triggerVodCountryRefreshAsync(normType: String) {
         if (!vodCountryRefreshing.compareAndSet(false, true)) return
-        Thread(
-            {
-                try {
-                    synchronized(bgAnalyticsLock) {
-                        val targets = if (normType == "vod") listOf("movie", "series") else listOf(normType)
-                        for (t in targets) {
-                            val map = computeVodCountryCountsSql(t)
-                            if (map.isNotEmpty()) {
-                                vodCountryCountCache[t] = System.currentTimeMillis() to map
-                                saveVodMetaPairs("vod_countries_$t", map.entries.map { it.key to it.value })
-                            }
-                        }
-                        if (normType == "vod" || (vodCountryCountCache["movie"] != null && vodCountryCountCache["series"] != null)) {
-                            val merged = LinkedHashMap<String, Int>()
-                            vodCountryCountCache["movie"]?.second?.forEach { (k, v) -> merged[k] = (merged[k] ?: 0) + v }
-                            vodCountryCountCache["series"]?.second?.forEach { (k, v) -> merged[k] = (merged[k] ?: 0) + v }
-                            if (merged.isNotEmpty()) {
-                                vodCountryCountCache["vod"] = System.currentTimeMillis() to merged
-                            }
+        bgMaintenanceExecutor.execute {
+            try {
+                synchronized(bgAnalyticsLock) {
+                    val targets = if (normType == "vod") listOf("movie", "series") else listOf(normType)
+                    for (t in targets) {
+                        val map = computeVodCountryCountsSql(t)
+                        if (map.isNotEmpty()) {
+                            vodCountryCountCache[t] = System.currentTimeMillis() to map
+                            saveVodMetaPairs("vod_countries_$t", map.entries.map { it.key to it.value })
                         }
                     }
-                } catch (_: Throwable) {
-                } finally {
-                    vodCountryRefreshing.set(false)
+                    if (normType == "vod" || (vodCountryCountCache["movie"] != null && vodCountryCountCache["series"] != null)) {
+                        val merged = LinkedHashMap<String, Int>()
+                        vodCountryCountCache["movie"]?.second?.forEach { (k, v) -> merged[k] = (merged[k] ?: 0) + v }
+                        vodCountryCountCache["series"]?.second?.forEach { (k, v) -> merged[k] = (merged[k] ?: 0) + v }
+                        if (merged.isNotEmpty()) {
+                            vodCountryCountCache["vod"] = System.currentTimeMillis() to merged
+                        }
+                    }
                 }
-            },
-            "CasaVodCountries",
-        ).apply {
-            isDaemon = true
-            start()
+            } catch (_: Throwable) {
+            } finally {
+                vodCountryRefreshing.set(false)
+            }
         }
     }
 
@@ -4515,37 +4502,31 @@ class ServerDatabase private constructor(context: Context) :
 
     private fun triggerVodCategoriesRefreshAsync(normType: String) {
         if (!vodCatRefreshing.compareAndSet(false, true)) return
-        Thread(
-            {
-                try {
-                    synchronized(bgAnalyticsLock) {
-                        val targets = if (normType == "vod") listOf("movie", "series") else listOf(normType)
-                        for (t in targets) {
-                            val rows = computeVodCategoriesSql(t)
-                            if (rows.isNotEmpty()) {
-                                vodCategoryCache["$t||0|300"] = System.currentTimeMillis() to rows
-                                saveVodMetaPairs("vod_cats_$t", rows)
-                            }
-                        }
-                        if (normType == "vod" || (vodCategoryCache["movie||0|300"] != null && vodCategoryCache["series||0|300"] != null)) {
-                            val merged = LinkedHashMap<String, Int>()
-                            vodCategoryCache["movie||0|300"]?.second?.forEach { (cat, cnt) -> merged[cat] = (merged[cat] ?: 0) + cnt }
-                            vodCategoryCache["series||0|300"]?.second?.forEach { (cat, cnt) -> merged[cat] = (merged[cat] ?: 0) + cnt }
-                            if (merged.isNotEmpty()) {
-                                val sorted = merged.entries.sortedByDescending { it.value }.take(300).map { it.key to it.value }
-                                vodCategoryCache["vod||0|300"] = System.currentTimeMillis() to sorted
-                            }
+        bgMaintenanceExecutor.execute {
+            try {
+                synchronized(bgAnalyticsLock) {
+                    val targets = if (normType == "vod") listOf("movie", "series") else listOf(normType)
+                    for (t in targets) {
+                        val rows = computeVodCategoriesSql(t)
+                        if (rows.isNotEmpty()) {
+                            vodCategoryCache["$t||0|300"] = System.currentTimeMillis() to rows
+                            saveVodMetaPairs("vod_cats_$t", rows)
                         }
                     }
-                } catch (_: Throwable) {
-                } finally {
-                    vodCatRefreshing.set(false)
+                    if (normType == "vod" || (vodCategoryCache["movie||0|300"] != null && vodCategoryCache["series||0|300"] != null)) {
+                        val merged = LinkedHashMap<String, Int>()
+                        vodCategoryCache["movie||0|300"]?.second?.forEach { (cat, cnt) -> merged[cat] = (merged[cat] ?: 0) + cnt }
+                        vodCategoryCache["series||0|300"]?.second?.forEach { (cat, cnt) -> merged[cat] = (merged[cat] ?: 0) + cnt }
+                        if (merged.isNotEmpty()) {
+                            val sorted = merged.entries.sortedByDescending { it.value }.take(300).map { it.key to it.value }
+                            vodCategoryCache["vod||0|300"] = System.currentTimeMillis() to sorted
+                        }
+                    }
                 }
-            },
-            "CasaVodCategories",
-        ).apply {
-            isDaemon = true
-            start()
+            } catch (_: Throwable) {
+            } finally {
+                vodCatRefreshing.set(false)
+            }
         }
     }
 

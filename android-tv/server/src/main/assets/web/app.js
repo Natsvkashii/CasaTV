@@ -4,7 +4,7 @@ import { WORLD_MAP_GRATICULE, WORLD_MAP_REGIONS } from './world-map-data.js?v=26
 import { startWebLoadersDriver, createZappingLoaderHtml, runWebStartupSplash } from './tv-animations.js?v=26.12.009';
 
 const GITHUB_REPO = 'Natsvkashii/CasaTV';
-const WEB_APP_VERSION = '26.12.040';
+const WEB_APP_VERSION = '26.12.041';
 const LOW_RAM_WEB =
   typeof navigator !== 'undefined' &&
   Number(navigator.deviceMemory || 0) > 0 &&
@@ -761,6 +761,7 @@ function detectBrowserName() {
 }
 
 setInterval(() => {
+  if (document.hidden && !state.playerOpen) return;
   api('/api/clients/heartbeat', {
     method: 'POST',
     body: {
@@ -6657,7 +6658,9 @@ function updateClock() {
     }
   }
 }
-setInterval(updateClock, 15000);
+setInterval(() => {
+  if (!document.hidden && state.playerOpen) updateClock();
+}, 15000);
 
 /* Quick Left-Side Channel Drawer inside Player */
 function togglePlayerDrawer(forceOpen) {
@@ -9401,7 +9404,7 @@ function bindGlobalEvents() {
   $('#nav-drawer-close')?.addEventListener('click', closeNavDrawer);
   $('#nav-drawer-backdrop')?.addEventListener('click', closeNavDrawer);
 
-  $$('.subtab-btn[data-nav], .nav-drawer-item[data-nav], #topbar-history-btn, #topbar-settings-btn').forEach((btn) => {
+  $$('.nav-drawer-item[data-nav]').forEach((btn) => {
     btn.addEventListener('click', (e) => {
       if (btn.dataset.nav === 'favorites') {
         e.stopPropagation();
@@ -9431,7 +9434,6 @@ function bindGlobalEvents() {
     }),
   );
 
-  $('#btn-open-mix')?.addEventListener('click', () => openMixRegionPicker({ resetSession: true }));
   $('#drawer-nav-mix')?.addEventListener('click', () => {
     closeNavDrawer();
     openMixRegionPicker({ resetSession: true });
@@ -9446,7 +9448,6 @@ function bindGlobalEvents() {
     closeNavDrawer();
     openProfileGate(true);
   });
-  $('#topbar-recordings-btn')?.addEventListener('click', openRecordingsModal);
   $('#drawer-nav-recordings')?.addEventListener('click', () => {
     closeNavDrawer();
     openRecordingsModal();
@@ -10040,7 +10041,22 @@ function bindGlobalEvents() {
     }
   });
 
-  window.addEventListener('pagehide', () => stopWatchHistory());
+  window.addEventListener('pagehide', () => {
+    stopWatchHistory();
+    const relayCh = state.relayTunedChannelId;
+    if (relayCh && state.serverUrl) {
+      state.relayTunedChannelId = '';
+      const headers = { 'Content-Type': 'application/json' };
+      if (state.activeProfile?.id) headers['x-profile-id'] = state.activeProfile.id;
+      if (state.deviceId) headers['x-device-id'] = state.deviceId;
+      fetch(`${state.serverUrl}/api/relay/release`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ deviceId: state.deviceId, channelId: relayCh }),
+        keepalive: true,
+      }).catch(() => {});
+    }
+  });
 
   window.addEventListener('keyup', (e) => {
     if (e.key === 'Enter' || e.key === 'Escape') {
@@ -10128,7 +10144,7 @@ function setupModalScrollContainment() {
   }
 }
 
-/* ---------------- Deck Top Bar (Countries & Sort), Guida TV & Scoperte ---------------- */
+/* ---------------- Deck Top Bar (Countries & Sort) & Guida TV ---------------- */
 function renderDeckChannelsBarHtml() {
   const activeCountry = String(state.tvCountry || 'IT').toUpperCase();
   const baseTop = (state.topCountries || ['IT', 'US', 'ES', 'GB']).map((c) => String(c || '').toUpperCase()).filter(Boolean);

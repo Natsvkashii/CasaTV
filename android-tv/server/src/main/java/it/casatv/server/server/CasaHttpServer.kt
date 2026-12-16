@@ -55,6 +55,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -1245,17 +1247,19 @@ class CasaHttpServer(
             val prewarm = session.parm("prewarm") != "0"
             val deviceId = session.header("x-device-id").ifBlank { "dev-${session.remoteIpAddress ?: "unknown"}" }
 
-            val ready = runBlocking {
-                mixPool.getReadyChannels(
-                    regions = regions,
-                    languages = languages,
-                    genres = genres,
-                    excludeIds = exclude,
-                    includeAudioOnly = includeAudio,
-                    limit = limit,
-                    deviceId = deviceId,
-                )
-            }
+            val ready = runBlocking(Dispatchers.IO) {
+                withTimeoutOrNull(12_000L) {
+                    mixPool.getReadyChannels(
+                        regions = regions,
+                        languages = languages,
+                        genres = genres,
+                        excludeIds = exclude,
+                        includeAudioOnly = includeAudio,
+                        limit = limit,
+                        deviceId = deviceId,
+                    )
+                }
+            } ?: emptyList()
             var prewarmedId = ""
             if (prewarm && Prefs.serverRelayEnabled(context) && ready.isNotEmpty()) {
                 val first = ready.first()
@@ -1392,7 +1396,9 @@ class CasaHttpServer(
             }
             val original = session.parms["file"]?.takeIf { it.isNotBlank() } ?: temp.name
             return try {
-                val result = runBlocking { playlist.importFile(temp, original) }
+                val result = runBlocking(Dispatchers.IO) {
+                    withTimeout(180_000L) { playlist.importFile(temp, original) }
+                }
                 mixPool.invalidate()
                 jsonResponse(playlistJson(result, lang), Response.Status.CREATED)
             } catch (error: PlaylistException) {
@@ -1405,8 +1411,9 @@ class CasaHttpServer(
         if (parts.size >= 2 && parts[1] == "refresh" && session.method == Method.POST) {
             session.drainBodyIfPresent()
             return try {
-                val result = runBlocking { playlist.refresh() }
-                    ?: return errorResponse(
+                val result = runBlocking(Dispatchers.IO) {
+                    withTimeout(180_000L) { playlist.refresh() }
+                } ?: return errorResponse(
                         Response.Status.BAD_REQUEST,
                         strings.t(
                             "La playlist è stata importata da un file: scegli di nuovo il file",
@@ -1434,7 +1441,9 @@ class CasaHttpServer(
                         return errorResponse(Response.Status.BAD_REQUEST, "URL mancante")
                     }
                     try {
-                        val result = runBlocking { playlist.importUrl(url) }
+                        val result = runBlocking(Dispatchers.IO) {
+                            withTimeout(180_000L) { playlist.importUrl(url) }
+                        }
                         mixPool.invalidate()
                         jsonResponse(playlistJson(result, lang))
                     } catch (error: PlaylistException) {
