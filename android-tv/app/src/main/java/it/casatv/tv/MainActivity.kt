@@ -30,9 +30,17 @@ class MainActivity : ComponentActivity() {
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_SCREEN_OFF) {
-                // TV is turning off / entering standby: ensure window flags are cleared and stop playback
+                // TV is turning off / entering standby: clear keep-screen-on, stop playback/services,
+                // and remove task so TV wake-up never resumes onto a stale black surface.
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 vm.stopPlayback()
+                vm.stopDiscovery()
+                CasaTvService.stop(this@MainActivity)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    runCatching { finishAndRemoveTask() }.onFailure { finish() }
+                } else {
+                    finish()
+                }
             }
         }
     }
@@ -45,16 +53,18 @@ class MainActivity : ComponentActivity() {
 
         registerReceiver(screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
 
-        // Keep the connection and status notification alive in the background.
-        if (getSharedPreferences("casatv", MODE_PRIVATE).getString("server_url", null) != null) {
-            CasaTvService.start(this)
-        }
         setContent {
             val themeMode by vm.themeMode.collectAsStateWithLifecycle()
             CasaTvTheme(darkTheme = BuildConfig.USE_DECK_UI || themeMode.equals("dark", ignoreCase = true)) {
                 CasaTvApp(vm)
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        hideSystemBars()
+        vm.onAppResumed()
     }
 
     override fun onPause() {
@@ -65,6 +75,10 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         vm.stopPlayback()
+        if (!isChangingConfigurations) {
+            vm.stopDiscovery()
+            CasaTvService.stop(this)
+        }
     }
 
     override fun onDestroy() {

@@ -827,7 +827,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val saved = _serverUrl.value
         startDiscovery()
         if (saved != null) {
-            CasaTvService.start(application)
             connect(saved, automatic = true)
         } else {
             viewModelScope.launch {
@@ -939,7 +938,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 prefs.edit()
                     .putString(KEY_LANGUAGE, _activeProfile.value?.language ?: "it")
                     .apply()
-                CasaTvService.start(getApplication())
                 startSystemPolling()
                 checkForUpdates()
                 _startupPreloadReady.value = true
@@ -998,33 +996,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startReconnectionPoll() {
         if (reconnectJob?.isActive == true) return
+        discovery.start()
         reconnectJob = viewModelScope.launch {
+            var attempt = 0
             while (isActive && _isServerDisconnected.value) {
-                delay(15_000)
+                attempt++
+                delay(if (attempt <= 3) 4_000L else 10_000L)
                 if (!_isServerDisconnected.value) break
+
                 val primary = _serverUrl.value ?: offlineCache.cachedData.primaryServerUrl
+                val candidates = LinkedHashSet<String>()
+                discoveredServers.value.mapNotNullTo(candidates) { it.url.takeIf { u -> u.isNotBlank() } }
+                if (primary.isNotBlank()) candidates.add(primary)
+                candidates.add("http://casatv.local:8787")
+                offlineCache.cachedData.serverUrls
+                    .mapNotNull { it.url.takeIf { u -> u.isNotBlank() } }
+                    .forEach { candidates.add(it) }
+
                 var reconnectedUrl: String? = null
-
-                if (primary.isNotBlank()) {
+                for (candidate in candidates) {
                     try {
-                        val h = api.health(primary)
-                        if (h.ok) reconnectedUrl = primary
+                        val h = api.health(candidate)
+                        if (h.ok) {
+                            reconnectedUrl = candidate
+                            break
+                        }
                     } catch (_: Exception) {}
-                }
-
-                if (reconnectedUrl == null) {
-                    val alternates = offlineCache.cachedData.serverUrls
-                        .map { it.url }
-                        .filter { it.isNotBlank() && it != primary }
-                    for (alt in alternates) {
-                        try {
-                            val h = api.health(alt)
-                            if (h.ok) {
-                                reconnectedUrl = alt
-                                break
-                            }
-                        } catch (_: Exception) {}
-                    }
                 }
 
                 if (reconnectedUrl != null) {
@@ -1054,7 +1051,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             _activeProfile.value = resolvedProfile
                             prefs.edit().putString(KEY_PROFILE_ID, resolvedProfile.id).apply()
                         }
-                        offlineCache.update(config = newConfig, primaryServerUrl = reconnectedUrl)
+                        offlineCache.update(config = newConfig, serverUrls = newConfig.urls, primaryServerUrl = reconnectedUrl)
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
                     }
@@ -1071,6 +1068,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     break
                 }
             }
+        }
+    }
+
+    fun onAppResumed() {
+        val url = _serverUrl.value
+        if (url.isNullOrBlank()) {
+            discovery.start()
+            return
+        }
+        if (_isServerDisconnected.value || _config.value == null) {
+            discovery.start()
+            startReconnectionPoll()
+            if (!_connecting.value && _config.value == null) {
+                connect(url, automatic = true)
+            }
+        } else if (_zapQueue.value.isEmpty() && !_tvLoading.value) {
+            loadZapQueue()
+        }
+    }
+
+    fun retryChannelsOrReconnect() {
+        _tvError.value = null
+        val saved = _serverUrl.value
+        if (_config.value == null || _isServerDisconnected.value) {
+            serverConnectedLive = false
+            _isServerDisconnected.value = true
+            discovery.stop()
+            discovery.start()
+            startReconnectionPoll()
+            if (saved != null && !_connecting.value) {
+                connect(saved, automatic = true)
+            } else {
+                _tvLoading.value = false
+            }
+        } else {
+            _tvInitialized.value = false
+            loadZapQueue()
         }
     }
 
@@ -1534,7 +1568,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadZapQueue(country: String = _tvCountry.value ?: _activeProfile.value?.country.orEmpty()) {
-        if (_config.value == null || _activeProfile.value == null) return
+        if (_config.value == null || _activeProfile.value == null) {
+            _tvLoading.value = false
+            val saved = _serverUrl.value
+            if (!saved.isNullOrBlank()) {
+                _isServerDisconnected.value = true
+                discovery.start()
+                startReconnectionPoll()
+            }
+            return
+        }
         zapJob?.cancel()
         zapMoreJob?.cancel()
         zapMoreJob = null
@@ -1602,6 +1645,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } catch (error: Exception) {
                 if (error is kotlinx.coroutines.CancellationException) throw error
+                serverConnectedLive = false
+                _isServerDisconnected.value = true
+                startReconnectionPoll()
                 val cached = offlineCache.cachedData.channels
                 if (cached.isEmpty()) {
                     _tvError.value = humanError(error)
@@ -2095,8 +2141,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun ensureTvLoaded() {
-        if (_config.value == null || _activeProfile.value == null) return
-        if (_tvLoading.value || _tvInitialized.value) return
+        if (_config.value == null || _activeProfile.value == null) {
+            _tvLoading.value = false
+            return
+        }
+        if (_tvLoading.value) return
+        if (_tvInitialized.value && _zapQueue.value.isNotEmpty()) return
         loadZapQueue()
     }
 

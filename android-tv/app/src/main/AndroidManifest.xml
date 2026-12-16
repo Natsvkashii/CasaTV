@@ -49,7 +49,8 @@
         <service
             android:name=".service.CasaTvService"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="dataSync"
+            android:stopWithTask="true" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

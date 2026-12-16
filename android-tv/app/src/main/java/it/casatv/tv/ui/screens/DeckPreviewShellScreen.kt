@@ -162,6 +162,8 @@ fun DeckPreviewShellScreen(
     val tvSortMode by vm.tvSortMode.collectAsStateWithLifecycle()
     val zapQueue by vm.zapQueue.collectAsStateWithLifecycle()
     val tvLoading by vm.tvLoading.collectAsStateWithLifecycle()
+    val tvError by vm.tvError.collectAsStateWithLifecycle()
+    val isServerDisconnected by vm.isServerDisconnected.collectAsStateWithLifecycle()
     val vodItems by vm.vodItems.collectAsStateWithLifecycle()
     val vodContinue by vm.vodContinue.collectAsStateWithLifecycle()
     val vodLoading by vm.vodLoading.collectAsStateWithLifecycle()
@@ -191,6 +193,7 @@ fun DeckPreviewShellScreen(
             DeckSection.SERIES -> if (vm.vodFilterType.value != "series") vm.setVodFilterType("series")
             DeckSection.HOME -> if (vm.vodFilterType.value != "vod") vm.setVodFilterType("vod")
             DeckSection.TV_GUIDE -> vm.loadEpgGuide()
+            DeckSection.CHANNELS -> vm.ensureTvLoaded()
             DeckSection.DISCOVERY -> vm.loadDiscovery()
             DeckSection.FAVORITES -> vm.loadFavorites(showLoading = false)
             else -> Unit
@@ -362,6 +365,8 @@ fun DeckPreviewShellScreen(
                         language = profile?.language ?: "it",
                         channels = zapQueue,
                         loading = tvLoading,
+                        tvError = tvError,
+                        isDisconnected = isServerDisconnected,
                         epgGuide = epgGuide,
                         favorites = favorites,
                     )
@@ -778,6 +783,8 @@ private fun DeckChannelsSplitScreen(
     language: String,
     channels: List<Channel>,
     loading: Boolean,
+    tvError: String?,
+    isDisconnected: Boolean,
     epgGuide: it.casatv.tv.data.EpgDeckGuideResponse?,
     favorites: List<Channel>,
 ) {
@@ -923,21 +930,60 @@ private fun DeckChannelsSplitScreen(
 
         Spacer(Modifier.height(8.dp))
 
-        if (loading && channels.isEmpty()) {
+        if (channels.isEmpty()) {
             val activeCountryLabel = remember(tvCountry, language) {
                 tvCountry?.let { countryName(it, language) } ?: "paese selezionato"
+            }
+            var showSlowRetry by remember(loading, tvCountry) { mutableStateOf(false) }
+            LaunchedEffect(loading, channels.isEmpty(), tvCountry) {
+                if (loading && channels.isEmpty()) {
+                    delay(5_000L)
+                    showSlowRetry = true
+                } else {
+                    showSlowRetry = false
+                }
             }
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    CircularProgressIndicator(color = DeckAccent, strokeWidth = 3.dp)
-                    Text(
-                        text = "Caricamento canali di $activeCountryLabel...",
-                        color = DeckTextDim,
-                        fontSize = 13.sp,
-                    )
+                    if (loading) {
+                        CircularProgressIndicator(color = DeckAccent, strokeWidth = 3.dp)
+                        Text(
+                            text = "Caricamento canali di $activeCountryLabel...",
+                            color = DeckTextDim,
+                            fontSize = 13.sp,
+                        )
+                        if (showSlowRetry || isDisconnected) {
+                            Spacer(Modifier.height(4.dp))
+                            DeckGenreChip(
+                                label = "Riprova / Riconnetti",
+                                selected = true,
+                                onClick = { vm.retryChannelsOrReconnect() },
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = "Impossibile caricare i canali di $activeCountryLabel",
+                            color = Color.White,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = tvError?.takeIf { it.isNotBlank() }
+                                ?: if (isDisconnected) "Server CasaTV non raggiungibile sulla rete locale"
+                                else "Nessun canale disponibile per questo filtro",
+                            color = DeckTextDim,
+                            fontSize = 12.sp,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        DeckGenreChip(
+                            label = "Riprova / Cerca server",
+                            selected = true,
+                            onClick = { vm.retryChannelsOrReconnect() },
+                        )
+                    }
                 }
             }
             return
