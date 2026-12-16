@@ -25,8 +25,6 @@ import it.casatv.tv.data.DiagnosticReporter
 import it.casatv.tv.data.OfflineCache
 import kotlinx.coroutines.Dispatchers
 import it.casatv.tv.data.Channel
-import it.casatv.tv.data.DiscoveryItem
-import it.casatv.tv.data.DiscoveryStatus
 import it.casatv.tv.data.EpgCountriesResponse
 import it.casatv.tv.data.EpgDeckGuideResponse
 import it.casatv.tv.data.EpgGuideChannelDto
@@ -247,18 +245,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _tvLoadingMore = MutableStateFlow(false)
     val tvLoadingMore: StateFlow<Boolean> = _tvLoadingMore.asStateFlow()
 
-    // Deep Web Discovery ("Scoperte")
-    private val _discoveryItems = MutableStateFlow<List<DiscoveryItem>>(emptyList())
-    val discoveryItems: StateFlow<List<DiscoveryItem>> = _discoveryItems.asStateFlow()
-
-    private val _discoveryStatus = MutableStateFlow(DiscoveryStatus())
-    val discoveryStatus: StateFlow<DiscoveryStatus> = _discoveryStatus.asStateFlow()
-
-    private val _discoveryFilter = MutableStateFlow("all")
-    val discoveryFilter: StateFlow<String> = _discoveryFilter.asStateFlow()
-
-    private val _discoveryLoading = MutableStateFlow(false)
-    val discoveryLoading: StateFlow<Boolean> = _discoveryLoading.asStateFlow()
+    private data class TvCountryCacheEntry(
+        val items: List<Channel>,
+        val total: Int,
+        val hasMore: Boolean,
+        val fallback: Boolean,
+        val effectiveCode: String?,
+        val nextOffset: Int,
+        val cachedAtMs: Long,
+    )
+    private val tvCountryCache = LinkedHashMap<String, TvCountryCacheEntry>(12, 0.75f, true)
 
     // VOD (Movies & Series)
     private val _vodItems = MutableStateFlow<List<Channel>>(emptyList())
@@ -1103,6 +1099,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _tvLoading.value = false
             }
         } else {
+            synchronized(tvCountryCache) { tvCountryCache.clear() }
             _tvInitialized.value = false
             loadZapQueue()
         }
@@ -1141,6 +1138,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _profileGate.value = false
         _profileBusy.value = false
         _tvCountry.value = null
+        synchronized(tvCountryCache) { tvCountryCache.clear() }
         _zapQueue.value = emptyList()
         _tvLoading.value = false
         _tvError.value = null
@@ -1424,6 +1422,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _tvTotal.value = 0
         _tvHasMore.value = false
         _tvLoadingMore.value = false
+        synchronized(tvCountryCache) { tvCountryCache.clear() }
         _zapQueue.value = emptyList()
         _tvLoading.value = true
         _tvError.value = null
@@ -1487,86 +1486,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun countryDisplayName(code: String): String = countryName(code, language)
 
-    fun loadDiscovery(source: String = _discoveryFilter.value) {
-        if (_serverUrl.value.isNullOrBlank()) return
-        viewModelScope.launch {
-            _discoveryLoading.value = true
-            runCatching { api.getDiscoveryItems(source = source, limit = 120) }
-                .onSuccess { res ->
-                    _discoveryStatus.value = res.status
-                    _discoveryItems.value = res.items
-                }
-                .onFailure { err ->
-                    showMessage("Errore scoperte: ${err.message ?: "rete"}")
-                }
-            _discoveryLoading.value = false
-        }
-    }
-
-    fun setDiscoveryFilter(source: String) {
-        _discoveryFilter.value = source
-        loadDiscovery(source)
-    }
-
-    fun triggerDiscoveryScan() {
-        viewModelScope.launch {
-            runCatching { api.triggerDiscoveryScan() }
-                .onSuccess { res ->
-                    _discoveryStatus.value = res.status
-                    showMessage(
-                        if (res.started) "Scansione profonda avviata in background..."
-                        else "Scansione già in corso (${res.status.phase})",
-                    )
-                }
-                .onFailure { err ->
-                    showMessage("Errore avvio scansione: ${err.message}")
-                }
-        }
-    }
-
-    fun approveDiscoveryItem(item: DiscoveryItem) {
-        viewModelScope.launch {
-            runCatching { api.approveDiscoveryItem(item.id) }
-                .onSuccess { res ->
-                    _discoveryStatus.value = res.status
-                    _discoveryItems.value = _discoveryItems.value.map {
-                        if (it.id == item.id) it.copy(status = "approved") else it
-                    }
-                    showMessage("Verificato e approvato: ${item.title}")
-                }
-        }
-    }
-
-    fun rejectDiscoveryItem(item: DiscoveryItem) {
-        viewModelScope.launch {
-            runCatching { api.rejectDiscoveryItem(item.id) }
-                .onSuccess { res ->
-                    _discoveryStatus.value = res.status
-                    _discoveryItems.value = _discoveryItems.value.filterNot { it.id == item.id }
-                    showMessage("Scartato: ${item.title}")
-                }
-        }
-    }
-
-    fun playDiscoveryItem(item: DiscoveryItem) {
-        val queue = _discoveryItems.value.map { it.toChannel() }
-        val target = item.toChannel()
-        val preloaded = listOf(
-            StreamSource(
-                id = item.id,
-                url = item.streamUrl,
-                quality = item.quality.ifBlank { "HD" },
-            ),
-        )
-        startPlayback(
-            channel = target,
-            queue = queue,
-            preloadedSources = preloaded,
-            initialSourceIndex = 0,
-            updateVodFocus = false,
-        )
-    }
-
     fun loadZapQueue(country: String = _tvCountry.value ?: _activeProfile.value?.country.orEmpty()) {
         if (_config.value == null || _activeProfile.value == null) {
             _tvLoading.value = false
@@ -1585,13 +1504,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _tvLoadingMore.value = false
         val sortParam = _tvSortMode.value
         val reqCode = normalizeCountryCode(country)
-        if (zapCountryCode != reqCode) {
+        val cacheKey = "${reqCode.orEmpty()}|$sortParam"
+        val nowMs = System.currentTimeMillis()
+        val cachedEntry = synchronized(tvCountryCache) {
+            tvCountryCache[cacheKey]?.takeIf { nowMs - it.cachedAtMs < 300_000L }
+        }
+        if (cachedEntry != null) {
+            zapCountryCode = cachedEntry.effectiveCode
+            zapOffset = cachedEntry.nextOffset
+            _tvTotal.value = cachedEntry.total
+            _tvHasMore.value = cachedEntry.hasMore
+            _zapQueue.value = cachedEntry.items
+            _tvFallback.value = cachedEntry.fallback
+            _tvInitialized.value = true
+            _tvError.value = null
+            _tvLoading.value = false
+            if (nowMs - cachedEntry.cachedAtMs < 60_000L) {
+                return
+            }
+        } else if (zapCountryCode != reqCode) {
             _zapQueue.value = emptyList()
             _tvTotal.value = 0
             _tvHasMore.value = false
         }
         zapJob = viewModelScope.launch {
-            _tvLoading.value = true
+            if (cachedEntry == null) {
+                _tvLoading.value = true
+            }
             _tvError.value = null
             try {
                 val code = normalizeCountryCode(country)
@@ -1623,12 +1562,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val items = if (sortParam == "number") collected.sortedWith(channelOrder) else collected
                 zapCountryCode = effectiveCode
                 zapOffset = nextOffset
-                _tvTotal.value = totalCount.coerceAtLeast(items.size)
-                _tvHasMore.value = lastHasMore && items.size < cap
+                val finalTotal = totalCount.coerceAtLeast(items.size)
+                val finalHasMore = lastHasMore && items.size < cap
+                _tvTotal.value = finalTotal
+                _tvHasMore.value = finalHasMore
                 _zapQueue.value = items
                 _tvFallback.value = fallback
                 _tvInitialized.value = true
                 _isServerDisconnected.value = false
+                synchronized(tvCountryCache) {
+                    if (tvCountryCache.size >= 10) {
+                        val firstKey = tvCountryCache.keys.firstOrNull()
+                        if (firstKey != null) tvCountryCache.remove(firstKey)
+                    }
+                    tvCountryCache[cacheKey] = TvCountryCacheEntry(
+                        items = items,
+                        total = finalTotal,
+                        hasMore = finalHasMore,
+                        fallback = fallback,
+                        effectiveCode = effectiveCode,
+                        nextOffset = nextOffset,
+                        cachedAtMs = System.currentTimeMillis(),
+                    )
+                }
                 viewModelScope.launch(Dispatchers.IO) {
                     offlineCache.update(channels = items.take(200))
                 }

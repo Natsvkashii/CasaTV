@@ -4,7 +4,7 @@ import { WORLD_MAP_GRATICULE, WORLD_MAP_REGIONS } from './world-map-data.js?v=26
 import { startWebLoadersDriver, createZappingLoaderHtml, runWebStartupSplash } from './tv-animations.js?v=26.12.009';
 
 const GITHUB_REPO = 'Natsvkashii/CasaTV';
-const WEB_APP_VERSION = '26.12.038';
+const WEB_APP_VERSION = '26.12.039';
 const LOW_RAM_WEB =
   typeof navigator !== 'undefined' &&
   Number(navigator.deviceMemory || 0) > 0 &&
@@ -280,7 +280,7 @@ const state = {
   mixIncludeAudioOnly: localStorage.getItem('casatv_mix_include_audio_only') === 'true',
   showRemoteHintsBanner: localStorage.getItem('casatv_show_remote_hints') !== 'false',
   updateFrequency: localStorage.getItem('casatv_update_freq') || 'WEEKLY',
-  page: 'channels', // 'channels' | 'guide' | 'vod' | 'discovery' | 'favorites' | 'history' | 'settings'
+  page: 'channels', // 'channels' | 'guide' | 'vod' | 'favorites' | 'history' | 'settings'
   settingsSection: 'profile', // 'profile' | 'sources' | 'server' | 'guide'
   serverUrl: window.location.origin,
   serverDisconnected: false,
@@ -293,10 +293,6 @@ const state = {
   topCountries: ['IT', 'US', 'ES', 'GB'],
   epgGuide: null,
   epgLoading: false,
-  discoveryItems: [],
-  discoveryStatus: null,
-  discoveryFilter: 'all',
-  discoveryLoading: false,
   playerSleepMin: 0,
   playerSleepTimer: null,
 
@@ -306,6 +302,7 @@ const state = {
   channelsLoading: false,
   channelsFallback: false,
   channelsRequestSeq: 0,
+  channelsCountryCache: new Map(),
   localVisibleLimit: CHANNEL_PAGE_SIZE,
   channelsObserver: null,
   channelsScrollHandler: null,
@@ -1354,8 +1351,6 @@ function updateShellChrome() {
   if (guideNavTab) guideNavTab.textContent = t('Guida TV', 'TV Guide', 'Guía TV');
   const vodNavTab = $('#nav-tab-vod');
   if (vodNavTab) vodNavTab.textContent = t('Film & Serie', 'Movies & Series', 'Cine y Series');
-  const discNavTab = $('#nav-tab-discovery');
-  if (discNavTab) discNavTab.textContent = t('Scoperte', 'Discovery', 'Descubrimientos');
   $('#nav-tab-favorites').textContent = t('Preferiti', 'Favorites', 'Favoritos');
 
   const dChan = $('#drawer-nav-channels-label');
@@ -1364,8 +1359,6 @@ function updateShellChrome() {
   if (dGuide) dGuide.textContent = t('Guida TV', 'TV Guide', 'Guía TV');
   const dVod = $('#drawer-nav-vod-label');
   if (dVod) dVod.textContent = t('Film & Serie', 'Movies & Series', 'Cine y Series');
-  const dDisc = $('#drawer-nav-discovery-label');
-  if (dDisc) dDisc.textContent = t('Scoperte', 'Discovery', 'Descubrimientos');
   const dFav = $('#drawer-nav-favorites-label');
   if (dFav) dFav.textContent = t('Preferiti', 'Favorites', 'Favoritos');
   const dMix = $('#drawer-nav-mix-label');
@@ -1443,8 +1436,6 @@ function updateShellChrome() {
     statusStr = `${state.favorites.length} ${t('Preferiti', 'Favorites', 'Favoritos')}`;
   } else if (state.page === 'guide') {
     statusStr = t('Guida TV', 'TV Guide', 'Guía TV');
-  } else if (state.page === 'discovery') {
-    statusStr = `${state.discoveryItems.length} ${t('Scoperte', 'Found', 'Hallazgos')}`;
   } else if (state.page === 'vod') {
     statusStr = `${fmtNum(state.vodTotal)} ${t('titoli', 'titles', 'títulos')}`;
   } else {
@@ -1801,22 +1792,38 @@ async function loadChannels({ reset = true } = {}) {
 
   const seq = reset ? ++state.channelsRequestSeq : state.channelsRequestSeq;
   const prevLen = reset ? 0 : state.channels.length;
-  state.channelsLoading = true;
+  const sortParam = state.tvSortMode || 'famous';
+  const cacheKey = `${state.tvCountry || ''}|${sortParam}`;
+  const cachedCountry = reset ? state.channelsCountryCache.get(cacheKey) : null;
+  const cacheAgeMs = cachedCountry ? (Date.now() - cachedCountry.ts) : Infinity;
+  const cacheUsable = Boolean(cachedCountry && cacheAgeMs < 180_000);
+  const silentRefresh = cacheUsable;
+
+  state.channelsLoading = !silentRefresh;
   state.channelsLoadError = false;
   if (reset) {
-    state.channels = [];
-    state.channelsFallback = false;
+    if (cacheUsable) {
+      state.channels = cachedCountry.items.slice();
+      state.channelsTotal = cachedCountry.total;
+      state.channelsFallback = cachedCountry.fallback;
+    } else {
+      state.channels = [];
+      state.channelsFallback = false;
+    }
   } else {
     updateChannelsFooterDom();
   }
   updateShellChrome();
   if (state.page === 'channels' && reset && !state.searchQuery) renderCurrentScreen();
+  if (cacheUsable && cacheAgeMs < 60_000) {
+    state.channelsLoading = false;
+    return;
+  }
 
   let items = [];
   let loadFailed = false;
   try {
     const offset = reset ? 0 : state.channels.length;
-    const sortParam = state.tvSortMode || 'famous';
     const qs = new URLSearchParams({
       limit: String(CHANNEL_PAGE_SIZE),
       offset: String(offset),
@@ -1837,14 +1844,28 @@ async function loadChannels({ reset = true } = {}) {
     }
     state.channels = reset ? items : state.channels.concat(items);
     state.channelsTotal = Number(data.total ?? state.channels.length);
-    if (reset) state.channelsFallback = fallback;
+    if (reset) {
+      state.channelsFallback = fallback;
+      if (state.channelsCountryCache.size >= 10) {
+        const oldest = state.channelsCountryCache.keys().next().value;
+        if (oldest !== undefined) state.channelsCountryCache.delete(oldest);
+      }
+      state.channelsCountryCache.set(cacheKey, {
+        items: items.slice(),
+        total: state.channelsTotal,
+        fallback,
+        ts: Date.now(),
+      });
+    }
     state.serverDisconnected = false;
   } catch (err) {
     if (seq !== state.channelsRequestSeq) return;
     loadFailed = true;
-    state.channelsLoadError = true;
-    state.serverDisconnected = true;
-    toast(`${t('Errore caricamento canali', 'Channel load error')}: ${err.message}`, 'err');
+    if (!silentRefresh) {
+      state.channelsLoadError = true;
+      state.serverDisconnected = true;
+      toast(`${t('Errore caricamento canali', 'Channel load error')}: ${err.message}`, 'err');
+    }
   } finally {
     if (seq === state.channelsRequestSeq) {
       state.channelsLoading = false;
@@ -2714,11 +2735,6 @@ function renderCurrentScreen() {
     return;
   }
 
-  if (state.page === 'discovery') {
-    renderDiscoveryScreen(root);
-    return;
-  }
-
   if (state.page === 'vod') {
     renderVodScreen(root);
     return;
@@ -2951,7 +2967,6 @@ function navigate(page) {
   }
   if (page === 'favorites') loadFavorites();
   if (page === 'guide') loadEpgGuide();
-  if (page === 'discovery') loadDiscovery();
   if (page === 'history') loadWatchHistory();
   if (page === 'vod') {
     loadVodContinue().then(() => { if (state.page === 'vod') renderCurrentScreen(); });
@@ -9878,7 +9893,7 @@ function bindGlobalEvents() {
 
   window.addEventListener('hashchange', () => {
     const h = window.location.hash.replace(/^#\/?/, '');
-    const valid = ['channels', 'guide', 'vod', 'discovery', 'favorites', 'history', 'settings'];
+    const valid = ['channels', 'guide', 'vod', 'favorites', 'history', 'settings'];
     const target = valid.includes(h) ? h : 'channels';
     if (target !== state.page) navigate(target);
   });
@@ -10123,166 +10138,6 @@ function renderGuideScreen(root) {
   });
 }
 
-async function loadDiscovery(source = state.discoveryFilter || 'all') {
-  state.discoveryLoading = true;
-  if (state.page === 'discovery') renderCurrentScreen();
-  try {
-    const res = await api(`/api/discovery/items?source=${encodeURIComponent(source)}&limit=120`);
-    state.discoveryStatus = res.status || null;
-    state.discoveryItems = res.items || [];
-  } catch (err) {
-    toast(`${t('Errore Scoperte', 'Discovery error')}: ${err.message}`, 'err');
-  } finally {
-    state.discoveryLoading = false;
-    updateShellChrome();
-    if (state.page === 'discovery') renderCurrentScreen();
-  }
-}
-
-async function triggerDiscoveryScanWeb() {
-  try {
-    const res = await api('/api/discovery/scan', { method: 'POST', body: {} });
-    state.discoveryStatus = res.status || state.discoveryStatus;
-    toast(
-      res.started
-        ? t('Scansione profonda avviata in background…', 'Deep web discovery scan started…')
-        : t('Scansione già in corso…', 'Scan already running…'),
-      'ok',
-    );
-    if (state.page === 'discovery') renderCurrentScreen();
-    setTimeout(() => { if (state.page === 'discovery') loadDiscovery(state.discoveryFilter); }, 4500);
-  } catch (err) {
-    toast(err.message, 'err');
-  }
-}
-
-async function handleDiscoveryAction(id, action) {
-  try {
-    const res = await api(`/api/discovery/items/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: {} });
-    if (res.status) state.discoveryStatus = res.status;
-    if (action === 'approve') {
-      state.discoveryItems = state.discoveryItems.map((it) => (it.id === id ? { ...it, status: 'approved' } : it));
-      toast(t('Flusso approvato ✓', 'Approved ✓'), 'ok');
-    } else {
-      state.discoveryItems = state.discoveryItems.filter((it) => it.id !== id);
-      toast(t('Flusso scartato', 'Rejected'), 'info');
-    }
-    if (state.page === 'discovery') renderCurrentScreen();
-  } catch (err) {
-    toast(err.message, 'err');
-  }
-}
-
-function playDiscoveryItemWeb(item) {
-  const queue = state.discoveryItems.map((it) => ({
-    id: it.id,
-    name: it.title,
-    country: it.country || '',
-    categoryNames: it.category ? [it.category] : [],
-    quality: it.quality || 'HD',
-    logo: it.logo || '',
-    streamUrl: it.streamUrl,
-    contentType: it.contentType || 'live',
-    isVod: it.contentType === 'movie',
-    vodStreamUrl: it.contentType === 'movie' ? it.streamUrl : null,
-  }));
-  const target = queue.find((c) => c.id === item.id) || queue[0];
-  if (!target) return;
-  openPlayer(target, queue, {
-    sources: [{ id: item.id, url: item.streamUrl, quality: item.quality || 'HD' }],
-    sourceIdx: 0,
-    pinSource: true,
-  });
-}
-
-function renderDiscoveryScreen(root) {
-  const st = state.discoveryStatus || {};
-  const filter = state.discoveryFilter || 'all';
-  const items = state.discoveryItems || [];
-  const filters = [
-    { key: 'all', label: `${t('Tutti', 'All')} (${st.total ?? items.length})` },
-    { key: 'peertube', label: `PeerTube (${st.peertubeCount ?? 0})` },
-    { key: 'archive', label: `${t('Archivio', 'Archive')} (${st.archiveCount ?? 0})` },
-    { key: 'open_code', label: `Open M3U (${st.openCodeCount ?? 0})` },
-    { key: 'community', label: `${t('Comunità', 'Community')} (${st.communityCount ?? 0})` },
-  ];
-
-  root.innerHTML = `
-    <div class="deck-disc-header">
-      <div>
-        <h2 style="margin:0 0 4px 0;font-size:22px;">${t('Scoperte Web & Nicchia', 'Web & Niche Discovery')}</h2>
-        <div class="muted" style="font-size:13px;">
-          ${st.scanning
-            ? esc(t(`Scansione automatica in corso (${st.phase || ''})…`, `Scanning (${st.phase || ''})…`))
-            : esc(t(`${st.pending ?? 0} da verificare · ${st.approved ?? 0} approvati · Cerca in idle quando nessuna TV è attiva`, `${st.pending ?? 0} pending · ${st.approved ?? 0} approved`))}
-        </div>
-      </div>
-      <div class="btn-row">
-        <button type="button" class="casa-btn primary sm" id="deck-disc-scan">${st.scanning ? t('Scansione…', 'Scanning…') : t('Cerca ora', 'Scan now')}</button>
-        <button type="button" class="casa-btn ghost sm" id="deck-disc-refresh">${t('Aggiorna', 'Refresh')}</button>
-      </div>
-    </div>
-    <section class="deck-channels-bar">
-      <div class="deck-chip-group">
-        ${filters.map((f) => `
-          <button type="button" class="deck-chip ${filter === f.key ? 'is-active' : ''}" data-disc-filter="${esc(f.key)}">${esc(f.label)}</button>
-        `).join('')}
-      </div>
-    </section>
-    ${state.discoveryLoading && !items.length ? createZappingLoaderHtml(t('Carico le scoperte…', 'Loading discoveries…')) : items.length === 0 ? `
-      <div class="empty-box">
-        <h3>${t('Nessun contenuto in questo filtro', 'No items in this filter')}</h3>
-        <p>${t('Premi «Cerca ora» per avviare la ricerca profonda sul server.', 'Press Scan now to start deep web discovery.')}</p>
-      </div>
-    ` : `
-      <div class="deck-disc-grid">
-        ${items.map((it) => `
-          <article class="deck-disc-card">
-            <div class="deck-disc-media">
-              ${it.logo ? `<img class="deck-disc-thumb" src="${esc(it.logo)}" alt="" loading="lazy" />` : `<div class="deck-disc-thumb" style="display:grid;place-items:center;">${SVG_ICONS.tv}</div>`}
-              <div style="min-width:0;flex:1;">
-                <div style="font-weight:700;font-size:14.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(it.title)}</div>
-                <div class="muted" style="font-size:12px;margin-top:2px;">${esc(it.originLabel || it.sourceType)} · ${esc(it.quality || 'HD')}</div>
-                <div style="margin-top:4px;display:flex;gap:6px;flex-wrap:wrap;">
-                  <span class="deck-badge ${it.status === 'approved' ? 'is-approved' : ''}">${it.status === 'approved' ? t('Approvato ✓', 'Approved ✓') : t('Da verificare', 'Pending')}</span>
-                  ${it.category ? `<span class="deck-badge">${esc(it.category)}</span>` : ''}
-                </div>
-              </div>
-            </div>
-            ${it.description ? `<div class="muted" style="font-size:12px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${esc(it.description)}</div>` : ''}
-            <div class="btn-row" style="margin-top:auto;">
-              <button type="button" class="casa-btn primary sm" data-disc-play="${esc(it.id)}">${t('Guarda ora', 'Watch')}</button>
-              ${it.status !== 'approved' ? `<button type="button" class="casa-btn ghost sm" data-disc-approve="${esc(it.id)}">${t('Approva', 'Approve')}</button>` : ''}
-              <button type="button" class="casa-btn ghost sm" data-disc-reject="${esc(it.id)}">${t('Scarta', 'Reject')}</button>
-            </div>
-          </article>
-        `).join('')}
-      </div>
-    `}
-  `;
-
-  $('#deck-disc-scan', root)?.addEventListener('click', triggerDiscoveryScanWeb);
-  $('#deck-disc-refresh', root)?.addEventListener('click', () => loadDiscovery(state.discoveryFilter));
-  $$('[data-disc-filter]', root).forEach((btn) => {
-    btn.addEventListener('click', () => {
-      state.discoveryFilter = btn.dataset.discFilter;
-      loadDiscovery(state.discoveryFilter);
-    });
-  });
-  $$('[data-disc-play]', root).forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const it = items.find((x) => x.id === btn.dataset.discPlay);
-      if (it) playDiscoveryItemWeb(it);
-    });
-  });
-  $$('[data-disc-approve]', root).forEach((btn) => {
-    btn.addEventListener('click', () => handleDiscoveryAction(btn.dataset.discApprove, 'approve'));
-  });
-  $$('[data-disc-reject]', root).forEach((btn) => {
-    btn.addEventListener('click', () => handleDiscoveryAction(btn.dataset.discReject, 'reject'));
-  });
-}
-
 /* ---------------- App Boot ---------------- */
 async function bootData() {
   const needsGate = !sessionStorage.getItem('casatv_profile_picked');
@@ -10377,6 +10232,6 @@ async function bootData() {
 startWebLoadersDriver();
 bindGlobalEvents();
 const initialHash = window.location.hash.replace(/^#\/?/, '');
-if (initialHash === 'favorites' || initialHash === 'settings' || initialHash === 'vod' || initialHash === 'guide' || initialHash === 'discovery') state.page = initialHash;
+if (initialHash === 'favorites' || initialHash === 'settings' || initialHash === 'vod' || initialHash === 'guide') state.page = initialHash;
 updateShellChrome();
 bootData();

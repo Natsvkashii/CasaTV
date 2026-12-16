@@ -90,8 +90,14 @@ class CasaHttpServer(
     private val timeshift = TimeshiftManager(context, liveRelay)
     private val epg = EpgManager.get(context)
     private val popularity = ChannelPopularityManager.get(context)
-    private val discovery = it.casatv.server.core.DeepDiscoveryManager.get(context)
     private val diag = ServerDiagnosticLogger.get(context)
+
+    private data class RankedChannelsCacheEntry(
+        val items: List<IptvChannel>,
+        val total: Int,
+        val cachedAtMs: Long,
+    )
+    private val rankedChannelsCache = ConcurrentHashMap<String, RankedChannelsCacheEntry>()
     private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val vodHttpClient = okhttp3.OkHttpClient.Builder()
         .connectTimeout(12, java.util.concurrent.TimeUnit.SECONDS)
@@ -149,12 +155,6 @@ class CasaHttpServer(
                 }
                 runCatching {
                     it.casatv.server.core.StreamHealthManager.get(context).start(
-                        isPlaybackActive = { liveRelay.hasActiveViewers() || db.hasActivePlayingClient() },
-                        isImportActive = { it.casatv.server.core.PlaylistImportEngine.get(context).hasActiveImport() },
-                    )
-                }
-                runCatching {
-                    discovery.start(
                         isPlaybackActive = { liveRelay.hasActiveViewers() || db.hasActivePlayingClient() },
                         isImportActive = { it.casatv.server.core.PlaylistImportEngine.get(context).hasActiveImport() },
                     )
@@ -429,7 +429,6 @@ class CasaHttpServer(
             "recordings" -> recordingsRoutes(session, parts)
             "history" -> historyRoutes(session, parts)
             "diagnostics" -> diagnosticsRoutes(session, parts)
-            "discovery" -> discoveryRoutes(session, parts)
             "maintenance" -> maintenanceRoutes(session, parts)
             "refresh", "scan" -> maintenance(session, parts)
             "settings" -> settingsRoutes(session, parts)
@@ -982,29 +981,48 @@ class CasaHttpServer(
             )
         }
         val (slice, total) = if (usePopularitySort) {
-            val (pool, poolTotal) = db.queryChannels(
-                country = country,
-                category = category,
-                categories = resolvedCategories,
-                languageCodes = languageCodes,
-                vodLangCountries = vodLangCountries,
-                vodLangCategories = vodLangCategories,
-                query = null,
-                favoriteOnlyProfileId = null,
-                contentType = contentType,
-                sortByName = false,
-                dedupVod = false,
-                dedupLive = dedupLive,
-                limit = maxOf(offset + limit, 1200).coerceAtMost(2500),
-                offset = 0,
-            )
-            val ranked = popularity.rankChannels(
-                country = country,
-                sortMode = sortParam,
-                profileId = profile.id,
-                channels = pool,
-                serverDb = db,
-            )
+            val cacheKey = "${country.orEmpty()}|${category.orEmpty()}|$sortParam|${if (sortParam == "most_watched") profile.id else ""}|$dedupLive"
+            val ttlMs = if (sortParam == "most_watched") 90_000L else 300_000L
+            val nowMs = System.currentTimeMillis()
+            val cached = rankedChannelsCache[cacheKey]?.takeIf {
+                nowMs - it.cachedAtMs < ttlMs && (offset + limit <= it.items.size || it.items.size >= it.total)
+            }
+            val (ranked, poolTotal) = if (cached != null) {
+                cached.items to cached.total
+            } else {
+                val (pool, rawTotal) = db.queryChannels(
+                    country = country,
+                    category = category,
+                    categories = resolvedCategories,
+                    languageCodes = languageCodes,
+                    vodLangCountries = vodLangCountries,
+                    vodLangCategories = vodLangCategories,
+                    query = null,
+                    favoriteOnlyProfileId = null,
+                    contentType = contentType,
+                    sortByName = false,
+                    dedupVod = false,
+                    dedupLive = dedupLive,
+                    limit = maxOf(offset + limit, 450).coerceAtMost(1200),
+                    offset = 0,
+                )
+                val sorted = popularity.rankChannels(
+                    country = country,
+                    sortMode = sortParam,
+                    profileId = profile.id,
+                    channels = pool,
+                    serverDb = db,
+                )
+                if (rankedChannelsCache.size > 32) {
+                    rankedChannelsCache.clear()
+                }
+                rankedChannelsCache[cacheKey] = RankedChannelsCacheEntry(
+                    items = sorted,
+                    total = maxOf(rawTotal, sorted.size),
+                    cachedAtMs = nowMs,
+                )
+                sorted to rawTotal
+            }
             val end = (offset + limit).coerceAtMost(ranked.size)
             val pageSlice = if (offset < ranked.size) ranked.subList(offset, end) else emptyList()
             pageSlice to maxOf(poolTotal, ranked.size)
@@ -1620,6 +1638,7 @@ class CasaHttpServer(
                 runCatching { partFile.delete() }
             }
             val job = engine.enqueueFile(finalFile, customName)
+            rankedChannelsCache.clear()
             android.util.Log.i("CasaImport", "upload-finish $uploadId '$customName': ${finalFile.length() / (1024L * 1024L)} MB -> job ${job.jobId} (dup=${job.duplicateSkipped}, upd=${job.updatedExisting})")
             val entry = db.getPlaylist(job.playlistId)
             return jsonResponse(
@@ -1666,6 +1685,7 @@ class CasaHttpServer(
                     }
                     if (useAsync && content.isBlank()) {
                         val job = engine.enqueueUrl(name, url)
+                        rankedChannelsCache.clear()
                         val entry = db.getPlaylist(job.playlistId)
                         return jsonResponse(
                             buildJsonObject {
@@ -1725,6 +1745,7 @@ class CasaHttpServer(
             return try {
                 val entry = runBlocking { playlist.addPlaylistFromFile(temp, customName) }
                 mixPool.invalidate()
+                rankedChannelsCache.clear()
                 jsonResponse(
                     buildJsonObject {
                         put("ok", true)
@@ -1745,6 +1766,7 @@ class CasaHttpServer(
                 }
                 playlist.deletePlaylist(id)
                 mixPool.invalidate()
+                rankedChannelsCache.clear()
                 return jsonResponse(buildJsonObject { put("ok", true) })
             }
             if (parts.size >= 3 && parts[2] == "check" && session.method == Method.POST) {
@@ -4746,47 +4768,6 @@ class CasaHttpServer(
             })
         }
         return errorResponse(Response.Status.NOT_FOUND, "Endpoint diagnostica non trovato")
-    }
-
-    private fun discoveryRoutes(session: IHTTPSession, parts: List<String>): Response {
-        val sub = parts.getOrNull(1) ?: "items"
-        return when {
-            sub == "items" && parts.size == 2 && session.method == Method.GET -> {
-                val source = session.parm("source").ifBlank { "all" }
-                val limit = session.parm("limit").toIntOrNull()?.coerceIn(1, 200) ?: 100
-                jsonResponse(discovery.listItemsJson(source, limit))
-            }
-            sub == "status" && session.method == Method.GET -> {
-                jsonResponse(discovery.statusJson())
-            }
-            sub == "scan" && session.method == Method.POST -> {
-                val started = discovery.triggerScanNow()
-                jsonResponse(
-                    buildJsonObject {
-                        put("ok", true)
-                        put("started", started)
-                        put("status", discovery.statusJson())
-                    },
-                )
-            }
-            sub == "toggle" && session.method == Method.POST -> {
-                val body = session.jsonBody()
-                val enabled = body.bool("enabled") ?: !discovery.isEnabled()
-                discovery.setEnabled(enabled)
-                jsonResponse(discovery.statusJson())
-            }
-            sub == "items" && parts.size >= 4 && session.method == Method.POST -> {
-                val itemId = parts[2]
-                val action = parts[3]
-                val ok = when (action) {
-                    "approve" -> discovery.approveItem(itemId)
-                    "reject" -> discovery.rejectItem(itemId)
-                    else -> return errorResponse(Response.Status.NOT_FOUND, "Azione non trovata")
-                }
-                jsonResponse(buildJsonObject { put("ok", ok); put("status", discovery.statusJson()) })
-            }
-            else -> errorResponse(Response.Status.NOT_FOUND, "Endpoint discovery non trovato")
-        }
     }
 
     private fun maintenanceRoutes(session: IHTTPSession, parts: List<String>): Response {

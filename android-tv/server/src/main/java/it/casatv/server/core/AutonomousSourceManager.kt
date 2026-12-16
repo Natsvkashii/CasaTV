@@ -154,7 +154,7 @@ class AutonomousSourceManager private constructor(context: Context) {
         val avail = statFs.availableBytes
         val freeGb = avail / (1024.0 * 1024.0 * 1024.0)
         val usedPct = if (total > 0L) ((total - avail) * 100.0 / total) else 0.0
-        usedPct >= 75.0 || freeGb < 55.0
+        usedPct >= 88.0 || freeGb < 10.0
     }.getOrDefault(false)
 
     private var lastDiskGuardLogMs = 0L
@@ -163,17 +163,27 @@ class AutonomousSourceManager private constructor(context: Context) {
         if (isPlaybackBusy() || db.isCatalogFrozen() || UnifiedBookStore.get(app).isMigrating()) return
         if (isDiskSpaceGuarded()) {
             val nowMs = System.currentTimeMillis()
+            val nowSec = nowMs / 1000L
             if (nowMs - lastDiskGuardLogMs >= 3_600_000L) {
                 lastDiskGuardLogMs = nowMs
                 ActivityLog.event("Sorgenti","Download M3U sospesi per spazio disco · raccolta credenziali attiva","WARN")
-                Log.w(TAG, "Disk guard attivo (>=75% o <55GB liberi): download M3U in pausa, raccolta sole credenziali Xtream")
+                Log.w(TAG, "Disk guard attivo (>=88% o <10GB liberi): download M3U in pausa, raccolta sole credenziali Xtream")
             }
-            val pending = db.pickNextDueAutonomousLinks(nowSec = nowMs / 1000L, limit = 10, excludedHosts = emptySet())
-            val rows = pending.mapNotNull { entry ->
-                if (isXtreamPlaylistUrl(entry.url)) db.parseXtreamPlaylistUrl(entry.url) else null
-            }
+            val pending = db.pickNextDueAutonomousLinks(nowSec = nowSec, limit = 15, excludedHosts = emptySet())
+            val xtreamEntries = pending.filter { isXtreamPlaylistUrl(it.url) }
+            val rows = xtreamEntries.mapNotNull { db.parseXtreamPlaylistUrl(it.url) }
             if (rows.isNotEmpty()) {
                 runCatching { db.upsertXtreamAccountsBatch(rows) }
+            }
+            for (entry in xtreamEntries) {
+                runCatching {
+                    db.markAutonomousLinkDuplicate(
+                        id = entry.id,
+                        reason = "Credenziale salvata nel pool Xtream · spazio disco limitato",
+                        contentHash = "",
+                        nowSec = nowSec,
+                    )
+                }
             }
             return
         }

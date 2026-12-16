@@ -7842,6 +7842,29 @@ class ServerDatabase private constructor(context: Context) :
         }
         if (capped.isEmpty()) return 0
 
+        val harvested = LinkedHashMap<String, XtreamAccountRow>()
+        val hostsPh = capped.joinToString(",") { "?" }
+        readableDatabase.rawQuery(
+            """
+            SELECT url
+            FROM autonomous_link_queue
+            WHERE status IN ('pending', 'retry_wait')
+              AND LOWER(host) IN ($hostsPh)
+              AND LOWER(url) LIKE '%get.php%'
+            """.trimIndent(),
+            capped.map { it.first }.toTypedArray(),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val url = c.getString(0).orEmpty()
+                parseXtreamPlaylistUrl(url)?.let { acc ->
+                    harvested["${acc.host}|${acc.username}|${acc.password}"] = acc
+                }
+            }
+        }
+        if (harvested.isNotEmpty()) {
+            runCatching { upsertXtreamAccountsBatch(harvested.values) }
+        }
+
         val nowSec = System.currentTimeMillis() / 1000L
         var totalUpdated = 0
         synchronized(writeLock) {
@@ -7861,7 +7884,7 @@ class ServerDatabase private constructor(context: Context) :
                     """.trimIndent(),
                 ).use { st ->
                     for ((host, activeCount) in capped) {
-                        val reason = "Host già coperto da $activeCount playlist attive ($host · max $maxPerHost mirror)".take(280)
+                        val reason = "Credenziale salvata nel pool Xtream ($host · $activeCount playlist già attive)".take(280)
                         st.clearBindings()
                         st.bindString(1, reason)
                         st.bindLong(2, nowSec)

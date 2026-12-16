@@ -65,7 +65,6 @@ fun ChannelLivePreviewBox(
 ) {
     val previewContext = LocalContext.current
     val isLowRam = remember(previewContext) { it.casatv.tv.CasaTvApplication.isLowRamDevice(previewContext) }
-    if (isLowRam) return
 
     val cleanUrl = remember(streamUrl) {
         val trimmed = streamUrl.trim()
@@ -109,7 +108,7 @@ fun ChannelLivePreviewBox(
             val context = LocalContext.current
             val previewPlayer = remember(targetUrl) {
                 val httpFactory = DefaultHttpDataSource.Factory()
-                    .setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                    .setUserAgent("VLC/3.0.20 LibVLC/3.0.20")
                     .setAllowCrossProtocolRedirects(true)
                     .setConnectTimeoutMs(5000)
                     .setReadTimeoutMs(7000)
@@ -118,7 +117,12 @@ fun ChannelLivePreviewBox(
                     .setEnableDecoderFallback(true)
                     .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
                 val loadControl = DefaultLoadControl.Builder()
-                    .setBufferDurationsMs(1500, 6000, 500, 1000)
+                    .setBufferDurationsMs(
+                        if (isLowRam) 1000 else 1500,
+                        if (isLowRam) 3000 else 6000,
+                        if (isLowRam) 400 else 500,
+                        if (isLowRam) 800 else 1000,
+                    )
                     .build()
 
                 ExoPlayer.Builder(context, renderersFactory)
@@ -128,7 +132,6 @@ fun ChannelLivePreviewBox(
                     .apply {
                         volume = 0f
                         trackSelectionParameters = trackSelectionParameters.buildUpon()
-                            .setMaxVideoSize(854, 480)
                             .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_AUDIO, true)
                             .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, true)
                             .build()

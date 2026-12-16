@@ -28,6 +28,7 @@ class ChannelPopularityManager private constructor(private val app: Context) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val inFlight = ConcurrentHashMap<String, Boolean>()
+    private val popularityMemCache = ConcurrentHashMap<String, Pair<Long, Map<String, Int>>>()
     private val writeLock = Any()
     private val dbFile = File(app.noBackupFilesDir, "casatv-popularity.db")
 
@@ -124,6 +125,12 @@ class ChannelPopularityManager private constructor(private val app: Context) {
         }
     }
 
+    private data class RankedChannelEntry(
+        val channel: IptvChannel,
+        val score: Long,
+        val lowerName: String,
+    )
+
     fun rankChannels(
         country: String?,
         sortMode: String,
@@ -134,31 +141,32 @@ class ChannelPopularityManager private constructor(private val app: Context) {
         if (channels.isEmpty()) return channels
         val cc = normalizeCountry(country.orEmpty())
         if (cc.length == 2) {
-            ensureCountryFreshBlockingIfEmpty(cc)
+            ensureCountryFreshAsync(cc)
         }
         val fameMap = if (cc.length == 2) loadPopularityScores(cc) else emptyMap()
         val watchDurations = if (sortMode == "most_watched") loadUserWatchScores(profileId, serverDb) else emptyMap()
 
-        return when (sortMode) {
-            "most_watched" -> channels.sortedWith(
-                compareByDescending<IptvChannel> { ch ->
-                    val norm = normalizeChannelTitle(serverDb, ch)
-                    val userSec = watchDurations[ch.id]
-                        ?: watchDurations["name:$norm"]
-                        ?: 0L
-                    val fame = lookupFameScore(fameMap, norm, ch.name)
-                    // User's own watch time dominates, then global fame & mirror count break ties
-                    (userSec.coerceAtMost(1_000_000L) * 100L) + (fame * 10L) + ch.sourceCount.coerceAtMost(80)
-                }.thenBy { it.name.lowercase(Locale.ROOT) },
-            )
-            else -> channels.sortedWith(
-                compareByDescending<IptvChannel> { ch ->
-                    val norm = normalizeChannelTitle(serverDb, ch)
-                    val fame = lookupFameScore(fameMap, norm, ch.name)
-                    (fame * 25L) + ch.sourceCount.coerceAtMost(80)
-                }.thenBy { it.name.lowercase(Locale.ROOT) },
-            )
+        val scored = ArrayList<RankedChannelEntry>(channels.size)
+        for (ch in channels) {
+            val norm = normalizeChannelTitle(serverDb, ch)
+            val fame = lookupFameScore(fameMap, norm, ch.name)
+            val mirrors = ch.sourceCount.coerceAtMost(80).toLong()
+            val score = if (sortMode == "most_watched") {
+                val userSec = watchDurations[ch.id]
+                    ?: watchDurations["name:$norm"]
+                    ?: 0L
+                // User's own watch time dominates, then global fame & mirror count break ties
+                (userSec.coerceAtMost(1_000_000L) * 100L) + (fame * 10L) + mirrors
+            } else {
+                (fame * 25L) + mirrors
+            }
+            scored.add(RankedChannelEntry(ch, score, ch.name.lowercase(Locale.ROOT)))
         }
+        scored.sortWith(
+            compareByDescending<RankedChannelEntry> { it.score }
+                .thenBy { it.lowerName },
+        )
+        return scored.map { it.channel }
     }
 
     private fun loadUserWatchScores(profileId: String, serverDb: ServerDatabase): Map<String, Long> {
@@ -225,6 +233,10 @@ class ChannelPopularityManager private constructor(private val app: Context) {
     }
 
     private fun loadPopularityScores(cc: String): Map<String, Int> {
+        val nowMs = System.currentTimeMillis()
+        popularityMemCache[cc]?.let { (ts, cachedMap) ->
+            if (nowMs - ts < 600_000L) return cachedMap
+        }
         val map = HashMap<String, Int>(256)
         runCatching {
             popDb.rawQuery(
@@ -240,6 +252,7 @@ class ChannelPopularityManager private constructor(private val app: Context) {
                 }
             }
         }
+        popularityMemCache[cc] = nowMs to map
         return map
     }
 
@@ -312,6 +325,7 @@ class ChannelPopularityManager private constructor(private val app: Context) {
                         popDb.endTransaction()
                     }
                 }
+                popularityMemCache.remove(cc)
                 Log.i("CasaPopularity", "$cc: caricati ${entries.size} canali famosi live da Wikidata")
             } finally {
                 conn.disconnect()

@@ -108,7 +108,6 @@ private enum class DeckSection(val label: String) {
     CHANNELS("Canali TV"),
     MOVIES("Film"),
     SERIES("Serie TV"),
-    DISCOVERY("Scoperte"),
     FAVORITES("Preferiti"),
 }
 
@@ -194,7 +193,6 @@ fun DeckPreviewShellScreen(
             DeckSection.HOME -> if (vm.vodFilterType.value != "vod") vm.setVodFilterType("vod")
             DeckSection.TV_GUIDE -> vm.loadEpgGuide()
             DeckSection.CHANNELS -> vm.ensureTvLoaded()
-            DeckSection.DISCOVERY -> vm.loadDiscovery()
             DeckSection.FAVORITES -> vm.loadFavorites(showLoading = false)
             else -> Unit
         }
@@ -284,7 +282,6 @@ fun DeckPreviewShellScreen(
                     DeckSection.CHANNELS to CasaIcons.Tv,
                     DeckSection.MOVIES to Icons.Filled.PlayArrow,
                     DeckSection.SERIES to CasaIcons.Layers,
-                    DeckSection.DISCOVERY to CasaIcons.Public,
                     DeckSection.FAVORITES to Icons.Filled.Favorite,
                 )
                 navIcons.forEach { (item, icon) ->
@@ -414,7 +411,6 @@ fun DeckPreviewShellScreen(
                         results = searchResults,
                         loading = searchLoading,
                     )
-                    DeckSection.DISCOVERY -> DeckDiscoveryScreen(vm = vm)
                     DeckSection.FAVORITES -> DeckFavoritesScreen(
                         vm = vm,
                         favorites = favorites,
@@ -1155,15 +1151,34 @@ private fun DeckChannelsSplitScreen(
                         .fillMaxWidth()
                         .height(168.dp)
                         .clip(RoundedCornerShape(12.dp))
-                        .background(Color(0xFF0A0F14))
+                        .background(
+                            Brush.linearGradient(
+                                listOf(Color(0xFF0D1D28), Color(0xFF091118)),
+                            ),
+                        )
                         .border(1.dp, DeckStroke, RoundedCornerShape(12.dp)),
                 ) {
+                    val logoUrl = focusedCh?.logo?.let { vm.resolveServerMediaUrl(it) }
+                    if (!logoUrl.isNullOrBlank()) {
+                        AsyncImage(
+                            model = ImageRequest.Builder(LocalContext.current)
+                                .data(logoUrl)
+                                .crossfade(true)
+                                .build(),
+                            contentDescription = focusedCh.name,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .size(width = 148.dp, height = 84.dp)
+                                .padding(bottom = 12.dp),
+                        )
+                    }
                     if (focusedCh != null && focusedCh.streamUrl.isNotBlank()) {
                         ChannelLivePreviewBox(
                             streamUrl = vm.resolveServerMediaUrl(focusedCh.streamUrl),
                             active = true,
                             modifier = Modifier.fillMaxSize(),
-                            dwellMs = 600L,
+                            dwellMs = 450L,
                         )
                     }
                     Box(
