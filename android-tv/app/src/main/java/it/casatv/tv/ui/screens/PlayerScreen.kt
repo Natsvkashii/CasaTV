@@ -1135,7 +1135,7 @@ fun PlayerScreen(vm: MainViewModel) {
                 return@launch
             }
 
-            // Immediate autonomous direct-stream failover when server relay or VOD proxy drops
+            // Try switching to an alternate healthy source/host via relay first when live relay fails
             val currentUri = runCatching {
                 player.currentMediaItem?.localConfiguration?.uri?.toString().orEmpty()
             }.getOrDefault("")
@@ -1146,10 +1146,18 @@ fun PlayerScreen(vm: MainViewModel) {
                 activeRelayKey = null
                 activeRelayUrl = null
                 activeRelayChannelId = null
-                autonomousDirectMode = true
                 if (!vm.isServerDisconnected.value) {
                     oldRelayCh?.let { vm.releaseLiveRelayAsync(it) }
+                    if (!isServerProxiedVod && vm.tryNextSource(currentStreamUrlState)) {
+                        reconnectAttempt = 0
+                        reconnectPending = false
+                        reconnecting = false
+                        errorMessage = null
+                        android.util.Log.i("CasaTV", "Relay fallito ($reason): passaggio a sorgente/host alternativo via server")
+                        return@launch
+                    }
                 }
+                autonomousDirectMode = true
                 reconnectAttempt += 1
                 reconnectPending = false
                 reconnecting = false
@@ -1608,10 +1616,13 @@ fun PlayerScreen(vm: MainViewModel) {
                     return
                 }
                 val isPermanentSourceError = (httpStatusCode != null && httpStatusCode in intArrayOf(401, 403, 404, 410, 451, 452, 456, 458)) ||
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
                     diagCode == TvDiagnosticCodes.TV_FORMAT_ERR ||
                     diagCode == TvDiagnosticCodes.TV_CODEC_ERR ||
                     error.cause is java.net.UnknownHostException ||
-                    error.cause?.cause is java.net.UnknownHostException
+                    error.cause?.cause is java.net.UnknownHostException ||
+                    error.cause is java.net.ConnectException ||
+                    error.cause?.cause is java.net.ConnectException
                 val srcUrl = currentStreamUrlState.orEmpty()
                 if (srcUrl.isNotBlank()) {
                     vm.reportChannelSourceAsync(latestChannel.id, srcUrl, "error")

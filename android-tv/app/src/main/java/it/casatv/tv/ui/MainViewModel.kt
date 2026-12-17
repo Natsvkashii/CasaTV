@@ -3165,13 +3165,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         initial.channel.streamUrl.trim().takeIf { initial.sourceIndex < 0 && it.isNotBlank() }?.let {
             failedSessionSourceUrls.add(it)
         }
+        fun hostOf(url: String?): String? {
+            val clean = url?.trim()?.takeIf { it.isNotBlank() } ?: return null
+            return runCatching { java.net.URI(clean).host?.lowercase() }.getOrNull()?.takeIf { it.isNotBlank() }
+        }
+        val failedHost = hostOf(failedUrl) ?: hostOf(initial.sources.getOrNull(initial.sourceIndex)?.url) ?: hostOf(initial.channel.streamUrl)
         var session = initial
         if (session.sources.isEmpty()) {
             val loaded = runCatching { api.channelSources(channelId) }
                 .getOrNull()
                 ?.sources
                 ?.filter { it.url.isNotBlank() }
-                ?.take(12)
+                ?.take(24)
                 .orEmpty()
             val latest = _playback.value ?: return false
             if (latest.channel.id != channelId || latest.playToken != token) return false
@@ -3198,7 +3203,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 session.sources[idx].url.trim() !in failedSessionSourceUrls
         }
         val next = candidates
-            .sortedWith(compareBy<Int>({ colorRank(session.sources[it].healthColor) }, { it }))
+            .sortedWith(
+                compareBy<Int>(
+                    { colorRank(session.sources[it].healthColor) },
+                    { if (failedHost != null && hostOf(session.sources[it].url) == failedHost) 1 else 0 },
+                    { it },
+                ),
+            )
             .firstOrNull()
         if (next == null) {
             if (session.isMixMode) {

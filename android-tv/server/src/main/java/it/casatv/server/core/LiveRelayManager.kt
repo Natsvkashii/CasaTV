@@ -220,7 +220,7 @@ class LiveRelayManager(context: Context) {
                         state.viewers.all { it.startsWith("prewarm-") } &&
                         idleMs > PREWARM_IDLE_TIMEOUT_MS
                     val hardIdle = idleMs > HARD_IDLE_TIMEOUT_MS
-                    val stalledError = state.status == "error" && idleMs > 5_000L
+                    val stalledError = state.status == "error" && (state.viewers.isEmpty() || idleMs > 20_000L)
                     if (emptyIdle || prewarmOnlyIdle || hardIdle || stalledError) {
                         Log.i("CasaRelay", "Closing idle relay ${state.key} (${state.channelName}, viewers=${state.viewers.size}, idle=${idleMs}ms)")
                         stopRelay(state.key)
@@ -620,7 +620,35 @@ class LiveRelayManager(context: Context) {
             val dbAdj = db?.persistentSourceScoreAdjustment(canonicalGroupKey, cand) ?: 0
             staticUrlReliabilityScore(cand) + healthScoreAdjustment(cand) + dbAdj + prefBonus
         }
-        return scored
+        return interleaveByHost(scored, keepFirstPinned = usePreferred)
+    }
+
+    private fun interleaveByHost(candidates: List<String>, keepFirstPinned: Boolean): List<String> {
+        if (candidates.size <= 2) return candidates
+        val hostGroups = LinkedHashMap<String, ArrayDeque<String>>()
+        for (url in candidates) {
+            val host = runCatching { java.net.URI(url).host?.lowercase(Locale.ROOT) }.getOrNull()
+                ?.takeIf { it.isNotBlank() } ?: url
+            hostGroups.getOrPut(host) { ArrayDeque() }.addLast(url)
+        }
+        if (hostGroups.size <= 1) return candidates
+        val out = ArrayList<String>(candidates.size)
+        if (keepFirstPinned) {
+            val firstUrl = candidates.first()
+            val firstHost = runCatching { java.net.URI(firstUrl).host?.lowercase(Locale.ROOT) }.getOrNull()
+                ?.takeIf { it.isNotBlank() } ?: firstUrl
+            hostGroups[firstHost]?.removeFirstOrNull()?.let { out.add(it) }
+        }
+        while (out.size < candidates.size) {
+            var progressed = false
+            for (queue in hostGroups.values) {
+                val next = queue.removeFirstOrNull() ?: continue
+                out.add(next)
+                progressed = true
+            }
+            if (!progressed) break
+        }
+        return out
     }
 
     fun prewarm(
